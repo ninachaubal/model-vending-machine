@@ -41,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--slot",
         type=str,
         default="auto",
-        choices=["auto", "vision", "audio", "tabular", "rl"],
+        choices=["auto", "vision", "audio", "text", "timeseries", "tabular", "rl"],
         help="Modality blueprint slot (default: auto-detected from prompt).",
     )
     parser.add_argument(

@@ -194,6 +194,8 @@ class ThetaVerifier:
 
         zoo_report = None
         if reference_zoo_embeddings:
+            from .blueprints import BLUEPRINT_CLASSES
+
             q_norm = F.normalize(pooled_128.view(1, -1), dim=-1)
             sims = {
                 name: round(
@@ -202,10 +204,16 @@ class ThetaVerifier:
                 )
                 for name, vec in reference_zoo_embeddings.items()
             }
-            best_name = max(sims, key=sims.get)
+            best_key = max(sims, key=sims.get)
+            best_slot = (
+                BLUEPRINT_CLASSES[best_key][0]
+                if best_key in BLUEPRINT_CLASSES
+                else best_key
+            )
             zoo_report = {
-                "nearest_group": best_name,
-                "nearest_cosine": sims[best_name],
+                "nearest_group": best_slot,
+                "nearest_blueprint_or_slot": best_key,
+                "nearest_cosine": sims[best_key],
                 "group_cosines": sims,
             }
 

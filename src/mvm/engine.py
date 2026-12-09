@@ -10,7 +10,11 @@ import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 
 from .blueprints import BlueprintSpec, build_blueprint_model, route_prompt
-from .flow_generator import LapeFlowTransformer
+from .flow_generator import (
+    LapeFlowTransformer,
+    build_token_semantic_conditioning,
+    resolve_blueprint_token_prior,
+)
 from .prompt_encoder import PromptEncoder
 from .theta_bridge import get_theta_bridge, resolve_device
 from .verifier import ThetaVerifier
@@ -58,12 +62,15 @@ def vend_model(
             resolved_ckpt, device=exec_device
         )
 
-    # Allow checkpoint metadata to define preferred default slot blueprints if trained on specific ones
+    # Allow checkpoint metadata to define preferred default slot blueprints unless prompt explicitly specifies an architecture
     if blueprint_name is None and "slot_blueprints" in ckpt_meta:
+        from .blueprints import _infer_blueprint_override_from_prompt
+
         tentative = route_prompt(prompt, slot=slot, num_outputs=num_outputs, labels=labels)
-        preferred_bp = ckpt_meta["slot_blueprints"].get(tentative.slot)
-        if preferred_bp:
-            blueprint_name = preferred_bp
+        if _infer_blueprint_override_from_prompt(prompt, tentative.slot) is None:
+            preferred_bp = ckpt_meta["slot_blueprints"].get(tentative.slot)
+            if preferred_bp:
+                blueprint_name = preferred_bp
 
     spec: BlueprintSpec = route_prompt(
         prompt=prompt,
@@ -85,12 +92,31 @@ def vend_model(
         p_cond = prompt_enc.encode_with_tokens(
             [prompt], max_tokens=generator.config.max_prompt_tokens
         )
+        label_queries = [f"{spec.slot} class: {lbl}" for lbl in spec.labels]
+        label_vecs = prompt_enc.encode(label_queries) if label_queries else None
+        tok_sem = build_token_semantic_conditioning(
+            pos=prep.pos,
+            reference_state_dict=prep.reference_state_dict,
+            pooled_prompt=p_cond.pooled[0],
+            label_vecs=label_vecs,
+        )
+        tok_mean, tok_std = resolve_blueprint_token_prior(
+            prior_bank=generator.prior_bank,
+            blueprint_name=spec.name,
+            pos=prep.pos,
+            reference_state_dict=prep.reference_state_dict,
+            fallback_mean=generator.z_mean.cpu(),
+            fallback_std=generator.z_std.cpu(),
+        )
         latents = generator.sample(
             pos=prep.pos,
             lape=prep.signals["lape"].float(),
             prompt_emb=p_cond.pooled[0],
             prompt_tokens=p_cond.tokens[0],
             prompt_mask=p_cond.mask[0],
+            token_sem=tok_sem,
+            tok_mean=tok_mean,
+            tok_std=tok_std,
             steps=steps,
             cfg_scale=cfg_scale,
             seed=seed,

@@ -20,7 +20,7 @@ class FlowGeneratorConfig:
     num_layers: int = 6
     num_heads: int = 6
     mlp_ratio: int = 4
-    prompt_dropout: float = 0.15
+    prompt_dropout: float = 0.12
 
 
 class Sinusoidal1D(nn.Module):
@@ -28,7 +28,9 @@ class Sinusoidal1D(nn.Module):
         super().__init__()
         half = dim // 2
         freqs = torch.exp(
-            -math.log(max_period) * torch.arange(0, half, dtype=torch.float32) / max(half, 1)
+            -math.log(max_period)
+            * torch.arange(0, half, dtype=torch.float32)
+            / max(half, 1)
         )
         self.register_buffer("freqs", freqs, persistent=False)
         self.dim = dim
@@ -111,7 +113,11 @@ class DiTFlowBlock(nn.Module):
 
         b, l, c = x.shape
         h = _modulate(self.norm1(x), shift_msa, scale_msa)
-        qkv = self.qkv(h).reshape(b, l, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        qkv = (
+            self.qkv(h)
+            .reshape(b, l, 3, self.num_heads, self.head_dim)
+            .permute(2, 0, 3, 1, 4)
+        )
         q, k, v = qkv.unbind(0)
 
         attn_mask = None
@@ -120,7 +126,6 @@ class DiTFlowBlock(nn.Module):
         attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         x = x + gate_msa.unsqueeze(1) * self.proj(attn.transpose(1, 2).reshape(b, l, c))
 
-        # Cross-attention to ordered prompt tokens (resolves class order & compositional concepts)
         t_len = prompt_ctx.shape[1]
         qx = (
             self.xq(self.norm_x(x))
@@ -147,9 +152,9 @@ class DiTFlowBlock(nn.Module):
 
 
 def compute_layer_balance_weights(
-    pos: torch.Tensor, valid_mask: torch.Tensor, max_boost: float = 20.0
+    pos: torch.Tensor, valid_mask: torch.Tensor, max_boost: float = 45.0
 ) -> torch.Tensor:
-    """Balance flow loss across layers so small head/norm layers are not drowned by wide convs."""
+    """Balance flow loss across layers, giving crisp supervision to small norm & output head layers."""
     b, l, _ = pos.shape
     weights = torch.zeros((b, l), dtype=torch.float32, device=pos.device)
     for i in range(b):
@@ -163,10 +168,104 @@ def compute_layer_balance_weights(
         per_tok = (float(n_val) / (n_layers * counts.float().clamp(min=1.0))).clamp(
             max=max_boost
         )
-        blended = 0.4 + 0.6 * per_tok[inv]
+        # Extra 2x focus on the final two tensor layers (classifier.weight and classifier.bias)
+        max_lid = int(layers_i.max().item())
+        is_head = (layers_i >= max(max_lid - 1, 0)).float()
+        blended = (0.35 + 0.65 * per_tok[inv]) * (1.0 + 1.5 * is_head)
         blended = blended / blended.mean().clamp(min=1e-6)
         weights[i, vm] = blended
     return weights
+
+
+def build_token_semantic_conditioning(
+    pos: torch.Tensor,
+    reference_state_dict: dict[str, torch.Tensor],
+    pooled_prompt: torch.Tensor,
+    label_vecs: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Assign dedicated per-row label conditioning [L, prompt_dim] exclusively on output head rows.
+
+    Backbone tokens receive zeros (so 100% of `token_sem_in` capacity maps `label_vecs[r]` -> output row r,
+    while backbone tokens receive task context via AdaLN + prompt-token cross-attention).
+    """
+    l = pos.shape[0]
+    d_p = pooled_prompt.numel()
+    tok_sem = torch.zeros((l, d_p), dtype=torch.float32)
+    if label_vecs is None or label_vecs.numel() == 0:
+        return tok_sem
+
+    floating_keys = [
+        k
+        for k, v in reference_state_dict.items()
+        if torch.is_tensor(v) and v.is_floating_point() and v.numel() > 0
+    ]
+    k_labels = label_vecs.shape[0]
+    layer_col = pos[:, 0].long()
+    row_col = pos[:, 1].long()
+
+    for layer_idx, key_name in enumerate(floating_keys):
+        if key_name.endswith("classifier.weight"):
+            mask = layer_col == layer_idx
+            if bool(mask.any()):
+                rows = row_col[mask].clamp(0, k_labels - 1)
+                tok_sem[mask] = label_vecs[rows].float()
+        elif key_name.endswith("classifier.bias"):
+            mask = layer_col == layer_idx
+            if bool(mask.any()):
+                mean_lbl = F.normalize(label_vecs.float().mean(dim=0), dim=0)
+                tok_sem[mask] = mean_lbl.unsqueeze(0).expand(int(mask.sum().item()), -1)
+    return tok_sem
+
+
+def resolve_blueprint_token_prior(
+    prior_bank: dict[str, Any] | None,
+    blueprint_name: str,
+    pos: torch.Tensor,
+    reference_state_dict: dict[str, torch.Tensor],
+    fallback_mean: torch.Tensor,
+    fallback_std: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build isometric per-blueprint [L, 128] normalization stats preserving true cross-layer variance.
+
+    Centers each layer around its blueprint mean while using a single shared 128-d blueprint std scale
+    so frozen low-variance layers are NOT artificially noise-amplified relative to high-variance heads.
+    """
+    l = pos.shape[0]
+    d_lat = fallback_mean.numel()
+    if not prior_bank or blueprint_name not in prior_bank:
+        return (
+            fallback_mean.float().view(1, d_lat).expand(l, d_lat).clone(),
+            fallback_std.float().view(1, d_lat).expand(l, d_lat).clone(),
+        )
+
+    bp_entry = prior_bank[blueprint_name]
+    bp_global_mean = bp_entry.get("global_mean", fallback_mean).float().view(1, d_lat)
+    bp_global_std = bp_entry.get("global_std", fallback_std).float().clamp(min=0.1).view(1, d_lat)
+
+    tok_mean = bp_global_mean.expand(l, d_lat).clone()
+    tok_std = bp_global_std.expand(l, d_lat).clone()
+
+    bp_layers: dict[str, Any] = bp_entry.get("layers", {})
+    floating_keys = [
+        k
+        for k, v in reference_state_dict.items()
+        if torch.is_tensor(v) and v.is_floating_point() and v.numel() > 0
+    ]
+    layer_col = pos[:, 0].long()
+    for layer_idx, key_name in enumerate(floating_keys):
+        if key_name not in bp_layers:
+            continue
+        spec = bp_layers[key_name]
+        mask = layer_col == layer_idx
+        n_tok = int(mask.sum().item())
+        if n_tok == 0:
+            continue
+        m_t = spec["mean"].float()
+        if spec.get("per_row_tiled", False) or m_t.shape[0] == 1:
+            tok_mean[mask] = m_t[:1].expand(n_tok, d_lat)
+        elif m_t.shape[0] == n_tok:
+            tok_mean[mask] = m_t
+    return tok_mean, tok_std
 
 
 class LapeFlowTransformer(nn.Module):
@@ -175,6 +274,7 @@ class LapeFlowTransformer(nn.Module):
     def __init__(self, config: FlowGeneratorConfig) -> None:
         super().__init__()
         self.config = config
+        self.prior_bank: dict[str, Any] = {}
         d = config.d_model
 
         self.z_in = nn.Linear(config.latent_dim, d)
@@ -184,6 +284,11 @@ class LapeFlowTransformer(nn.Module):
             nn.Linear(d, d),
         )
         self.pos_in = Sinusoidal3DPos(d)
+        self.token_sem_in = nn.Sequential(
+            nn.Linear(config.prompt_dim, d),
+            nn.SiLU(),
+            nn.Linear(d, d),
+        )
 
         self.time_sin = Sinusoidal1D(d)
         self.time_mlp = nn.Sequential(
@@ -195,8 +300,10 @@ class LapeFlowTransformer(nn.Module):
         self.null_prompt_tokens = nn.Parameter(
             torch.zeros(config.max_prompt_tokens, config.prompt_dim)
         )
+        self.null_token_sem = nn.Parameter(torch.zeros(config.prompt_dim))
         nn.init.normal_(self.null_prompt, std=0.02)
         nn.init.normal_(self.null_prompt_tokens, std=0.02)
+        nn.init.normal_(self.null_token_sem, std=0.02)
 
         self.prompt_mlp = nn.Sequential(
             nn.Linear(config.prompt_dim, d),
@@ -238,31 +345,67 @@ class LapeFlowTransformer(nn.Module):
         self.z_mean.copy_(mean.float().view(-1))
         self.z_std.copy_(std.float().clamp(min=1e-4).view(-1))
 
-    def normalize_latents(self, z: torch.Tensor) -> torch.Tensor:
-        return (z - self.z_mean.to(z.device, z.dtype)) / self.z_std.to(z.device, z.dtype)
-
-    def denormalize_latents(self, z_norm: torch.Tensor) -> torch.Tensor:
-        return z_norm * self.z_std.to(z_norm.device, z_norm.dtype) + self.z_mean.to(
-            z_norm.device, z_norm.dtype
+    def normalize_latents(
+        self,
+        z: torch.Tensor,
+        tok_mean: torch.Tensor | None = None,
+        tok_std: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        m = (
+            tok_mean.to(z.device, z.dtype)
+            if tok_mean is not None
+            else self.z_mean.to(z.device, z.dtype)
         )
+        s = (
+            tok_std.to(z.device, z.dtype)
+            if tok_std is not None
+            else self.z_std.to(z.device, z.dtype)
+        )
+        return (z - m) / s.clamp(min=1e-4)
+
+    def denormalize_latents(
+        self,
+        z_norm: torch.Tensor,
+        tok_mean: torch.Tensor | None = None,
+        tok_std: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        m = (
+            tok_mean.to(z_norm.device, z_norm.dtype)
+            if tok_mean is not None
+            else self.z_mean.to(z_norm.device, z_norm.dtype)
+        )
+        s = (
+            tok_std.to(z_norm.device, z_norm.dtype)
+            if tok_std is not None
+            else self.z_std.to(z_norm.device, z_norm.dtype)
+        )
+        return z_norm * s + m
 
     def _prepare_prompt_context(
         self,
         b: int,
+        l: int,
         dtype: torch.dtype,
         device: torch.device,
         prompt_emb: torch.Tensor | None,
         prompt_tokens: torch.Tensor | None,
         prompt_mask: torch.Tensor | None,
+        token_sem: torch.Tensor | None,
         force_unconditional: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
         max_t = self.config.max_prompt_tokens
         if force_unconditional or prompt_emb is None:
             p_pool = self.null_prompt.unsqueeze(0).expand(b, -1).to(dtype)
             p_tok = self.null_prompt_tokens.unsqueeze(0).expand(b, -1, -1).to(dtype)
             p_mask = None
+            t_sem = torch.zeros((b, l, self.config.prompt_dim), device=device, dtype=dtype)
         else:
             p_pool = prompt_emb.to(device=device, dtype=dtype)
+            if token_sem is None:
+                t_sem = torch.zeros((b, l, self.config.prompt_dim), device=device, dtype=dtype)
+            else:
+                t_sem = token_sem.to(device=device, dtype=dtype)
+
             if prompt_tokens is None:
                 p_tok = p_pool.unsqueeze(1).expand(b, max_t, -1)
                 p_mask = None
@@ -295,13 +438,18 @@ class LapeFlowTransformer(nn.Module):
                     self.null_prompt_tokens.unsqueeze(0).to(dtype),
                     p_tok,
                 )
+                t_sem = torch.where(
+                    drop.unsqueeze(-1),
+                    torch.zeros_like(t_sem),
+                    t_sem,
+                )
                 if p_mask is not None:
                     p_mask = torch.where(
                         drop, torch.ones_like(p_mask, dtype=torch.bool), p_mask
                     )
 
         ctx = self.prompt_tok_proj(p_tok) + self.prompt_pos_emb[:, :max_t].to(dtype)
-        return p_pool, ctx, p_mask
+        return p_pool, ctx, p_mask, t_sem
 
     def forward(
         self,
@@ -312,17 +460,20 @@ class LapeFlowTransformer(nn.Module):
         prompt_emb: torch.Tensor | None,
         prompt_tokens: torch.Tensor | None = None,
         prompt_mask: torch.Tensor | None = None,
+        token_sem: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
         force_unconditional: bool = False,
     ) -> torch.Tensor:
-        b = z_t.shape[0]
-        p_pool, p_ctx, p_mask = self._prepare_prompt_context(
+        b, l, _ = z_t.shape
+        p_pool, p_ctx, p_mask, t_sem = self._prepare_prompt_context(
             b=b,
+            l=l,
             dtype=z_t.dtype,
             device=z_t.device,
             prompt_emb=prompt_emb,
             prompt_tokens=prompt_tokens,
             prompt_mask=prompt_mask,
+            token_sem=token_sem,
             force_unconditional=force_unconditional,
         )
 
@@ -334,6 +485,7 @@ class LapeFlowTransformer(nn.Module):
             self.z_in(z_t)
             + self.lape_in(lape.to(z_t.dtype))
             + self.pos_in(pos).to(z_t.dtype)
+            + self.token_sem_in(t_sem)
         )
 
         for blk in self.blocks:
@@ -361,9 +513,12 @@ class LapeFlowTransformer(nn.Module):
         valid_mask: torch.Tensor,
         prompt_tokens: torch.Tensor | None = None,
         prompt_mask: torch.Tensor | None = None,
+        token_sem: torch.Tensor | None = None,
+        tok_mean: torch.Tensor | None = None,
+        tok_std: torch.Tensor | None = None,
         token_weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        z_1 = self.normalize_latents(z_target_raw)
+        z_1 = self.normalize_latents(z_target_raw, tok_mean=tok_mean, tok_std=tok_std)
         z_0 = torch.randn_like(z_1)
         b = z_1.shape[0]
         u = torch.randn(b, device=z_1.device)
@@ -380,9 +535,10 @@ class LapeFlowTransformer(nn.Module):
             prompt_emb=prompt_emb,
             prompt_tokens=prompt_tokens,
             prompt_mask=prompt_mask,
+            token_sem=token_sem,
             valid_mask=valid_mask,
         )
-        sq_err = (v_pred - v_target).pow(2).mean(dim=-1)  # [B, L]
+        sq_err = (v_pred - v_target).pow(2).mean(dim=-1)
         if token_weights is None:
             token_weights = compute_layer_balance_weights(pos, valid_mask)
         w = token_weights * valid_mask.float()
@@ -397,6 +553,9 @@ class LapeFlowTransformer(nn.Module):
         prompt_emb: torch.Tensor,
         prompt_tokens: torch.Tensor | None = None,
         prompt_mask: torch.Tensor | None = None,
+        token_sem: torch.Tensor | None = None,
+        tok_mean: torch.Tensor | None = None,
+        tok_std: torch.Tensor | None = None,
         steps: int = 32,
         cfg_scale: float = 2.0,
         seed: int = 42,
@@ -414,6 +573,12 @@ class LapeFlowTransformer(nn.Module):
             prompt_tokens = prompt_tokens.unsqueeze(0)
         if prompt_mask is not None and prompt_mask.ndim == 1:
             prompt_mask = prompt_mask.unsqueeze(0)
+        if token_sem is not None and token_sem.ndim == 2:
+            token_sem = token_sem.unsqueeze(0)
+        if tok_mean is not None and tok_mean.ndim == 2:
+            tok_mean = tok_mean.unsqueeze(0)
+        if tok_std is not None and tok_std.ndim == 2:
+            tok_std = tok_std.unsqueeze(0)
 
         b, l, _ = pos.shape
         gen = torch.Generator(device="cpu").manual_seed(seed)
@@ -429,6 +594,9 @@ class LapeFlowTransformer(nn.Module):
             else None
         )
         pmask_d = prompt_mask.to(device=device) if prompt_mask is not None else None
+        tsem_d = (
+            token_sem.to(device=device, dtype=dtype) if token_sem is not None else None
+        )
 
         dt = 1.0 / max(steps, 1)
 
@@ -442,6 +610,7 @@ class LapeFlowTransformer(nn.Module):
                 prompt_d,
                 prompt_tokens=ptok_d,
                 prompt_mask=pmask_d,
+                token_sem=tsem_d,
                 force_unconditional=False,
             )
             if abs(cfg_scale - 1.0) < 1e-5:
@@ -463,7 +632,7 @@ class LapeFlowTransformer(nn.Module):
             v_mid = guided_velocity(z_mid, min(t0 + 0.5 * dt, 1.0))
             z = z + dt * v_mid
 
-        z_raw = self.denormalize_latents(z.float())
+        z_raw = self.denormalize_latents(z.float(), tok_mean=tok_mean, tok_std=tok_std)
         return z_raw.squeeze(0).cpu()
 
     def save_checkpoint(
@@ -474,9 +643,10 @@ class LapeFlowTransformer(nn.Module):
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "format": "mvm-lape-flow-v1",
+            "format": "mvm-lape-flow-v2",
             "config": asdict(self.config),
             "state_dict": {k: v.detach().cpu() for k, v in self.state_dict().items()},
+            "prior_bank": self.prior_bank,
             "metadata": metadata or {},
         }
         torch.save(payload, out_path)
@@ -490,7 +660,8 @@ class LapeFlowTransformer(nn.Module):
         payload = torch.load(Path(path), map_location="cpu", weights_only=False)
         cfg = FlowGeneratorConfig(**payload["config"])
         model = cls(cfg)
-        model.load_state_dict(payload["state_dict"], strict=True)
+        model.load_state_dict(payload["state_dict"], strict=False)
+        model.prior_bank = payload.get("prior_bank", {})
         model.to(device).eval()
         model.requires_grad_(False)
         return model, payload.get("metadata", {})

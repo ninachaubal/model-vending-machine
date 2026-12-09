@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 import torch.nn as nn
@@ -106,7 +107,7 @@ class ConvNeXtPicoBlock(nn.Module):
 
 
 class ConvNeXtPico(nn.Module):
-    """Single-window pure-LayerNorm ConvNeXt miniature (~115K params, <950 Theta tokens)."""
+    """Single-window pure-LayerNorm ConvNeXt miniature (~117K params, ~1,390 Theta tokens)."""
 
     def __init__(
         self,
@@ -163,7 +164,7 @@ class MiniViTBlock(nn.Module):
 
 
 class MiniViT(nn.Module):
-    """Single-window miniature Vision Transformer (~108K params, ~980 Theta tokens)."""
+    """Single-window miniature Vision Transformer (~108K params, ~1,456 Theta tokens)."""
 
     def __init__(
         self,
@@ -199,7 +200,7 @@ class MiniViT(nn.Module):
 
 
 class AudioSpectrogramNet(nn.Module):
-    """Single-window 1D ConvNet over log-mel spectrograms [B, n_mels, T] with stateless LayerNorm."""
+    """Single-window 1D ConvNet over log-mel spectrograms [B, n_mels=32, T=64] with LayerNorm."""
 
     def __init__(
         self,
@@ -226,6 +227,119 @@ class AudioSpectrogramNet(nn.Module):
     def forward_features(self, x: torch.Tensor) -> torch.Tensor:
         h = self.encoder(x).mean(dim=-1)
         return self.norm(h)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.classifier(self.forward_features(x))
+
+
+_WORD_RE = re.compile(r"[a-z0-9']+")
+
+
+def featurize_texts_hashed256(
+    texts: Sequence[str], seq_len: int = 48, channels: int = 256
+) -> torch.Tensor:
+    """Tokenizer-free deterministic 256-channel word + char-3gram sequence featurizer [B, 256, seq_len].
+
+    Allows vended TextConvNetLN models to run directly on raw strings with zero external vocab files
+    and zero large embedding matrices (~260 Theta tokens total).
+    """
+    out = torch.zeros((len(texts), channels, seq_len), dtype=torch.float32)
+    for b_idx, text in enumerate(texts):
+        tokens = _WORD_RE.findall(text.lower())[:seq_len]
+        for t_idx, word in enumerate(tokens):
+            # Hash full word + character trigrams with signed projections
+            grams = [f"w:{word}"]
+            padded = f"<{word}>"
+            if len(padded) >= 3:
+                grams.extend(padded[k : k + 3] for k in range(len(padded) - 2))
+            scale = 1.0 / (len(grams) ** 0.5)
+            for g in grams:
+                h = int.from_bytes(hashlib.md5(g.encode("utf-8")).digest()[:8], "little")
+                c1 = h % channels
+                s1 = 1.0 if ((h >> 16) & 1) == 0 else -1.0
+                c2 = (h >> 20) % channels
+                s2 = 1.0 if ((h >> 36) & 1) == 0 else -1.0
+                out[b_idx, c1, t_idx] += s1 * scale
+                out[b_idx, c2, t_idx] += s2 * 0.5 * scale
+    return out
+
+
+class TextConvNetLN(nn.Module):
+    """Tokenizer-free single-window 1D Text ConvNet (~62K params, ~275 Theta tokens).
+
+    Accepts either pre-featurized [B, 256, T] tensors or a list of raw Python strings via forward_texts().
+    """
+
+    def __init__(
+        self,
+        num_outputs: int = 4,
+        in_channels: int = 256,
+        hidden_dim: int = 64,
+        out_dim: int = 96,
+    ) -> None:
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.Conv1d(in_channels, hidden_dim, kernel_size=1),
+            ChannelLayerNorm1d(hidden_dim),
+            nn.GELU(),
+        )
+        self.conv_blocks = nn.Sequential(
+            nn.Conv1d(hidden_dim, hidden_dim, kernel_size=3, padding=1),
+            ChannelLayerNorm1d(hidden_dim),
+            nn.GELU(),
+            nn.Conv1d(hidden_dim, out_dim, kernel_size=5, padding=2),
+            ChannelLayerNorm1d(out_dim),
+            nn.GELU(),
+        )
+        self.norm = nn.LayerNorm(out_dim * 2)
+        self.classifier = nn.Linear(out_dim * 2, num_outputs)
+
+    def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.conv_blocks(self.proj(x))
+        h_mean = h.mean(dim=-1)
+        h_max = h.amax(dim=-1)
+        return self.norm(torch.cat([h_mean, h_max], dim=-1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.classifier(self.forward_features(x))
+
+    def forward_texts(self, texts: Sequence[str], seq_len: int = 48) -> torch.Tensor:
+        device = next(self.parameters()).device
+        feats = featurize_texts_hashed256(texts, seq_len=seq_len).to(device)
+        return self.forward(feats)
+
+
+class TimeSeriesConvNetLN(nn.Module):
+    """Single-window multichannel time-series sensor classifier/forecaster [B, C=4, T=64]."""
+
+    def __init__(
+        self,
+        num_outputs: int = 4,
+        in_channels: int = 4,
+        widths: tuple[int, int, int] = (32, 64, 96),
+    ) -> None:
+        super().__init__()
+        c1, c2, c3 = widths
+        self.encoder = nn.Sequential(
+            nn.Conv1d(in_channels, c1, kernel_size=5, padding=2),
+            ChannelLayerNorm1d(c1),
+            nn.GELU(),
+            nn.Conv1d(c1, c2, kernel_size=5, stride=2, padding=2),
+            ChannelLayerNorm1d(c2),
+            nn.GELU(),
+            nn.Conv1d(c2, c3, kernel_size=3, stride=2, padding=1),
+            ChannelLayerNorm1d(c3),
+            nn.GELU(),
+        )
+        self.norm = nn.LayerNorm(c3 * 2)
+        self.classifier = nn.Linear(c3 * 2, num_outputs)
+
+    def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.encoder(x)
+        # Concatenate global mean and final-window state so both regime classification and forecasting work
+        h_mean = h.mean(dim=-1)
+        h_last = h[:, :, -4:].mean(dim=-1)
+        return self.norm(torch.cat([h_mean, h_last], dim=-1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.classifier(self.forward_features(x))
@@ -340,6 +454,20 @@ BLUEPRINT_CLASSES: dict[str, tuple[str, type[nn.Module], dict[str, Any]]] = {
         AudioSpectrogramNet,
         {"type": "log_mel_spectrogram", "shape": [32, 64], "sample_rate_hz": 16000},
     ),
+    "text_conv1d_ln": (
+        "text",
+        TextConvNetLN,
+        {
+            "type": "hashed256_text_sequence",
+            "shape": [256, 48],
+            "featurizer": "mvm.blueprints.featurize_texts_hashed256",
+        },
+    ),
+    "timeseries_conv1d_ln": (
+        "timeseries",
+        TimeSeriesConvNetLN,
+        {"type": "multichannel_timeseries", "shape": [4, 64], "normalization": "per_channel_zscore"},
+    ),
     "tabular_mlp_ln": (
         "tabular",
         TabularMLP,
@@ -355,6 +483,8 @@ BLUEPRINT_CLASSES: dict[str, tuple[str, type[nn.Module], dict[str, Any]]] = {
 DEFAULT_SLOT_BLUEPRINT: dict[str, str] = {
     "vision": "vision_convnext_pico",
     "audio": "audio_conv1d_ln",
+    "text": "text_conv1d_ln",
+    "timeseries": "timeseries_conv1d_ln",
     "tabular": "tabular_mlp_ln",
     "rl": "rl_policy_mlp",
 }
@@ -386,9 +516,46 @@ def _infer_slot_from_prompt(prompt: str) -> str:
             "acoustic",
             "keyword",
             "waveform",
+            "esc-50",
+            "esc50",
         )
     ):
         return "audio"
+    if any(
+        w in p
+        for w in (
+            "text ",
+            "nlp",
+            "sentiment",
+            "emotion",
+            "news",
+            "article",
+            "headline",
+            "sentence",
+            "spam",
+            "topic",
+            "document",
+            "language",
+        )
+    ):
+        return "text"
+    if any(
+        w in p
+        for w in (
+            "time-series",
+            "timeseries",
+            "time series",
+            "forecast",
+            "oscillat",
+            "waveform sensor",
+            "ecg",
+            "eeg",
+            "telemetry",
+            "anomaly stream",
+            "temporal signal",
+        )
+    ):
+        return "timeseries"
     if any(
         w in p
         for w in (
@@ -396,7 +563,11 @@ def _infer_slot_from_prompt(prompt: str) -> str:
             "reinforcement",
             "policy",
             "lunarlander",
+            "lander",
             "cartpole",
+            "pendulum",
+            "drone",
+            "waypoint",
             "control",
             "gymnasium",
             "atari",
@@ -411,16 +582,28 @@ def _infer_slot_from_prompt(prompt: str) -> str:
             "tabular",
             "structured",
             "numeric feature",
-            "sensor",
             "csv",
             "higgs",
             "credit",
             "fraud",
             "biomarker",
+            "clinical",
+            "wine",
+            "diagnosis",
         )
     ):
         return "tabular"
     return "vision"
+
+
+def _infer_blueprint_override_from_prompt(prompt: str, slot: str) -> str | None:
+    p = prompt.lower()
+    if slot == "vision":
+        if any(w in p for w in ("vit", "vision transformer", "attention", "patch")):
+            return "vision_mini_vit"
+        if "convnext" in p:
+            return "vision_convnext_pico"
+    return None
 
 
 def _infer_labels_and_outputs(
@@ -436,23 +619,40 @@ def _infer_labels_and_outputs(
     p = prompt.strip()
     pl = p.lower()
 
-    # Explicit "N-class" or "N classes" or "N actions"
-    m_num = re.search(r"\b(\d+)\s*[-]?\s*(?:class|classes|way|actions|outputs|categories)\b", pl)
+    m_num = re.search(
+        r"\b(\d+)\s*[-]?\s*(?:class|classes|way|actions|outputs|categories|step|horizon)\b",
+        pl,
+    )
     if num_outputs is None and m_num:
         num_outputs = int(m_num.group(1))
 
-    # "binary" keyword
     if num_outputs is None and "binary" in pl:
         num_outputs = 2
 
+    # Check colon comma-list first e.g. "5-class vision classifier: rocket, tiger, sunflower, oak tree, whale"
+    if ":" in p:
+        tail = p.split(":", 1)[1].strip()
+        tail_clean = re.sub(r"\([^)]*\)\s*$", "", tail).strip(" .")
+        if "," in tail_clean and not re.search(r"\b(?:vs\.?|versus)\b", tail_clean, flags=re.I):
+            parts = [
+                re.sub(r"^(?:and|or)\s+", "", item.strip(), flags=re.I).strip()
+                for item in tail_clean.split(",")
+                if item.strip()
+            ]
+            if 2 <= len(parts) <= 32 and all(len(x.split()) <= 6 for x in parts):
+                k = num_outputs if num_outputs is not None else len(parts)
+                return k, parts[:k]
+
     # Check "X vs Y" / "X versus Y" / "distinguish X from Y"
     m_vs = re.search(
-        r"(?:distinguish(?:ing)?|between|classify(?:ing)?|:)\s*([^.;:\n]+?)\s+(?:vs\.?|versus|from)\s+([^.;:\n]+)",
+        r"(?:distinguish(?:ing)?|between|classify(?:ing)?|separat(?:e|ing)|:)\s*([^.;:\n]+?)\s+(?:vs\.?|versus|from)\s+([^.;:\n]+)",
         p,
         flags=re.IGNORECASE,
     )
     if not m_vs:
-        m_vs = re.search(r"([A-Za-z0-9 _\-/]+?)\s+(?:vs\.?|versus)\s+([A-Za-z0-9 _\-/]+)", p)
+        m_vs = re.search(
+            r"([A-Za-z0-9 _\-/]+?)\s+(?:vs\.?|versus)\s+([A-Za-z0-9 _\-/]+)", p
+        )
     if m_vs:
         lhs = re.sub(
             r"^(?:distinguish(?:ing)?|classify(?:ing)?|separat(?:e|ing)|detect(?:ing)?|between)\s+",
@@ -460,24 +660,30 @@ def _infer_labels_and_outputs(
             m_vs.group(1).strip(" ,.:"),
             flags=re.IGNORECASE,
         ).strip(" ,.")
-        rhs = m_vs.group(2).strip(" ,.")
+        rhs = re.sub(r"\([^)]*\)\s*$", "", m_vs.group(2)).strip(" ,.")
         inferred = [lhs, rhs]
         k = num_outputs if num_outputs is not None else 2
         if k == 2:
             return 2, inferred
 
-    # Check colon comma-list like "Audio command classifier: yes, no, stop, go"
-    if ":" in p:
-        tail = p.split(":", 1)[1].strip()
-        # Strip trailing parenthetical notes e.g. "(16kHz)"
-        tail_clean = re.sub(r"\([^)]*\)\s*$", "", tail).strip(" .")
-        if "," in tail_clean and " vs" not in tail_clean.lower():
-            parts = [item.strip() for item in tail_clean.split(",") if item.strip()]
-            if 2 <= len(parts) <= 20 and all(len(x.split()) <= 5 for x in parts):
-                k = num_outputs if num_outputs is not None else len(parts)
-                return k, parts[:k]
+    if slot == "rl":
+        if "cartpole" in pl or "pendulum" in pl:
+            k = num_outputs if num_outputs is not None else 2
+            return k, ["push_left", "push_right"][:k]
+        if "drone" in pl or "waypoint" in pl:
+            k = num_outputs if num_outputs is not None else 4
+            return k, ["thrust_north", "thrust_south", "thrust_east", "thrust_west"][:k]
+        k = num_outputs if num_outputs is not None else 4
+        return k, ["noop", "left_thruster", "main_engine", "right_thruster"][:k]
 
-    default_k = {"vision": 2, "audio": 4, "tabular": 2, "rl": 4}.get(slot, 2)
+    default_k = {
+        "vision": 2,
+        "audio": 4,
+        "text": 4,
+        "timeseries": 4,
+        "tabular": 2,
+        "rl": 4,
+    }.get(slot, 2)
     k = num_outputs if num_outputs is not None else default_k
     return k, [f"output_{i}" for i in range(k)]
 
@@ -497,9 +703,14 @@ def route_prompt(
             )
         resolved_slot = BLUEPRINT_CLASSES[blueprint_name][0]
     else:
-        blueprint_name = DEFAULT_SLOT_BLUEPRINT[resolved_slot]
+        blueprint_name = (
+            _infer_blueprint_override_from_prompt(prompt, resolved_slot)
+            or DEFAULT_SLOT_BLUEPRINT[resolved_slot]
+        )
 
-    k, resolved_labels = _infer_labels_and_outputs(prompt, resolved_slot, num_outputs, labels)
+    k, resolved_labels = _infer_labels_and_outputs(
+        prompt, resolved_slot, num_outputs, labels
+    )
     _, _, input_spec = BLUEPRINT_CLASSES[blueprint_name]
     return BlueprintSpec(
         name=blueprint_name,

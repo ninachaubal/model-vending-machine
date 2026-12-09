@@ -9,7 +9,12 @@ import torch.nn as nn
 
 from mvm.blueprints import BLUEPRINT_CLASSES, build_blueprint_model, route_prompt
 from mvm.cli import build_parser, resolve_prompt
-from mvm.flow_generator import FlowGeneratorConfig, LapeFlowTransformer
+from mvm.flow_generator import (
+    FlowGeneratorConfig,
+    LapeFlowTransformer,
+    build_token_semantic_conditioning,
+    resolve_blueprint_token_prior,
+)
 from mvm.prompt_encoder import PromptEncoder
 from mvm.verifier import compute_r2
 
@@ -31,6 +36,8 @@ def test_all_blueprints_forward_shapes() -> None:
         "vision_convnext_pico": (2, 3, 32, 32),
         "vision_mini_vit": (2, 3, 32, 32),
         "audio_conv1d_ln": (2, 32, 64),
+        "text_conv1d_ln": (2, 256, 48),
+        "timeseries_conv1d_ln": (2, 4, 64),
         "tabular_mlp_ln": (2, 24),
         "rl_policy_mlp": (2, 8),
     }
@@ -40,6 +47,10 @@ def test_all_blueprints_forward_shapes() -> None:
         out = m(x)
         assert out.shape == (2, 5), f"{bp_name} expected (2, 5), got {out.shape}"
         assert torch.isfinite(out).all()
+        if bp_name == "text_conv1d_ln":
+            txt_out = m.forward_texts(["Breaking sports championship victory!", "New quantum chip breakthrough"])
+            assert txt_out.shape == (2, 5)
+            assert torch.isfinite(txt_out).all()
 
 
 def test_prompt_routing_modalities_and_labels() -> None:
@@ -62,6 +73,31 @@ def test_prompt_routing_modalities_and_labels() -> None:
     s4 = route_prompt("Tabular fraud detector over 24 structured numeric features")
     assert s4.slot == "tabular"
     assert s4.name == "tabular_mlp_ln"
+
+    s5 = route_prompt("Binary ViT vision transformer: distinguish rockets from tigers")
+    assert s5.slot == "vision"
+    assert s5.name == "vision_mini_vit"
+    assert s5.labels == ["rockets", "tigers"]
+
+    s6 = route_prompt("4-class text NLP emotion detector: joy, anger, sadness, fear")
+    assert s6.slot == "text"
+    assert s6.name == "text_conv1d_ln"
+    assert s6.num_outputs == 4
+    assert s6.labels == ["joy", "anger", "sadness", "fear"]
+
+    s7 = route_prompt("Binary time-series telemetry classifier: thermal drift vs spike fault")
+    assert s7.slot == "timeseries"
+    assert s7.name == "timeseries_conv1d_ln"
+    assert s7.num_outputs == 2
+
+    s8 = route_prompt("CartPole RL balancing policy shifted right")
+    assert s8.slot == "rl"
+    assert s8.num_outputs == 2
+
+    s9 = route_prompt("5-class 32x32 vision classifier: rocket, tiger, sunflower, whale, skyscraper")
+    assert s9.slot == "vision"
+    assert s9.num_outputs == 5
+    assert len(s9.labels) == 5
 
 
 def test_cli_prompt_and_prompt_file(tmp_path: Path) -> None:
@@ -138,6 +174,46 @@ def test_compute_r2() -> None:
     x = torch.linspace(-2.0, 2.0, 100)
     assert compute_r2(x, x) == pytest.approx(1.0, abs=1e-6)
     assert compute_r2(x, torch.full_like(x, x.mean())) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_per_row_semantic_and_arbitrary_k_prior() -> None:
+    from theta.tokenizer import ThetaTokenizer
+
+    tok = ThetaTokenizer()
+    m_k5 = build_blueprint_model("rl_policy_mlp", num_outputs=5).eval()
+    sd_k5 = m_k5.state_dict()
+    _, _, pos_k5 = tok.tokenize(sd_k5)
+
+    pooled = torch.full((384,), 0.5)
+    lbl_vecs = torch.eye(5, 384)
+    tsem = build_token_semantic_conditioning(pos_k5, sd_k5, pooled, lbl_vecs)
+    assert tsem.shape == (pos_k5.shape[0], 384)
+    # Find classifier.weight layer index (index 4 in PolicyMLP: fc1.w, fc1.b, norm1.w, norm1.b, fc2.w, fc2.b, norm2.w, norm2.b, classifier.w, classifier.b -> index 8)
+    f_keys = [k for k, v in sd_k5.items() if v.is_floating_point()]
+    cw_idx = f_keys.index("classifier.weight")
+    cw_rows = tsem[pos_k5[:, 0] == cw_idx]
+    assert cw_rows.shape == (5, 384)
+    assert torch.allclose(cw_rows, lbl_vecs)
+
+    # Prior bank built from K=2 tiles mean seamlessly to K=5 with isometric blueprint std
+    prior_bank = {
+        "rl_policy_mlp": {
+            "global_mean": torch.zeros(128),
+            "global_std": torch.full((128,), 0.55),
+            "layers": {
+                "classifier.weight": {
+                    "mean": torch.full((1, 128), 0.42),
+                    "std": torch.full((1, 128), 0.33),
+                    "per_row_tiled": True,
+                }
+            },
+        }
+    }
+    tm, ts = resolve_blueprint_token_prior(
+        prior_bank, "rl_policy_mlp", pos_k5, sd_k5, torch.zeros(128), torch.ones(128)
+    )
+    assert torch.allclose(tm[pos_k5[:, 0] == cw_idx], torch.full((5, 128), 0.42))
+    assert torch.allclose(ts[pos_k5[:, 0] == cw_idx], torch.full((5, 128), 0.55))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires ROCm/CUDA GPU for fast Theta-3B test")
