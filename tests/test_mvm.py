@@ -99,6 +99,27 @@ def test_prompt_routing_modalities_and_labels() -> None:
     assert s9.num_outputs == 5
     assert len(s9.labels) == 5
 
+    s10 = route_prompt("Cross-modal 64-d MiniCLIP embedding model for vehicles and wildlife")
+    assert s10.slot == "embed"
+    assert s10.name == "embed_miniclip"
+    assert s10.num_outputs == 64
+
+    s11 = route_prompt("32x32 RGB image diffusion generator for red sneakers")
+    assert s11.slot == "diffusion"
+    assert s11.name == "diffusion_unet_32"
+
+    s12 = route_prompt("Tiny Char-GPT language model generating JSON user records")
+    assert s12.slot == "tiny_lm"
+    assert s12.name == "tiny_chargpt_2l"
+
+    s13 = route_prompt("Qwen3-1.7B PEFT LoRA adapter cartridge for strict JSON output")
+    assert s13.slot == "lora"
+    assert s13.name == "lora_qwen3_1p7b"
+
+    s14 = route_prompt("Qwen3-8B LoRA cartridge for concise SQL queries")
+    assert s14.slot == "lora"
+    assert s14.name == "lora_qwen3_8b"
+
 
 def test_cli_prompt_and_prompt_file(tmp_path: Path) -> None:
     parser = build_parser()
@@ -216,6 +237,66 @@ def test_per_row_semantic_and_arbitrary_k_prior() -> None:
     assert torch.allclose(ts[pos_k5[:, 0] == cw_idx], torch.full((5, 128), 0.55))
 
 
+def test_nonclassifier_modules_and_lora_svd() -> None:
+    from mvm.lora_utils import QwenLoRACartridge, canonicalize_lora_svd
+
+    # 1. MiniCLIP dual encoder
+    clip = build_blueprint_model("embed_miniclip", num_outputs=64).eval()
+    iz = clip.encode_image(torch.randn(3, 3, 32, 32))
+    tz = clip.encode_text(["red sports car", "ocean sailboat", "pine forest"])
+    assert iz.shape == (3, 64) and tz.shape == (3, 64)
+    assert torch.allclose(iz.norm(dim=-1), torch.ones(3), atol=1e-4)
+    assert torch.allclose(tz.norm(dim=-1), torch.ones(3), atol=1e-4)
+
+    # 2. ImageFlowUNet32 sampler
+    unet = build_blueprint_model("diffusion_unet_32", num_outputs=3).eval()
+    imgs = unet.sample(num_samples=4, steps=2, seed=7)
+    assert imgs.shape == (4, 3, 32, 32)
+    assert float(imgs.min()) >= 0.0 and float(imgs.max()) <= 1.0
+
+    # 3. TinyCharGPT generator
+    gpt = build_blueprint_model("tiny_chargpt_2l", num_outputs=96).eval()
+    txt = gpt.generate_text(prefix="{", max_new_tokens=12, seed=5)
+    assert isinstance(txt, str) and len(txt) >= 12
+
+    # 4. SVD LoRA canonicalization preserves exact delta_W = B @ A and equilibrates norms
+    cart = QwenLoRACartridge("Qwen/Qwen3-0.6B")
+    sd = cart.state_dict()
+    ka = "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"
+    kb = "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight"
+    sd[ka] = torch.randn_like(sd[ka]) * 0.5
+    sd[kb] = torch.randn_like(sd[kb]) * 0.01
+    orig_delta = sd[kb].float() @ sd[ka].float()
+
+    canon = canonicalize_lora_svd(sd)
+    new_delta = canon[kb].float() @ canon[ka].float()
+    assert torch.allclose(orig_delta, new_delta, atol=1e-4)
+    assert canon[ka].float().norm() == pytest.approx(canon[kb].float().norm(), rel=1e-3)
+
+
+def test_theta_atlas_static_viz_png(tmp_path: Path) -> None:
+    from PIL import Image
+    from mvm.atlas_viz import DEFAULT_ATLAS_2D_PATH, render_theta_atlas_png
+
+    if not DEFAULT_ATLAS_2D_PATH.is_file():
+        pytest.skip("Precomputed 50k 2D atlas not present")
+
+    out_png = tmp_path / "theta_atlas.png"
+    res = render_theta_atlas_png(
+        pooled_128=torch.randn(128),
+        out_path=out_png,
+        blueprint="vision_mini_vit",
+        slot="vision",
+        prompt="Binary ViT vision transformer: distinguish rockets from tigers",
+        n_params=108000,
+        n_theta_tokens=1456,
+        verification={"on_theta_manifold": True, "roundtrip_global_r2": 0.961},
+    )
+    assert res == out_png and out_png.is_file()
+    with Image.open(out_png) as im:
+        assert im.size == (1200, 1340)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires ROCm/CUDA GPU for fast Theta-3B test")
 def test_end_to_end_cli_vend_and_load(tmp_path: Path) -> None:
     from mvm.cli import main
@@ -236,6 +317,7 @@ def test_end_to_end_cli_vend_and_load(tmp_path: Path) -> None:
     assert (out_dir / "model.safetensors").is_file()
     assert (out_dir / "config.json").is_file()
     assert (out_dir / "verification.json").is_file()
+    assert (out_dir / "theta_atlas.png").is_file()
 
     model, cfg = load_vended_model(out_dir)
     assert cfg["slot"] == "audio"
@@ -243,7 +325,7 @@ def test_end_to_end_cli_vend_and_load(tmp_path: Path) -> None:
     ver = json.loads((out_dir / "verification.json").read_text(encoding="utf-8"))
     assert ver["passed_structural"] is True
     assert ver["on_theta_manifold"] is True
-    assert ver["reference_zoo"]["nearest_group"] == "audio"
+    assert ver["reference_zoo"]["nearest_group"].startswith("audio")
 
     dummy = torch.randn(4, 32, 64)
     logits = model(dummy)

@@ -21,6 +21,9 @@ class FlowGeneratorConfig:
     num_heads: int = 6
     mlp_ratio: int = 4
     prompt_dropout: float = 0.12
+    subspace_rank: int = 48
+    subspace_layers: int = 4
+    max_blueprints: int = 32
 
 
 class Sinusoidal1D(nn.Module):
@@ -151,6 +154,102 @@ class DiTFlowBlock(nn.Module):
         return x
 
 
+class SubspaceModeFlowNet(nn.Module):
+    """Conditional Flow Matching Transformer over blueprint eigen-weight coordinates [B, R_max].
+
+    Eliminates neuron-permutation spectral collapse across unordered hidden layers by assigning each
+    orthonormal eigen-model mode `(bp_id, m)` a learned mode query that cross-attends directly to the
+    ordered prompt word tokens while interacting across modes via AdaLN-Zero self-attention.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        num_layers: int = 4,
+        max_rank: int = 48,
+        max_blueprints: int = 32,
+        mlp_ratio: int = 4,
+    ) -> None:
+        super().__init__()
+        self.max_rank = max_rank
+        self.max_blueprints = max_blueprints
+        self.c_in = nn.Linear(1, d_model)
+        self.mode_emb = nn.Parameter(torch.zeros(1, max_rank, d_model))
+        self.bp_mode_emb = nn.Embedding(max_blueprints * max_rank, d_model)
+        self.bp_cond_emb = nn.Embedding(max_blueprints, d_model)
+        nn.init.normal_(self.mode_emb, std=0.02)
+        nn.init.normal_(self.bp_mode_emb.weight, std=0.02)
+        nn.init.normal_(self.bp_cond_emb.weight, std=0.02)
+
+        self.blocks = nn.ModuleList(
+            [
+                DiTFlowBlock(d_model=d_model, num_heads=num_heads, mlp_ratio=mlp_ratio)
+                for _ in range(num_layers)
+            ]
+        )
+        self.final_norm = nn.LayerNorm(d_model, elementwise_affine=False, eps=1e-6)
+        self.final_adaln = nn.Sequential(nn.SiLU(), nn.Linear(d_model, 2 * d_model))
+        self.v_out = nn.Linear(d_model, 1)
+        nn.init.zeros_(self.final_adaln[-1].weight)
+        nn.init.zeros_(self.final_adaln[-1].bias)
+        nn.init.zeros_(self.v_out.weight)
+        nn.init.zeros_(self.v_out.bias)
+
+    def forward(
+        self,
+        c_t: torch.Tensor,
+        bp_ids: torch.Tensor,
+        cond_base: torch.Tensor,
+        prompt_ctx: torch.Tensor,
+        prompt_mask: torch.Tensor | None = None,
+        mode_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b, r = c_t.shape
+        bp_clamped = bp_ids.long().clamp(0, self.max_blueprints - 1)
+        mode_idx = torch.arange(r, device=c_t.device).unsqueeze(0).expand(b, r)
+        flat_idx = bp_clamped.unsqueeze(1) * self.max_rank + mode_idx
+
+        x = (
+            self.c_in(c_t.unsqueeze(-1))
+            + self.mode_emb[:, :r].to(c_t.dtype)
+            + self.bp_mode_emb(flat_idx).to(c_t.dtype)
+        )
+        cond = cond_base + self.bp_cond_emb(bp_clamped).to(c_t.dtype)
+        for blk in self.blocks:
+            x = blk(
+                x,
+                cond,
+                prompt_ctx=prompt_ctx,
+                prompt_mask=prompt_mask,
+                valid_mask=mode_mask,
+            )
+        shift, scale = self.final_adaln(cond).chunk(2, dim=-1)
+        x = _modulate(self.final_norm(x), shift, scale)
+        v = self.v_out(x).squeeze(-1)
+        if mode_mask is not None:
+            v = v * mode_mask.to(v.dtype)
+        return v
+
+
+def split_body_and_head_masks(
+    pos: torch.Tensor,
+    reference_state_dict: dict[str, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(body_mask, head_mask)` over `[L]` tokens, isolating top-level variable-arity `classifier.{weight,bias}`."""
+    floating_keys = [
+        k
+        for k, v in reference_state_dict.items()
+        if torch.is_tensor(v) and v.is_floating_point() and v.numel() > 0
+    ]
+    layer_col = pos[:, 0].long()
+    head_mask = torch.zeros(pos.shape[0], dtype=torch.bool, device=pos.device)
+    for layer_idx, key_name in enumerate(floating_keys):
+        if key_name in ("classifier.weight", "classifier.bias"):
+            head_mask |= layer_col == layer_idx
+    return ~head_mask, head_mask
+
+
 def compute_layer_balance_weights(
     pos: torch.Tensor, valid_mask: torch.Tensor, max_boost: float = 45.0
 ) -> torch.Tensor:
@@ -168,9 +267,11 @@ def compute_layer_balance_weights(
         per_tok = (float(n_val) / (n_layers * counts.float().clamp(min=1.0))).clamp(
             max=max_boost
         )
-        # Extra 2x focus on the final two tensor layers (classifier.weight and classifier.bias)
         max_lid = int(layers_i.max().item())
-        is_head = (layers_i >= max(max_lid - 1, 0)).float()
+        if n_layers <= 64:
+            is_head = (layers_i >= max(max_lid - 1, 0)).float()
+        else:
+            is_head = torch.zeros_like(layers_i, dtype=torch.float32)
         blended = (0.35 + 0.65 * per_tok[inv]) * (1.0 + 1.5 * is_head)
         blended = blended / blended.mean().clamp(min=1e-6)
         weights[i, vm] = blended
@@ -183,11 +284,7 @@ def build_token_semantic_conditioning(
     pooled_prompt: torch.Tensor,
     label_vecs: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Assign dedicated per-row label conditioning [L, prompt_dim] exclusively on output head rows.
-
-    Backbone tokens receive zeros (so 100% of `token_sem_in` capacity maps `label_vecs[r]` -> output row r,
-    while backbone tokens receive task context via AdaLN + prompt-token cross-attention).
-    """
+    """Assign dedicated per-row label conditioning [L, prompt_dim] exclusively on top-level classifier head rows."""
     l = pos.shape[0]
     d_p = pooled_prompt.numel()
     tok_sem = torch.zeros((l, d_p), dtype=torch.float32)
@@ -204,12 +301,12 @@ def build_token_semantic_conditioning(
     row_col = pos[:, 1].long()
 
     for layer_idx, key_name in enumerate(floating_keys):
-        if key_name.endswith("classifier.weight"):
+        if key_name == "classifier.weight":
             mask = layer_col == layer_idx
             if bool(mask.any()):
                 rows = row_col[mask].clamp(0, k_labels - 1)
                 tok_sem[mask] = label_vecs[rows].float()
-        elif key_name.endswith("classifier.bias"):
+        elif key_name == "classifier.bias":
             mask = layer_col == layer_idx
             if bool(mask.any()):
                 mean_lbl = F.normalize(label_vecs.float().mean(dim=0), dim=0)
@@ -225,11 +322,7 @@ def resolve_blueprint_token_prior(
     fallback_mean: torch.Tensor,
     fallback_std: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build isometric per-blueprint [L, 128] normalization stats preserving true cross-layer variance.
-
-    Centers each layer around its blueprint mean while using a single shared 128-d blueprint std scale
-    so frozen low-variance layers are NOT artificially noise-amplified relative to high-variance heads.
-    """
+    """Build isometric per-blueprint [L, 128] normalization stats preserving true cross-layer variance."""
     l = pos.shape[0]
     d_lat = fallback_mean.numel()
     if not prior_bank or blueprint_name not in prior_bank:
@@ -269,7 +362,15 @@ def resolve_blueprint_token_prior(
 
 
 class LapeFlowTransformer(nn.Module):
-    """Architecture- and modality-agnostic Conditional Flow Matching model over Theta latents."""
+    """Dual-Manifold Conditional Flow Matching model over Theta-3B latents.
+
+    Combines:
+      1) Orthonormal Blueprint Eigen-Subspace Flow (`subspace_net`) for full-network / fixed-topology body
+         synthesis (eliminating high-dimensional neuron-permutation noise on Diffusion, Tiny-LM, LoRA, Embed,
+         RL, and classifier backbones), and
+      2) Per-Row Semantic Token DiT Flow (`blocks`) for variable-arity `classifier.{weight,bias}` heads
+         (supporting arbitrary unseen `num_outputs=K` and exact class-order polarity).
+    """
 
     def __init__(self, config: FlowGeneratorConfig) -> None:
         super().__init__()
@@ -337,6 +438,15 @@ class LapeFlowTransformer(nn.Module):
         nn.init.zeros_(self.final_adaln[-1].bias)
         nn.init.zeros_(self.v_out.weight)
         nn.init.zeros_(self.v_out.bias)
+
+        self.subspace_net = SubspaceModeFlowNet(
+            d_model=d,
+            num_heads=config.num_heads,
+            num_layers=config.subspace_layers,
+            max_rank=config.subspace_rank,
+            max_blueprints=config.max_blueprints,
+            mlp_ratio=config.mlp_ratio,
+        )
 
         self.register_buffer("z_mean", torch.zeros(config.latent_dim))
         self.register_buffer("z_std", torch.ones(config.latent_dim))
@@ -504,6 +614,73 @@ class LapeFlowTransformer(nn.Module):
             v = v * valid_mask.unsqueeze(-1).to(v.dtype)
         return v
 
+    def forward_subspace(
+        self,
+        c_t: torch.Tensor,
+        t: torch.Tensor,
+        bp_ids: torch.Tensor,
+        prompt_emb: torch.Tensor | None,
+        prompt_tokens: torch.Tensor | None = None,
+        prompt_mask: torch.Tensor | None = None,
+        mode_mask: torch.Tensor | None = None,
+        force_unconditional: bool = False,
+    ) -> torch.Tensor:
+        b = c_t.shape[0]
+        p_pool, p_ctx, p_mask, _ = self._prepare_prompt_context(
+            b=b,
+            l=1,
+            dtype=c_t.dtype,
+            device=c_t.device,
+            prompt_emb=prompt_emb,
+            prompt_tokens=prompt_tokens,
+            prompt_mask=prompt_mask,
+            token_sem=None,
+            force_unconditional=force_unconditional,
+        )
+        t_cond = self.time_mlp(self.time_sin(t * 1000.0)).to(c_t.dtype)
+        p_cond = self.prompt_mlp(p_pool)
+        cond_base = t_cond + p_cond
+        return self.subspace_net(
+            c_t=c_t,
+            bp_ids=bp_ids,
+            cond_base=cond_base,
+            prompt_ctx=p_ctx,
+            prompt_mask=p_mask,
+            mode_mask=mode_mask,
+        )
+
+    def compute_subspace_flow_loss(
+        self,
+        c_target: torch.Tensor,
+        bp_ids: torch.Tensor,
+        mode_mask: torch.Tensor,
+        prompt_emb: torch.Tensor,
+        prompt_tokens: torch.Tensor | None = None,
+        prompt_mask: torch.Tensor | None = None,
+        mode_weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b = c_target.shape[0]
+        c_0 = torch.randn_like(c_target)
+        u = torch.randn(b, device=c_target.device)
+        t = torch.sigmoid(u).clamp(1e-4, 1.0 - 1e-4)
+        tv = t.view(b, 1)
+        c_t = (1.0 - tv) * c_0 + tv * c_target
+        v_target = c_target - c_0
+
+        v_pred = self.forward_subspace(
+            c_t=c_t,
+            t=t,
+            bp_ids=bp_ids,
+            prompt_emb=prompt_emb,
+            prompt_tokens=prompt_tokens,
+            prompt_mask=prompt_mask,
+            mode_mask=mode_mask,
+        )
+        sq = (v_pred - v_target).pow(2)
+        w = mode_mask.float() if mode_weights is None else (mode_weights * mode_mask.float())
+        per_sample = (sq * w).sum(dim=-1) / w.sum(dim=-1).clamp(min=1.0)
+        return per_sample.mean()
+
     def compute_flow_loss(
         self,
         z_target_raw: torch.Tensor,
@@ -546,61 +723,46 @@ class LapeFlowTransformer(nn.Module):
         return per_sample.mean()
 
     @torch.inference_mode()
-    def sample(
+    def _sample_token_subset(
         self,
         pos: torch.Tensor,
         lape: torch.Tensor,
         prompt_emb: torch.Tensor,
-        prompt_tokens: torch.Tensor | None = None,
-        prompt_mask: torch.Tensor | None = None,
-        token_sem: torch.Tensor | None = None,
-        tok_mean: torch.Tensor | None = None,
-        tok_std: torch.Tensor | None = None,
-        steps: int = 32,
-        cfg_scale: float = 2.0,
-        seed: int = 42,
+        prompt_tokens: torch.Tensor | None,
+        prompt_mask: torch.Tensor | None,
+        token_sem: torch.Tensor | None,
+        tok_mean: torch.Tensor | None,
+        tok_std: torch.Tensor | None,
+        steps: int,
+        cfg_scale: float,
+        seed: int,
     ) -> torch.Tensor:
-        """Integrate rectified flow ODE from t=0 -> t=1 using 2nd-order midpoint method."""
         device = next(self.parameters()).device
         dtype = next(self.parameters()).dtype
-        if pos.ndim == 2:
-            pos = pos.unsqueeze(0)
-        if lape.ndim == 2:
-            lape = lape.unsqueeze(0)
-        if prompt_emb.ndim == 1:
-            prompt_emb = prompt_emb.unsqueeze(0)
-        if prompt_tokens is not None and prompt_tokens.ndim == 2:
-            prompt_tokens = prompt_tokens.unsqueeze(0)
-        if prompt_mask is not None and prompt_mask.ndim == 1:
-            prompt_mask = prompt_mask.unsqueeze(0)
-        if token_sem is not None and token_sem.ndim == 2:
-            token_sem = token_sem.unsqueeze(0)
-        if tok_mean is not None and tok_mean.ndim == 2:
-            tok_mean = tok_mean.unsqueeze(0)
-        if tok_std is not None and tok_std.ndim == 2:
-            tok_std = tok_std.unsqueeze(0)
+        pos_b = pos.unsqueeze(0) if pos.ndim == 2 else pos
+        lape_b = lape.unsqueeze(0) if lape.ndim == 2 else lape
+        p_emb = prompt_emb.unsqueeze(0) if prompt_emb.ndim == 1 else prompt_emb
+        p_tok = prompt_tokens.unsqueeze(0) if (prompt_tokens is not None and prompt_tokens.ndim == 2) else prompt_tokens
+        p_mask = prompt_mask.unsqueeze(0) if (prompt_mask is not None and prompt_mask.ndim == 1) else prompt_mask
+        t_sem = token_sem.unsqueeze(0) if (token_sem is not None and token_sem.ndim == 2) else token_sem
+        t_mean = tok_mean.unsqueeze(0) if (tok_mean is not None and tok_mean.ndim == 2) else tok_mean
+        t_std = tok_std.unsqueeze(0) if (tok_std is not None and tok_std.ndim == 2) else tok_std
 
-        b, l, _ = pos.shape
+        b, l, _ = pos_b.shape
         gen = torch.Generator(device="cpu").manual_seed(seed)
-        z = torch.randn(
-            (b, l, self.config.latent_dim), generator=gen, dtype=torch.float32
-        ).to(device=device, dtype=dtype)
-        pos_d = pos.to(device=device)
-        lape_d = lape.to(device=device, dtype=dtype)
-        prompt_d = prompt_emb.to(device=device, dtype=dtype)
-        ptok_d = (
-            prompt_tokens.to(device=device, dtype=dtype)
-            if prompt_tokens is not None
-            else None
+        z = torch.randn((b, l, self.config.latent_dim), generator=gen, dtype=torch.float32).to(
+            device=device, dtype=dtype
         )
-        pmask_d = prompt_mask.to(device=device) if prompt_mask is not None else None
-        tsem_d = (
-            token_sem.to(device=device, dtype=dtype) if token_sem is not None else None
-        )
+        pos_d = pos_b.to(device=device)
+        lape_d = lape_b.to(device=device, dtype=dtype)
+        prompt_d = p_emb.to(device=device, dtype=dtype)
+        ptok_d = p_tok.to(device=device, dtype=dtype) if p_tok is not None else None
+        pmask_d = p_mask.to(device=device) if p_mask is not None else None
+        tsem_d = t_sem.to(device=device, dtype=dtype) if t_sem is not None else None
 
         dt = 1.0 / max(steps, 1)
 
-        def guided_velocity(z_cur: torch.Tensor, t_scalar: float) -> torch.Tensor:
+        def guided_v(z_cur: torch.Tensor, t_scalar: float) -> torch.Tensor:
             t_vec = torch.full((b,), t_scalar, device=device, dtype=torch.float32)
             v_cond = self.forward(
                 z_cur,
@@ -627,13 +789,164 @@ class LapeFlowTransformer(nn.Module):
 
         for step_idx in range(max(steps, 1)):
             t0 = step_idx * dt
-            v0 = guided_velocity(z, t0)
+            v0 = guided_v(z, t0)
             z_mid = z + 0.5 * dt * v0
-            v_mid = guided_velocity(z_mid, min(t0 + 0.5 * dt, 1.0))
+            v_mid = guided_v(z_mid, min(t0 + 0.5 * dt, 1.0))
             z = z + dt * v_mid
 
-        z_raw = self.denormalize_latents(z.float(), tok_mean=tok_mean, tok_std=tok_std)
-        return z_raw.squeeze(0).cpu()
+        return self.denormalize_latents(z.float(), tok_mean=t_mean, tok_std=t_std).squeeze(0).cpu()
+
+    @torch.inference_mode()
+    def _sample_subspace_body(
+        self,
+        sub_spec: dict[str, Any],
+        prompt_emb: torch.Tensor,
+        prompt_tokens: torch.Tensor | None,
+        prompt_mask: torch.Tensor | None,
+        steps: int,
+        cfg_scale: float,
+        seed: int,
+    ) -> torch.Tensor:
+        device = next(self.parameters()).device
+        dtype = next(self.parameters()).dtype
+        r_max = self.config.subspace_rank
+        r_eff = int(sub_spec["r_eff"])
+        bp_id = int(sub_spec["bp_id"])
+
+        p_emb = (prompt_emb.unsqueeze(0) if prompt_emb.ndim == 1 else prompt_emb).to(device=device, dtype=dtype)
+        p_tok = (
+            (prompt_tokens.unsqueeze(0) if prompt_tokens.ndim == 2 else prompt_tokens).to(device=device, dtype=dtype)
+            if prompt_tokens is not None
+            else None
+        )
+        p_mask = (
+            (prompt_mask.unsqueeze(0) if prompt_mask.ndim == 1 else prompt_mask).to(device=device)
+            if prompt_mask is not None
+            else None
+        )
+
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        c = torch.randn((1, r_max), generator=gen, dtype=torch.float32).to(device=device, dtype=dtype)
+        mode_mask = torch.zeros((1, r_max), dtype=torch.bool, device=device)
+        mode_mask[:, :r_eff] = True
+        c = c * mode_mask.to(c.dtype)
+        bp_ids = torch.tensor([bp_id], dtype=torch.long, device=device)
+
+        dt = 1.0 / max(steps, 1)
+
+        def guided_vc(c_cur: torch.Tensor, t_scalar: float) -> torch.Tensor:
+            t_vec = torch.full((1,), t_scalar, device=device, dtype=torch.float32)
+            v_cond = self.forward_subspace(
+                c_cur,
+                t_vec,
+                bp_ids,
+                p_emb,
+                prompt_tokens=p_tok,
+                prompt_mask=p_mask,
+                mode_mask=mode_mask,
+                force_unconditional=False,
+            )
+            if abs(cfg_scale - 1.0) < 1e-5:
+                return v_cond
+            v_uncond = self.forward_subspace(
+                c_cur,
+                t_vec,
+                bp_ids,
+                None,
+                mode_mask=mode_mask,
+                force_unconditional=True,
+            )
+            return v_uncond + cfg_scale * (v_cond - v_uncond)
+
+        for step_idx in range(max(steps, 1)):
+            t0 = step_idx * dt
+            v0 = guided_vc(c, t0)
+            c_mid = c + 0.5 * dt * v0
+            v_mid = guided_vc(c_mid, min(t0 + 0.5 * dt, 1.0))
+            c = c + dt * v_mid
+
+        c_act = c[0, :r_eff].float().cpu()
+        scales = sub_spec["scales"].float().cpu()[:r_eff]
+        basis_vh = sub_spec["basis_vh"].float().cpu()[:r_eff]  # [r_eff, L_body * 128]
+        mean_body = sub_spec["mean_body"].float().cpu()        # [L_body, 128]
+        delta_flat = (c_act * scales) @ basis_vh
+        return mean_body + delta_flat.reshape_as(mean_body)
+
+    @torch.inference_mode()
+    def sample(
+        self,
+        pos: torch.Tensor,
+        lape: torch.Tensor,
+        prompt_emb: torch.Tensor,
+        prompt_tokens: torch.Tensor | None = None,
+        prompt_mask: torch.Tensor | None = None,
+        token_sem: torch.Tensor | None = None,
+        tok_mean: torch.Tensor | None = None,
+        tok_std: torch.Tensor | None = None,
+        steps: int = 32,
+        cfg_scale: float = 2.0,
+        seed: int = 42,
+        blueprint_name: str | None = None,
+        reference_state_dict: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Synthesize full single-window Theta latents `[L, 128]` via Dual-Manifold Rectified Flow."""
+        pos_2d = pos.squeeze(0) if pos.ndim == 3 else pos
+        lape_2d = lape.squeeze(0) if lape.ndim == 3 else lape
+        tsem_2d = token_sem.squeeze(0) if (token_sem is not None and token_sem.ndim == 3) else token_sem
+        tmean_2d = tok_mean.squeeze(0) if (tok_mean is not None and tok_mean.ndim == 3) else tok_mean
+        tstd_2d = tok_std.squeeze(0) if (tok_std is not None and tok_std.ndim == 3) else tok_std
+
+        if (
+            blueprint_name is not None
+            and reference_state_dict is not None
+            and self.prior_bank
+            and blueprint_name in self.prior_bank
+            and "subspace" in self.prior_bank[blueprint_name]
+        ):
+            sub_spec = self.prior_bank[blueprint_name]["subspace"]
+            body_mask, head_mask = split_body_and_head_masks(pos_2d, reference_state_dict)
+            n_body = int(body_mask.sum().item())
+            if n_body == int(sub_spec["mean_body"].shape[0]):
+                out = torch.empty((pos_2d.shape[0], self.config.latent_dim), dtype=torch.float32)
+                if n_body > 0:
+                    out[body_mask] = self._sample_subspace_body(
+                        sub_spec=sub_spec,
+                        prompt_emb=prompt_emb,
+                        prompt_tokens=prompt_tokens,
+                        prompt_mask=prompt_mask,
+                        steps=steps,
+                        cfg_scale=cfg_scale,
+                        seed=seed,
+                    )
+                if bool(head_mask.any()):
+                    out[head_mask] = self._sample_token_subset(
+                        pos=pos_2d[head_mask],
+                        lape=lape_2d[head_mask],
+                        prompt_emb=prompt_emb,
+                        prompt_tokens=prompt_tokens,
+                        prompt_mask=prompt_mask,
+                        token_sem=tsem_2d[head_mask] if tsem_2d is not None else None,
+                        tok_mean=tmean_2d[head_mask] if tmean_2d is not None else None,
+                        tok_std=tstd_2d[head_mask] if tstd_2d is not None else None,
+                        steps=steps,
+                        cfg_scale=cfg_scale,
+                        seed=seed + 17,
+                    )
+                return out
+
+        return self._sample_token_subset(
+            pos=pos_2d,
+            lape=lape_2d,
+            prompt_emb=prompt_emb,
+            prompt_tokens=prompt_tokens,
+            prompt_mask=prompt_mask,
+            token_sem=tsem_2d,
+            tok_mean=tmean_2d,
+            tok_std=tstd_2d,
+            steps=steps,
+            cfg_scale=cfg_scale,
+            seed=seed,
+        )
 
     def save_checkpoint(
         self,
@@ -643,7 +956,7 @@ class LapeFlowTransformer(nn.Module):
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "format": "mvm-lape-flow-v2",
+            "format": "mvm-lape-flow-v3",
             "config": asdict(self.config),
             "state_dict": {k: v.detach().cpu() for k, v in self.state_dict().items()},
             "prior_bank": self.prior_bank,
@@ -662,6 +975,5 @@ class LapeFlowTransformer(nn.Module):
         model = cls(cfg)
         model.load_state_dict(payload["state_dict"], strict=False)
         model.prior_bank = payload.get("prior_bank", {})
-        model.to(device).eval()
-        model.requires_grad_(False)
+        model = model.to(device).eval()
         return model, payload.get("metadata", {})

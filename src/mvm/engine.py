@@ -120,6 +120,8 @@ def vend_model(
             steps=steps,
             cfg_scale=cfg_scale,
             seed=seed,
+            blueprint_name=spec.name,
+            reference_state_dict=prep.reference_state_dict,
         )
         generator_mode = "lape_flow_matching"
     else:
@@ -140,6 +142,36 @@ def vend_model(
     # Sanity-load into fresh module to guarantee strict loadability
     skeleton.load_state_dict(decoded_sd, strict=True)
 
+    extra_artifacts: dict[str, Any] = {}
+    if spec.slot == "lora":
+        from .lora_utils import QwenLoRACartridge, write_peft_companion_files
+
+        if isinstance(skeleton, QwenLoRACartridge):
+            write_peft_companion_files(out_dir, skeleton)
+            extra_artifacts["peft_adapter_config"] = str(out_dir / "adapter_config.json")
+            extra_artifacts["peft_adapter_weights"] = str(out_dir / "adapter_model.safetensors")
+    elif spec.slot == "diffusion" and hasattr(skeleton, "sample"):
+        try:
+            import numpy as np
+            from PIL import Image
+
+            imgs = skeleton.to(exec_device).sample(num_samples=16, steps=24, seed=seed)  # [16, 3, 32, 32]
+            grid = imgs.reshape(4, 4, 3, 32, 32).permute(0, 3, 1, 4, 2).reshape(128, 128, 3)
+            arr = (grid.numpy() * 255.0).clip(0, 255).astype(np.uint8)
+            preview_path = out_dir / "samples_preview.png"
+            Image.fromarray(arr).resize((256, 256), Image.NEAREST).save(preview_path)
+            extra_artifacts["samples_preview_png"] = str(preview_path)
+        except Exception:
+            pass
+    elif spec.slot == "tiny_lm" and hasattr(skeleton, "generate_text"):
+        try:
+            sample_txt = skeleton.to(exec_device).generate_text(
+                prefix="\n", max_new_tokens=64, temperature=0.35, seed=seed
+            )
+            extra_artifacts["sample_generation"] = sample_txt
+        except Exception:
+            pass
+
     ref_zoo_embs = None
     if "reference_zoo_embeddings" in ckpt_meta:
         ref_zoo_embs = {
@@ -159,13 +191,38 @@ def vend_model(
             json.dumps(verification_report, indent=2) + "\n", encoding="utf-8"
         )
 
+    # Render static 50k Theta latent-space visualization PNG with prominent beacon dot
+    try:
+        from .atlas_viz import render_theta_atlas_png
+
+        pooled_vec = (
+            verification_report.get("pooled_embedding")
+            if verification_report is not None and "pooled_embedding" in verification_report
+            else latents[: prep.n_valid_tokens].float().mean(dim=0)
+        )
+        atlas_png_path = render_theta_atlas_png(
+            pooled_128=pooled_vec,
+            out_path=out_dir / "theta_atlas.png",
+            blueprint=spec.name,
+            slot=spec.slot,
+            prompt=prompt,
+            n_params=prep.n_total_params,
+            n_theta_tokens=prep.n_valid_tokens,
+            verification=verification_report,
+        )
+        if atlas_png_path is not None:
+            extra_artifacts["theta_atlas_png"] = str(atlas_png_path)
+    except Exception:
+        pass
+
     total_elapsed = time.time() - t_start
     config_payload = {
-        "mvm_version": "0.1.0",
+        "mvm_version": "0.3.0",
         "prompt": prompt,
         **spec.to_dict(),
         "n_params": prep.n_total_params,
         "n_theta_tokens": prep.n_valid_tokens,
+        "extra_artifacts": extra_artifacts,
         "provenance": {
             "generator_mode": generator_mode,
             "generator_checkpoint": str(resolved_ckpt) if resolved_ckpt else None,
@@ -192,6 +249,7 @@ def vend_model(
         "n_theta_tokens": prep.n_valid_tokens,
         "generator_mode": generator_mode,
         "total_seconds": round(total_elapsed, 3),
+        **({"artifacts": extra_artifacts} if extra_artifacts else {}),
     }
     if verification_report is not None:
         atlas_info = verification_report.get("theta_50k_atlas") or {}
@@ -238,4 +296,22 @@ def verify_model_directory(
     (directory / "verification.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )
+    try:
+        from .atlas_viz import render_theta_atlas_png
+
+        cfg_path = directory / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+        if "pooled_embedding" in report:
+            render_theta_atlas_png(
+                pooled_128=report["pooled_embedding"],
+                out_path=directory / "theta_atlas.png",
+                blueprint=str(cfg.get("blueprint", "verified_model")),
+                slot=str(cfg.get("slot", "verified")),
+                prompt=str(cfg.get("prompt", "")),
+                n_params=report.get("n_params"),
+                n_theta_tokens=report.get("n_theta_tokens"),
+                verification=report,
+            )
+    except Exception:
+        pass
     return report

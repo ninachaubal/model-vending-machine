@@ -241,6 +241,7 @@ class ThetaVerifier:
             "per_layer_latent_norm": per_layer_latent_norm,
             "pooled_embedding_norm": round(float(pooled_128.norm().item()), 5),
             "pooled_embedding_preview": [round(float(v), 5) for v in pooled_128[:8].tolist()],
+            "pooled_embedding": [round(float(v), 6) for v in pooled_128.tolist()],
             "theta_50k_atlas": atlas_report,
             "reference_zoo": zoo_report,
             "layers": layer_stats,

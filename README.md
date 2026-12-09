@@ -2,56 +2,68 @@
 
 **Model Vending Machine (`mvm`)** — a zero-shot synthetic neural network generator built on top of Weight Space Labs' **Theta-3B** (`weightspacelabs/theta-3B`).
 
-Give `mvm` a natural-language prompt (as a string or from a file), and **one unified `LapeFlowTransformer` checkpoint** (`runs/generator/best.pt`) synthesizes functional single-window ($\le 2,048$ Theta tokens) model weights across **6 modalities, 7 neural architectures, and arbitrary $K$-way output heads** directly in Theta's 128-d continuous latent space, decodes them to `.safetensors` with **zero target-data gradient steps ($K=0$)**, and verifies the generated network in Theta's embedding space.
+Give `mvm` a natural-language prompt (as a string or from a file), and **one unified Dual-Manifold `LapeFlowTransformer` checkpoint** (`runs/generator/best.pt`) synthesizes functional single-window ($\le 2,048$ Theta tokens) model weights across **10 model slots and 11 neural blueprints** — spanning classifiers (`K=2..N`), closed-loop RL policies, cross-modal MiniCLIP embedding models, `32×32` RGB diffusion/flow image generators, causal Character-GPT micro-LMs, and full 28-layer `Qwen/Qwen3-1.7B` PEFT LoRA cartridges — directly in Theta's 128-d continuous latent space with **zero target-data gradient steps ($K=0$)**. Every output folder automatically includes a static **50,000-model Theta latent-space map (`theta_atlas.png`)** marking where the synthesized model landed.
 
 See [JOURNAL.md](JOURNAL.md) for chronological experiments, diagnostic findings, and run artifacts, and [AGENTS.md](AGENTS.md) for engineering conventions and ROCm setup.
 
 ## CLI Usage
 
 ```bash
-# Vision (120 real concepts across CIFAR-100, CIFAR-10, and Fashion-MNIST; supports ConvNeXt-Pico & Mini-ViT):
-.venv/bin/mvm --prompt "Binary 32x32 vision classifier: distinguish rocket from tiger" --out ./runs/m-vision
+# 1. Cross-Modal 64-d Image+Text Embedding Model (MiniCLIP, 1,153 Theta tokens):
+.venv/bin/mvm --prompt "Cross-modal 64-d MiniCLIP image-text embedding model for marine vessels and botanical flora" --out ./runs/m-embed
+
+# 2. 32x32 RGB Image Diffusion / Flow Generator (1,988 Theta tokens; also renders samples_preview.png):
+.venv/bin/mvm --prompt "32x32 RGB image diffusion generator for ivory white t-shirt" --out ./runs/m-diffusion
+
+# 3. Causal ASCII Character-GPT Micro-LM (1,956 Theta tokens; includes sample_generation in config.json):
+.venv/bin/mvm --prompt "Tiny Char-GPT language model generating SQL SELECT query statements for island crew roster records" --out ./runs/m-chargpt
+
+# 4. Full 28-Layer Qwen3-1.7B PEFT LoRA Cartridge (1,568 Theta tokens; writes adapter_config.json + adapter_model.safetensors):
+.venv/bin/mvm --prompt "Qwen3-1.7B PEFT LoRA adapter cartridge emitting strict JSON card objects in pirate high-seas ahoy style" --out ./runs/m-lora
+
+# 5. Classifiers & Closed-Loop RL Control (Vision ConvNeXt-Pico / Mini-ViT, Audio, Text, Time-Series, Tabular, LunarLander):
 .venv/bin/mvm --prompt "5-class 32x32 vision classifier: rocket, tiger, sunflower, whale, skyscraper" --out ./runs/m-vision-5way
 .venv/bin/mvm --prompt "Binary ViT vision transformer: distinguish airplanes from cats" --out ./runs/m-vit
-
-# Real Audio (Spoken Digits 0-9 + ESC-50 real environmental sounds):
-.venv/bin/mvm --prompt "Binary 16kHz audio classifier: distinguish dog from rain" --out ./runs/m-audio
-
-# Real Text / NLP (tokenizer-free raw-string classifier trained on AG News + Emotion):
+.venv/bin/mvm --prompt "Binary 16kHz audio classifier: distinguish spoken digit three from spoken digit eight" --out ./runs/m-audio
 .venv/bin/mvm --prompt "4-class text NLP classifier: joy, anger, sadness, fear" --out ./runs/m-text
-
-# Time-Series, Tabular (UCI + telemetry), and Closed-Loop RL Control:
-.venv/bin/mvm --prompt "Binary time-series telemetry classifier: distinguish thermal upward drift from impulse spike fault" --out ./runs/m-ts
 .venv/bin/mvm --prompt "High-gravity east-pad LunarLander RL thruster control policy" --out ./runs/m-rl
 
-# Or from a prompt file / verify an existing model directory:
+# Or from a prompt file / re-verify & render theta_atlas.png on any existing model directory:
 .venv/bin/mvm --prompt-file ./runs/sample_prompt.txt --out ./runs/m-tabular
-.venv/bin/mvm --verify-dir ./runs/m-vision
+.venv/bin/mvm --verify-dir ./runs/m-lora
 ```
 
 Each output directory contains:
 - `model.safetensors` — synthesized floating-point parameters decoded by Theta-3B
+- `theta_atlas.png` — static 50,000-model Theta-3B t-SNE atlas visualization (matching Weight Space Labs' `theta.html` palette) with a prominent bullseye marker, top-5 neighbor rings, and manifold/lineage summary footer
 - `config.json` — blueprint architecture, input specification, output labels, and generation provenance
-- `verification.json` — Theta-3B latent verification report (`on_theta_manifold`, `roundtrip_global_r2`, `roundtrip_matrix_r2`, 128-d pooled embedding, 50k Hugging Face atlas neighborhood, and blueprint-lineage cosine similarity)
+- `verification.json` — Theta-3B latent verification report (`on_theta_manifold`, `roundtrip_global_r2`, `roundtrip_matrix_r2`, 128-d `pooled_embedding`, 50k Hugging Face atlas neighborhood, and blueprint-lineage cosine similarity)
+- Companion family artifacts: `samples_preview.png` (for `diffusion`), `adapter_config.json` + `adapter_model.safetensors` (for `lora`), and `sample_generation` (for `tiny_lm`)
 
-## v0.2.1 Results (Strict Held-Out Zero-Shot, $K=0$ Gradient Steps across 34 Unseen Prompts)
+## v0.3 Results (Strict Held-Out Zero-Shot, $K=0$ Gradient Steps across 52 Unseen Prompts & 10 Slots)
 
-Trained **one unified `LapeFlowTransformer`** (`runs/generator/best.pt`) across **472 Theta-3B-encoded specialists** spanning 6 modalities, 7 blueprints (`139` to `1,456` Theta tokens), and real-world datasets:
+Trained **one unified Dual-Manifold `LapeFlowTransformer`** (`runs/generator/best.pt`, `4,800` steps in `363s`) across **570 Theta-3B-encoded specialists** spanning **10 model slots and 11 blueprints** (`139` to `1,988` Theta tokens):
 
-| Modality | Blueprints (`<= 2,048` Theta tokens) | Real Datasets / Benchmarks | Chance | Nearest-Train Copy | **`mvm` Zero-Shot ($K=0$)** | Theta Oracle Ceiling | Manifold $R^2$ |
+| Slot / Family | Blueprint(s) (`<= 2,048` tok) | Evaluation Metric (52 Held-Out Tasks) | Baseline / Chance | Nearest-Train Copy | **`mvm` Zero-Shot ($K=0$)** | Theta-3B Ceiling | Manifold $R^2$ |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| **Time-Series** | `timeseries_conv1d_ln` (258 tok) | 4-ch industrial fault regimes | 50.0% | 55.2% | **100.0%** | 100.0% | 0.986 |
-| **Vision** | `vision_convnext_pico` (1,388 tok) + `vision_mini_vit` (1,454 tok) | **CIFAR-100 + CIFAR-10 + Fashion-MNIST** (`K=2..5`) | 47.7% | 77.7% | **82.4%** *(up to **99.5%**)* | 95.2% | 0.980 |
-| **Tabular** | `tabular_mlp_ln` (396 tok) | **UCI Wine / Breast Cancer / Digits** + 6-factor | 50.0% | 82.3% | **78.1%** *(UCI Wine **100%**)* | 94.4% | 0.984 |
-| **Audio** | `audio_conv1d_ln` (226 tok) | **Free Spoken Digits + ESC-50** (`K=2..5`) | 45.0% | 55.4% | **76.8%** *(ESC-50 **81–94%**)* | 93.0% | 0.977 |
-| **Text / NLP** | `text_conv1d_ln` (275 tok, raw strings) | **AG News + Emotion** (`K=2..4`) | 45.0% | 47.8% | **73.8%** *(4-way **58.1%** vs 25%)* | 86.4% | 0.980 |
-| **RL Control** | `rl_policy_mlp` (139 tok) | **Closed-loop DAgger LunarLander** / Drone / CartPole | 0.0% | — | **75.0% Lander** *(25.8% 3-env mean)* | — | 0.971 |
+| **Time-Series** | `timeseries_conv1d_ln` (206 tok) | 4-ch fault classification acc | 50.0% | 54.6% | **98.6%** | 100.0% | 0.987 |
+| **Tabular** | `tabular_mlp_ln` (396 tok) | UCI Wine / Digits / 6-factor acc | 50.0% | 83.1% | **94.1%** *(Wine **100%**)* | 94.7% | 0.987 |
+| **Vision** | `vision_convnext_pico` (1,388) + `vision_mini_vit` (1,454) | 120-concept CIFAR/Fashion (`K=2..5`) | 47.7% | 76.0% | **94.1%** *(`K=5` **92.2%**, ViT **91.8%**)* | 96.4% | 0.983 |
+| **Audio** | `audio_conv1d_ln` (222 tok) | Spoken Digits + ESC-50 (`K=2..5`) | 45.0% | 58.3% | **87.0%** *(Digits **95.0%**)* | 94.9% | 0.981 |
+| **Text / NLP** | `text_conv1d_ln` (334 tok) | Raw-string AG News + Emotion (`K=2..4`) | 45.0% | 47.9% | **82.4%** | 87.8% | 0.984 |
+| **RL Control** | `rl_policy_mlp` (139 tok) | Closed-loop LunarLander safe landings | 0.0% | 71.5% | **74.5%** *(2/3 tasks **100%**)* | — | 0.957 |
+| **Cross-Modal Embed** | `embed_miniclip` (1,153 tok) | **20-way** Image-to-Text Recall@1 | 5.0% | 43.1% | **42.4%** *(up to **67.7%**, 1-NN **70.2%**)* | 50.5% | 0.988 |
+| **Image Diffusion** | `diffusion_unet_32` (1,988 tok) | Unseen Color / Shape / Joint `32×32` hit | 16.7% / 12.5% / 2.1% | 1.0% joint | **71.4% color / 28.1% shape / 3.6% joint** *(up to **20.3%**)* | 80.7% joint | 0.982 |
+| **Tiny LLM** | `tiny_chargpt_2l` (1,956 tok) | Held-out Bits-Per-Character (lower = better) | 6.59 BPC | 2.68 BPC | **2.87 BPC** *(SQL **2.36**, JSON **2.60** < copy)* | 0.82 BPC | 0.977 |
+| **Qwen3-1.7B LoRA** | `lora_qwen3_1p7b` (1,568 tok) | Frozen `Qwen/Qwen3-1.7B` target NLL (lower = better) | 5.91 NLL (0% fmt) | 1.42 NLL | **3.36 NLL** *(down to **2.01**, **16.7%** strict JSON)* | — | 0.921 |
 
-**34/34 held-out synthetic models (`100%`)** passed `on_theta_manifold` and matched their exact target modality/blueprint cluster in Theta-3B's embedding space. Full per-task breakdowns are in `runs/evaluation_v2/zero_shot_report_v2.json` and [JOURNAL.md](JOURNAL.md).
+**52/52 held-out synthetic models (`100%`)** passed `on_theta_manifold` and matched their exact target blueprint lineage in Theta-3B's latent space. Full per-task breakdowns are in [zero_shot_report_v3.json](runs/evaluation_v3/zero_shot_report_v3.json), [report.json](runs/milestone_v3_probe/report.json), and [JOURNAL.md](JOURNAL.md).
 
 ## Architecture
 
-1. **Frozen Autoencoder (`Theta-3B`):** Unpadded single-window tokenization (`ThetaTokenizer`, 256 weights/row) mapping between `state_dict` tensors and `[L, 128]` continuous latents conditioned on LAPE (`tensor name + shape` embeddings, backed by an instant cached offline resolver over Theta's 1.59M LAPE store).
-2. **Universal Latent Generator (`LapeFlowTransformer` v2):** Architecture- and modality-agnostic Conditional Flow Matching DiT with (a) ordered prompt-token cross-attention (`BAAI/bge-small-en-v1.5`), (b) dedicated per-output-row semantic label embeddings on `classifier.weight` enabling arbitrary-$K$ multi-class composition and exact class-order polarity, and (c) isometric per-blueprint prior centering.
-3. **8 Stateless-LayerNorm Blueprints across 6 Modalities:** Zero BatchNorm running-statistic buffers (avoiding Theta §5.2 zero-shot activation collapse), including a tokenizer-free hashed word/trigram 1D ConvNet (`TextConvNetLN`) that executes directly on Python strings.
-4. **Calibrated Theta Latent Verifier:** Re-encodes vended weights through Theta-3B to verify 2D matrix round-trip $R^2$, re-encoded latent token norm ($\approx \sqrt{128}$), 50k Hugging Face atlas neighborhood, and blueprint-lineage cosine similarity.
+1. **Frozen Weight-Space Autoencoder (`Theta-3B`):** Unpadded single-window tokenization (`ThetaTokenizer`, 256 weights/row, with packed `width <= 2` flattening allowing all 28 layers of rank-2 `Qwen/Qwen3-1.7B` LoRAs to fit in `1,568 / 2,048` tokens) conditioned on LAPE (`tensor name + shape` embeddings).
+2. **Dual-Manifold Latent Generator (`LapeFlowTransformer` v3):**
+   - **Orthonormal Blueprint Eigen-Subspace Flow (`SubspaceModeFlowNet`):** Projects fixed-topology body tokens onto each blueprint's SVD eigen-weight basis ($R_b \le 48$), eliminating unordered hidden-neuron spectral collapse and `250k`-dimensional prior noise on generative, embedding, RL, and LoRA blueprints.
+   - **Arbitrary-$K$ Per-Row Semantic Head DiT (`DiTFlowBlock`):** Generates variable-arity `classifier.{weight,bias}` rows conditioned on `BAAI/bge-small-en-v1.5` label and prompt tokens, enabling zero-shot synthesis at unseen output arities (`K=5+`) with symmetric polarity.
+3. **13 Stateless-LayerNorm Blueprints across 10 Slots:** Zero BatchNorm running-statistic buffers (avoiding Theta §5.2 zero-shot activation collapse), including `MiniCLIPDualEncoder`, 3-scale + `8×8` self-attention $x_1$-parameterized `ImageFlowUNet32`, weight-tied `TinyCharGPT`, and SVD half-space aligned `QwenLoRACartridge` (`0.6B`, `1.7B`, `8B`).
+4. **Calibrated Theta Latent Verifier & Static 50k Atlas Map (`theta_atlas.png`):** Re-encodes vended weights through Theta-3B to check 2D matrix round-trip $R^2$ and latent norms, queries the 50,000-model Hugging Face `theta-embeddings` population, and renders a static 2D cosine t-SNE atlas PNG marking the synthesized model's exact neighborhood.
