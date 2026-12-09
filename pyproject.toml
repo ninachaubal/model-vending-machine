@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "theta-weights-generator"
+name = "model-vending-machine"
 version = "0.3.0"
 description = "mvm (Model Vending Machine): zero-shot prompt-to-weights generator built on Theta-3B"
 readme = "README.md"

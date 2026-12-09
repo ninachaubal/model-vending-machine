@@ -1,4 +1,4 @@
-# Experiment Journal (`theta-weights-generator` / `mvm`)
+# Experiment Journal (`model-vending-machine` / `mvm`)
 
 Chronological log of experiments, baselines, and checkpoints for **Model Vending Machine (`mvm`)**.
 **Time zone: Pacific/Honolulu (UTC−10).**

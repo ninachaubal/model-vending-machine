@@ -1,6 +1,8 @@
-# theta-weights-generator (`mvm`)
+# Model Vending Machine (`mvm`)
 
 **Model Vending Machine (`mvm`)** — a zero-shot synthetic neural network generator built on top of Weight Space Labs' **Theta-3B** (`weightspacelabs/theta-3B`).
+
+![Model Vending Machine (mvm) Architecture](assets/mvm_architecture.png)
 
 Give `mvm` a natural-language prompt (as a string or from a file), and **one unified Dual-Manifold `LapeFlowTransformer` checkpoint** (`runs/generator/best.pt`) synthesizes functional single-window ($\le 2,048$ Theta tokens) model weights across **10 model slots and 11 neural blueprints** — spanning classifiers (`K=2..N`), closed-loop RL policies, cross-modal MiniCLIP embedding models, `32×32` RGB diffusion/flow image generators, causal Character-GPT micro-LMs, and full 28-layer `Qwen/Qwen3-1.7B` PEFT LoRA cartridges — directly in Theta's 128-d continuous latent space with **zero target-data gradient steps ($K=0$)**. Every output folder automatically includes a static **50,000-model Theta latent-space map (`theta_atlas.png`)** marking where the synthesized model landed.
 
