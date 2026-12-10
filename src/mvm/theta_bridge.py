@@ -7,7 +7,8 @@ import torch
 import torch.nn as nn
 from theta import WeightSpacePipeline
 from theta.configuration import ThetaConfig
-from theta.windowing import Window, to_state_dict
+from theta.prompt import attach_signals
+from theta.windowing import Window, make_windows, to_state_dict
 
 from .lape_fallback import LAPEResolutionReport, OfflineLAPEFallback
 
@@ -82,6 +83,7 @@ class ThetaBridge:
         model_or_state_dict: nn.Module | dict[str, torch.Tensor],
         pad_to_window: bool = False,
         description: torch.Tensor | None = None,
+        window_size: int | None = None,
     ) -> PreparedSingleWindow:
         if isinstance(model_or_state_dict, nn.Module):
             state_dict = {
@@ -90,17 +92,38 @@ class ThetaBridge:
         else:
             state_dict = {k: v.detach().cpu() for k, v in model_or_state_dict.items()}
 
+        eff_wsize = int(window_size or self.MAX_WINDOW_TOKENS)
         n_params = sum(
             v.numel() for v in state_dict.values() if torch.is_tensor(v) and v.is_floating_point()
         )
         lape_report = self.lape_fallback.resolve_state_dict(state_dict)
-        windows = self.pipeline.prepare_state(
-            state_dict, lape=lape_report.vectors, description=description
-        )
+        if eff_wsize == int(self.pipeline.config["window_config"]["window_size"]):
+            windows = self.pipeline.prepare_state(
+                state_dict, lape=lape_report.vectors, description=description
+            )
+        else:
+            signals = {
+                "description": (
+                    torch.zeros(self.pipeline.config["signal_dims"]["description"])
+                    if description is None
+                    else description
+                ),
+                "lape": self.pipeline.lape_resolver.resolve(state_dict, lape_report.vectors),
+            }
+            windows = make_windows(
+                state_dict, self.pipeline.tokenizer, window_size=eff_wsize
+            )
+            attach_signals(
+                windows,
+                signals,
+                state_dict,
+                self.pipeline.tokenizer,
+                self.pipeline.config["signal_dims"],
+            )
         if len(windows) != 1:
             total_toks = sum(int(w.mask.any(dim=-1).sum()) for w in windows)
             raise ValueError(
-                f"Blueprint exceeds single Theta window ({total_toks} tokens > {self.MAX_WINDOW_TOKENS})."
+                f"Blueprint exceeds Theta window ({total_toks} tokens > {eff_wsize})."
             )
         win = windows[0]
         n_valid = int(win.mask.any(dim=-1).sum())
@@ -127,14 +150,22 @@ class ThetaBridge:
         self,
         model_or_state_dict: nn.Module | dict[str, torch.Tensor],
         pad_to_window: bool = False,
+        window_size: int | None = None,
     ) -> tuple[torch.Tensor, PreparedSingleWindow]:
-        prep = self.prepare_single_window(model_or_state_dict, pad_to_window=pad_to_window)
-        z = self.pipeline.model.encode(
-            [prep.tokens],
-            [prep.pos],
-            signals=[prep.signals],
-            batch_size=1,
-        )[0]
+        prep = self.prepare_single_window(
+            model_or_state_dict, pad_to_window=pad_to_window, window_size=window_size
+        )
+        with torch.autocast(
+            self.device.type,
+            enabled=(self.device.type == "cuda"),
+            dtype=torch.bfloat16,
+        ):
+            z = self.pipeline.model.encode(
+                [prep.tokens],
+                [prep.pos],
+                signals=[prep.signals],
+                batch_size=1,
+            )[0]
         return z.float().cpu(), prep
 
     @torch.inference_mode()

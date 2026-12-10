@@ -53,8 +53,15 @@ def build_parser() -> argparse.ArgumentParser:
             "diffusion",
             "tiny_lm",
             "lora",
+            "fusion",
         ],
         help="Modality blueprint slot (default: auto-detected from prompt).",
+    )
+    parser.add_argument(
+        "--modalities",
+        type=str,
+        default=None,
+        help="Comma-separated modalities for multimodal fusion cartridges (e.g. vision,audio,text).",
     )
     parser.add_argument(
         "--blueprint",
@@ -161,6 +168,11 @@ def main(argv: list[str] | None = None) -> int:
 
     prompt_text = resolve_prompt(args)
     labels = [s.strip() for s in args.labels.split(",") if s.strip()] if args.labels else None
+    modalities = (
+        [s.strip().lower() for s in args.modalities.split(",") if s.strip()]
+        if args.modalities
+        else None
+    )
 
     from .engine import vend_model
 
@@ -171,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
         blueprint_name=args.blueprint,
         num_outputs=args.num_outputs,
         labels=labels,
+        modalities=modalities,
         checkpoint_path=args.checkpoint,
         theta_model=args.theta_model,
         steps=args.steps,

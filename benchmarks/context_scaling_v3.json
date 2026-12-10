@@ -1,0 +1,270 @@
+{
+  "part1_theta_context_scaling": [
+    {
+      "tier": "0.43M_1x_2k",
+      "n_params": 413578,
+      "n_theta_tokens": 3246,
+      "window_multiple": 1.58,
+      "orig_cifar10_acc": 66.3,
+      "chunked_2048": {
+        "acc": 59.4,
+        "retention_pct": 89.5
+      },
+      "chunked_8192": {
+        "acc": 60.1,
+        "retention_pct": 90.7
+      },
+      "single_unchunked_window": {
+        "acc": 59.9,
+        "retention_pct": 90.3,
+        "r2": 0.938
+      },
+      "single_window_qk_log_scaled": {
+        "acc": 59.4,
+        "retention_pct": 89.6,
+        "r2": 0.938
+      }
+    },
+    {
+      "tier": "0.92M_2x_4k",
+      "n_params": 909514,
+      "n_theta_tokens": 6004,
+      "window_multiple": 2.93,
+      "orig_cifar10_acc": 66.2,
+      "chunked_2048": {
+        "acc": 62.4,
+        "retention_pct": 94.3
+      },
+      "chunked_8192": {
+        "acc": 55.2,
+        "retention_pct": 83.3
+      },
+      "single_unchunked_window": {
+        "acc": 59.5,
+        "retention_pct": 89.8,
+        "r2": 0.933
+      },
+      "single_window_qk_log_scaled": {
+        "acc": 61.4,
+        "retention_pct": 92.7,
+        "r2": 0.932
+      }
+    },
+    {
+      "tier": "1.61M_4x_8k",
+      "n_params": 1612042,
+      "n_theta_tokens": 7988,
+      "window_multiple": 3.9,
+      "orig_cifar10_acc": 67.4,
+      "chunked_2048": {
+        "acc": 58.5,
+        "retention_pct": 86.9
+      },
+      "chunked_8192": {
+        "acc": 61.9,
+        "retention_pct": 91.9
+      },
+      "single_unchunked_window": {
+        "acc": 60.2,
+        "retention_pct": 89.4,
+        "r2": 0.893
+      },
+      "single_window_qk_log_scaled": {
+        "acc": 62.1,
+        "retention_pct": 92.2,
+        "r2": 0.892
+      }
+    },
+    {
+      "tier": "3.58M_8x_16k",
+      "n_params": 3600778,
+      "n_theta_tokens": 18913,
+      "window_multiple": 9.23,
+      "orig_cifar10_acc": 69.7,
+      "chunked_2048": {
+        "acc": 67.6,
+        "retention_pct": 97.0
+      },
+      "chunked_8192": {
+        "acc": 66.7,
+        "retention_pct": 95.7
+      },
+      "single_unchunked_window": {
+        "acc": 66.4,
+        "retention_pct": 95.2,
+        "r2": 0.907
+      },
+      "single_window_qk_log_scaled": {
+        "acc": 67.4,
+        "retention_pct": 96.6,
+        "r2": 0.906
+      }
+    },
+    {
+      "tier": "7.12M_16x_32k",
+      "n_params": 6373898,
+      "n_theta_tokens": 28263,
+      "window_multiple": 13.8,
+      "orig_cifar10_acc": 60.7,
+      "chunked_2048": {
+        "acc": 56.0,
+        "retention_pct": 92.2
+      },
+      "chunked_8192": {
+        "acc": 56.2,
+        "retention_pct": 92.5
+      },
+      "single_unchunked_window": {
+        "acc": 57.1,
+        "retention_pct": 94.0,
+        "r2": 0.901
+      },
+      "single_window_qk_log_scaled": {
+        "acc": 56.4,
+        "retention_pct": 92.8,
+        "r2": 0.9
+      }
+    },
+    {
+      "tier": "12.6M_25x_50k",
+      "n_params": 11583882,
+      "n_theta_tokens": 54565,
+      "window_multiple": 26.64,
+      "orig_cifar10_acc": 48.4,
+      "chunked_2048": {
+        "acc": 43.9,
+        "retention_pct": 90.7
+      },
+      "chunked_8192": {
+        "acc": 46.1,
+        "retention_pct": 95.2
+      },
+      "single_unchunked_window": {
+        "acc": 45.9,
+        "retention_pct": 94.7,
+        "r2": 0.916
+      },
+      "single_window_qk_log_scaled": {
+        "acc": 45.2,
+        "retention_pct": 93.2,
+        "r2": 0.91
+      }
+    }
+  ],
+  "part2_multimodal_fusion_cartridge": {
+    "binary_cat_dog_audiovisual": {
+      "chance_acc": 50.0,
+      "vision_tower_only_acc": 73.75,
+      "audio_tower_only_acc": 75.0,
+      "fused_cartridge_acc": 76.75,
+      "n_params": 159206,
+      "n_theta_tokens": 1610
+    },
+    "three_way_partial_ood_audiovisual": {
+      "classes": [
+        "cat",
+        "dog",
+        "airplane"
+      ],
+      "chance_acc": 33.33,
+      "vision_tower_only_acc": 81.25,
+      "audio_tower_only_acc": 54.17,
+      "fused_cartridge_acc": 77.71,
+      "n_params": 159384,
+      "n_theta_tokens": 1612
+    },
+    "five_modality_cartridge": {
+      "out_dir": "runs/context_scaling/fusion_5modality_max",
+      "weights": "runs/context_scaling/fusion_5modality_max/model.safetensors",
+      "slot": "fusion",
+      "blueprint": "multimodal_fusion",
+      "num_outputs": 2,
+      "labels": [
+        "normal",
+        "anomaly"
+      ],
+      "n_params": 287951,
+      "n_theta_tokens": 2546,
+      "generator_mode": "lape_flow_matching",
+      "total_seconds": 7.824,
+      "artifacts": {
+        "fusion_towers": {
+          "vision": {
+            "blueprint": "vision_convnext_pico",
+            "sub_prompt": "Binary 32x32 vision classifier: distinguish normal from anomaly",
+            "n_params": 116722,
+            "n_theta_tokens": 1388
+          },
+          "audio": {
+            "blueprint": "audio_conv1d_ln",
+            "sub_prompt": "Binary 16kHz audio classifier: distinguish normal from anomaly",
+            "n_params": 42482,
+            "n_theta_tokens": 222
+          },
+          "text": {
+            "blueprint": "text_conv1d_ln",
+            "sub_prompt": "Binary text NLP classifier: distinguish normal from anomaly",
+            "n_params": 60834,
+            "n_theta_tokens": 334
+          },
+          "timeseries": {
+            "blueprint": "timeseries_conv1d_ln",
+            "sub_prompt": "Binary 4-channel time-series telemetry classifier: distinguish normal from anomaly",
+            "n_params": 30658,
+            "n_theta_tokens": 206
+          },
+          "tabular": {
+            "blueprint": "tabular_mlp_ln",
+            "sub_prompt": "Binary 24-feature structured tabular classifier: distinguish normal from anomaly",
+            "n_params": 37250,
+            "n_theta_tokens": 396
+          }
+        },
+        "theta_atlas_png": "runs/context_scaling/fusion_5modality_max/theta_atlas.png"
+      },
+      "verification": {
+        "on_theta_manifold": true,
+        "roundtrip_global_r2": 0.98332,
+        "roundtrip_weight_cosine": 0.99255,
+        "atlas_majority_domain": "vision",
+        "atlas_top1_domain": "vision",
+        "reference_zoo_nearest": "fusion(vision+audio+text+timeseries+tabular)"
+      }
+    }
+  },
+  "part3_1p6m_stretched_8k_synthesis": {
+    "flow_train_seconds": 10.52,
+    "n_train_specialists": 26,
+    "heldout_tasks": [
+      {
+        "pair": "airplane vs cat",
+        "n_params": 1609986,
+        "n_theta_tokens": 7980,
+        "zero_shot_acc": 65.04,
+        "stretched_8k_roundtrip_r2": 0.9893
+      },
+      {
+        "pair": "cat vs airplane",
+        "n_params": 1609986,
+        "n_theta_tokens": 7980,
+        "zero_shot_acc": 85.37,
+        "stretched_8k_roundtrip_r2": 0.99
+      },
+      {
+        "pair": "automobile vs deer",
+        "n_params": 1609986,
+        "n_theta_tokens": 7980,
+        "zero_shot_acc": 85.48,
+        "stretched_8k_roundtrip_r2": 0.9907
+      },
+      {
+        "pair": "deer vs automobile",
+        "n_params": 1609986,
+        "n_theta_tokens": 7980,
+        "zero_shot_acc": 77.18,
+        "stretched_8k_roundtrip_r2": 0.9906
+      }
+    ],
+    "mean_zero_shot_acc": 78.27
+  }
+}

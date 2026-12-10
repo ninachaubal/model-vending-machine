@@ -120,6 +120,28 @@ def test_prompt_routing_modalities_and_labels() -> None:
     assert s14.slot == "lora"
     assert s14.name == "lora_qwen3_8b"
 
+    s15 = route_prompt("Multimodal 32x32 vision and 16kHz audio classifier: distinguish cat from dog")
+    assert s15.slot == "fusion"
+    assert s15.name == "multimodal_fusion"
+    assert s15.num_outputs == 2
+    assert s15.labels == ["cat", "dog"]
+    assert s15.arch_kwargs["tower_blueprints"] == {
+        "vision": "vision_convnext_pico",
+        "audio": "audio_conv1d_ln",
+    }
+
+    s16 = route_prompt(
+        "Trimodal ViT vision, 16kHz audio, and text NLP classifier: airplane, cat, dog"
+    )
+    assert s16.slot == "fusion"
+    assert s16.name == "multimodal_fusion"
+    assert s16.num_outputs == 3
+    assert s16.arch_kwargs["tower_blueprints"] == {
+        "vision": "vision_mini_vit",
+        "audio": "audio_conv1d_ln",
+        "text": "text_conv1d_ln",
+    }
+
 
 def test_cli_prompt_and_prompt_file(tmp_path: Path) -> None:
     parser = build_parser()
@@ -405,3 +427,70 @@ def test_end_to_end_cli_vend_and_load(tmp_path: Path) -> None:
     logits = model(dummy)
     assert logits.shape == (4, 2)
     assert torch.isfinite(logits).all()
+
+
+def test_multimodal_fusion_cartridge_forward_modes() -> None:
+    cart = build_blueprint_model(
+        "multimodal_fusion",
+        num_outputs=3,
+        tower_blueprints={
+            "vision": "vision_convnext_pico",
+            "audio": "audio_conv1d_ln",
+            "text": "text_conv1d_ln",
+        },
+    ).eval()
+    imgs = torch.randn(2, 3, 32, 32)
+    specs = torch.randn(2, 32, 64)
+    texts = ["a sleek jet airplane in the sky", "a golden retriever barking"]
+
+    # Keyword + raw text strings
+    out_kw = cart(vision=imgs, audio=specs, text=texts)
+    assert out_kw.shape == (2, 3) and torch.isfinite(out_kw).all()
+    assert torch.allclose(out_kw.exp().sum(dim=-1), torch.ones(2), atol=1e-4)
+
+    # Dict calling convention
+    out_dict = cart({"vision": imgs, "audio": specs, "text": texts})
+    assert torch.allclose(out_kw, out_dict, atol=1e-5)
+
+    # Graceful partial modality fallback (e.g. audio sensor missing)
+    out_partial = cart(vision=imgs, text=texts)
+    assert out_partial.shape == (2, 3) and torch.isfinite(out_partial).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires ROCm/CUDA GPU for fast Theta-3B test")
+def test_end_to_end_multimodal_fusion_vend_and_verify(tmp_path: Path) -> None:
+    from mvm.cli import main
+    from mvm.engine import load_vended_model
+
+    out_dir = tmp_path / "vended_fusion"
+    rc = main(
+        [
+            "--prompt",
+            "Multimodal 32x32 vision, 16kHz audio, and text NLP classifier: cat, dog, helicopter",
+            "--out",
+            str(out_dir),
+            "--steps",
+            "16",
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "model.safetensors").is_file()
+    assert (out_dir / "theta_atlas.png").is_file()
+
+    model, cfg = load_vended_model(out_dir)
+    assert cfg["slot"] == "fusion"
+    assert cfg["blueprint"] == "multimodal_fusion"
+    assert list(cfg["arch_kwargs"]["tower_blueprints"].keys()) == ["vision", "audio", "text"]
+    assert cfg["n_theta_tokens"] > 1900  # 3 clean windows combined
+
+    ver = json.loads((out_dir / "verification.json").read_text(encoding="utf-8"))
+    assert ver["on_theta_manifold"] is True
+    assert ver["n_theta_windows"] == 3
+    assert set(ver["fusion_towers"].keys()) == {"vision", "audio", "text"}
+
+    logits = model(
+        vision=torch.randn(2, 3, 32, 32),
+        audio=torch.randn(2, 32, 64),
+        text=["loud rotor blades chopping air", "fluffy tabby purring"],
+    )
+    assert logits.shape == (2, 3) and torch.isfinite(logits).all()

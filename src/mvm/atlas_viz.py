@@ -362,6 +362,22 @@ def render_theta_atlas_png(
             width=2,
         )
 
+    # 1b. Precompute MultiModalFusionCartridge constituent tower coordinates & draw connector lines beneath main bullseye
+    fusion_towers = (verification or {}).get("fusion_towers") or {}
+    tower_points: list[tuple[str, float, float]] = []
+    if isinstance(fusion_towers, dict) and len(fusion_towers) >= 2:
+        for t_mod, t_rep in fusion_towers.items():
+            t_emb = t_rep.get("pooled_embedding")
+            if not t_emb or len(t_emb) != 128:
+                continue
+            (tx01, ty01), _, _ = project_latent_to_atlas_2d(
+                torch.tensor(t_emb, dtype=torch.float32), atlas, atlas_2d["coords_01"]
+            )
+            tpx_a, tpy_a = _coords_to_pixels(np.array([[tx01, ty01]], dtype=np.float32))
+            tx_p, ty_p = float(tpx_a[0]), float(tpy_a[0])
+            tower_points.append((t_mod, tx_p, ty_p))
+            odraw.line([(tx_p, ty_p), (mx, my)], fill=(*beacon_rgb, 150), width=2)
+
     # 2. Prominent concentric beacon halo + bullseye dot for the synthesized model
     for rad, alpha in ((34, 34), (24, 65)):
         odraw.ellipse(
@@ -371,6 +387,51 @@ def render_theta_atlas_png(
     odraw.ellipse((mx - 15, my - 15, mx + 15, my + 15), fill=(*ink_rgb, 245))
     odraw.ellipse((mx - 12, my - 12, mx + 12, my + 12), fill=(252, 251, 247, 255))
     odraw.ellipse((mx - 8.5, my - 8.5, mx + 8.5, my + 8.5), fill=(*beacon_rgb, 255))
+
+    # 2b. Draw constituent tower dots & radially de-overlapped pills on top of halo
+    if tower_points:
+        t_font = _load_font(12, bold=True, mono=True)
+        placed_boxes: list[tuple[float, float, float, float]] = [
+            (mx - 22.0, my - 22.0, mx + 22.0, my + 22.0)
+        ]
+        for idx_t, (t_mod, tx_p, ty_p) in enumerate(tower_points):
+            # Only draw separate mini-dot if distinct from main bullseye center (>16px away)
+            dist_main = float(np.hypot(tx_p - mx, ty_p - my))
+            if dist_main > 16.0:
+                odraw.ellipse((tx_p - 8, ty_p - 8, tx_p + 8, ty_p + 8), fill=(*ink_rgb, 235))
+                odraw.ellipse((tx_p - 5.5, ty_p - 5.5, tx_p + 5.5, ty_p + 5.5), fill=(252, 251, 247, 255))
+                odraw.ellipse((tx_p - 3.5, ty_p - 3.5, tx_p + 3.5, ty_p + 3.5), fill=(*beacon_rgb, 235))
+
+            lbl_m = f"+{t_mod}"
+            lw = int(odraw.textlength(lbl_m, font=t_font)) + 12
+            lh = 20
+            # Push label radially outward from main bullseye, falling back to distinct angles when close
+            ang = float(np.arctan2(ty_p - my, tx_p - mx)) if dist_main > 8.0 else (-0.45 + idx_t * 0.9)
+            rad_off = 26.0 if dist_main <= 16.0 else 13.0
+            cand_x = tx_p + np.cos(ang) * rad_off - (lw if np.cos(ang) < -0.25 else 0.0)
+            cand_y = ty_p + np.sin(ang) * rad_off - lh / 2.0
+
+            # Nudge vertically if overlapping any already-placed box or main bullseye
+            for _ in range(8):
+                cand_x = max(16.0, min(float(CANVAS_W - lw - 16), cand_x))
+                cand_y = max(float(PLOT_Y0 + 8), min(float(FOOTER_Y0 - lh - 8), cand_y))
+                clash = any(
+                    not (cand_x + lw + 4 < bx0 or cand_x - 4 > bx1 or cand_y + lh + 4 < by0 or cand_y - 4 > by1)
+                    for bx0, by0, bx1, by1 in placed_boxes
+                )
+                if not clash:
+                    break
+                cand_y += (24.0 if idx_t % 2 == 0 else -24.0)
+
+            placed_boxes.append((cand_x, cand_y, cand_x + lw, cand_y + lh))
+            odraw.rounded_rectangle(
+                (cand_x, cand_y, cand_x + lw, cand_y + lh),
+                radius=4,
+                fill=(252, 251, 247, 238),
+                outline=(*ink_rgb, 195),
+                width=1,
+            )
+            odraw.text((cand_x + 6, cand_y + 3), lbl_m, fill=(*ink_rgb, 255), font=t_font)
 
     # 3. Auto-quadrant callout leader line + pill tag so it never clips off canvas edges
     tag_font = _load_font(15, bold=True, mono=True)

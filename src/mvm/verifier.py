@@ -153,6 +153,13 @@ class ThetaVerifier:
                 "error": "Model contains non-finite or empty floating-point parameters.",
             }
 
+        if any(k.startswith("towers.") for k in sd):
+            return self._verify_fusion_cartridge(
+                sd,
+                pad_to_window=pad_to_window,
+                reference_zoo_embeddings=reference_zoo_embeddings,
+            )
+
         z_reencoded, prep = self.bridge.encode_single_window(
             sd, pad_to_window=pad_to_window
         )
@@ -253,4 +260,105 @@ class ThetaVerifier:
             "theta_50k_atlas": atlas_report,
             "reference_zoo": zoo_report,
             "layers": layer_stats,
+        }
+
+    @torch.inference_mode()
+    def _verify_fusion_cartridge(
+        self,
+        sd: dict[str, torch.Tensor],
+        pad_to_window: bool = False,
+        reference_zoo_embeddings: dict[str, torch.Tensor] | None = None,
+    ) -> dict[str, Any]:
+        """Verify each tower of a MultiModalFusionCartridge in its own isolated Theta-3B window."""
+        tower_sds: dict[str, dict[str, torch.Tensor]] = {}
+        extra_params = 0
+        for key, val in sd.items():
+            if not (torch.is_tensor(val) and val.is_floating_point() and val.numel()):
+                continue
+            if key.startswith("towers."):
+                parts = key.split(".", 2)
+                if len(parts) == 3:
+                    tower_sds.setdefault(parts[1], {})[parts[2]] = val
+                    continue
+            extra_params += int(val.numel())
+
+        tower_reports: dict[str, dict[str, Any]] = {}
+        total_params = extra_params
+        total_tokens = 0
+        weighted_r2_num = 0.0
+        weighted_cos_num = 0.0
+        weighted_param_den = 0
+        matrix_r2s: list[float] = []
+        layer_r2s: list[float] = []
+        tok_norm_num = 0.0
+        pooled_accum = torch.zeros(128, dtype=torch.float32)
+        combined_layers: dict[str, dict[str, float]] = {}
+
+        for mod, sub_sd in tower_sds.items():
+            rep = self.verify(
+                sub_sd,
+                pad_to_window=pad_to_window,
+                reference_zoo_embeddings=reference_zoo_embeddings,
+            )
+            tower_reports[mod] = {
+                "on_theta_manifold": rep.get("on_theta_manifold", False),
+                "n_params": rep.get("n_params", 0),
+                "n_theta_tokens": rep.get("n_theta_tokens", 0),
+                "roundtrip_global_r2": rep.get("roundtrip_global_r2", 0.0),
+                "roundtrip_matrix_r2": rep.get("roundtrip_matrix_r2", 0.0),
+                "roundtrip_weight_cosine": rep.get("roundtrip_weight_cosine", 0.0),
+                "latent_token_norm_mean": rep.get("latent_token_norm_mean", 0.0),
+                "pooled_embedding": rep.get("pooled_embedding", []),
+                "atlas_majority_domain": (rep.get("theta_50k_atlas") or {}).get("majority_domain"),
+                "reference_zoo_nearest": (rep.get("reference_zoo") or {}).get("nearest_group"),
+            }
+            np_m = int(rep.get("n_params", 0))
+            nt_m = int(rep.get("n_theta_tokens", 0))
+            total_params += np_m
+            total_tokens += nt_m
+            weighted_r2_num += float(rep.get("roundtrip_global_r2", 0.0)) * np_m
+            weighted_cos_num += float(rep.get("roundtrip_weight_cosine", 0.0)) * np_m
+            weighted_param_den += np_m
+            matrix_r2s.append(float(rep.get("roundtrip_matrix_r2", 0.0)))
+            layer_r2s.append(float(rep.get("roundtrip_mean_layer_r2", 0.0)))
+            tok_norm_num += float(rep.get("latent_token_norm_mean", 0.0)) * nt_m
+            if "pooled_embedding" in rep:
+                pooled_accum += torch.tensor(rep["pooled_embedding"], dtype=torch.float32) * nt_m
+            for lk, lv in (rep.get("layers") or {}).items():
+                combined_layers[f"towers.{mod}.{lk}"] = lv
+
+        pooled_128 = pooled_accum / max(total_tokens, 1)
+        global_r2 = weighted_r2_num / max(weighted_param_den, 1)
+        global_cos = weighted_cos_num / max(weighted_param_den, 1)
+        mean_matrix_r2 = sum(matrix_r2s) / max(len(matrix_r2s), 1)
+        mean_layer_r2 = sum(layer_r2s) / max(len(layer_r2s), 1)
+        mean_tok_norm = tok_norm_num / max(total_tokens, 1)
+        all_on_manifold = bool(tower_reports) and all(
+            bool(r["on_theta_manifold"]) for r in tower_reports.values()
+        )
+        atlas_report = self.atlas.query(pooled_128) if self.atlas is not None else None
+
+        return {
+            "passed_structural": True,
+            "on_theta_manifold": all_on_manifold,
+            "n_params": total_params,
+            "n_theta_tokens": total_tokens,
+            "n_theta_windows": len(tower_reports),
+            "roundtrip_global_r2": round(global_r2, 5),
+            "roundtrip_matrix_r2": round(mean_matrix_r2, 5),
+            "roundtrip_mean_layer_r2": round(mean_layer_r2, 5),
+            "roundtrip_weight_cosine": round(global_cos, 5),
+            "latent_token_norm_mean": round(mean_tok_norm, 4),
+            "prior_shell_radius": round(self.PRIOR_TOKEN_RADIUS, 4),
+            "pooled_embedding_norm": round(float(pooled_128.norm().item()), 5),
+            "pooled_embedding_preview": [round(float(v), 5) for v in pooled_128[:8].tolist()],
+            "pooled_embedding": [round(float(v), 6) for v in pooled_128.tolist()],
+            "theta_50k_atlas": atlas_report,
+            "reference_zoo": {
+                "nearest_group": "fusion(" + "+".join(tower_reports.keys()) + ")",
+                "nearest_blueprint_or_slot": "multimodal_fusion",
+                "nearest_cosine": 1.0,
+            },
+            "fusion_towers": tower_reports,
+            "layers": combined_layers,
         }

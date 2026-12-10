@@ -690,6 +690,126 @@ class QwenLoRABlueprint(QwenLoRACartridge):
         super().__init__(base_model_id=base_model_id)
 
 
+FUSION_SUPPORTED_SLOTS: tuple[str, ...] = (
+    "vision",
+    "audio",
+    "text",
+    "timeseries",
+    "tabular",
+)
+
+
+class MultiModalFusionCartridge(nn.Module):
+    """Multi-tower multimodal fusion cartridge combining 2..N clean-window Theta modality specialists.
+
+    Each modality tower is synthesized and decoded in its own isolated Theta-3B window
+    (preventing cross-modality self-attention interference) and fused via differentiable
+    inverse-entropy confidence-weighted log-probabilities. Supports dict, keyword, or
+    positional inputs, raw text strings on the `text` tower, and partial/missing modalities.
+    """
+
+    def __init__(
+        self,
+        num_outputs: int = 2,
+        tower_blueprints: dict[str, str] | None = None,
+        temperature: float = 1.0,
+    ) -> None:
+        super().__init__()
+        if not tower_blueprints:
+            tower_blueprints = {
+                "vision": "vision_convnext_pico",
+                "audio": "audio_conv1d_ln",
+            }
+        self.num_outputs = int(num_outputs)
+        self.tower_blueprints = dict(tower_blueprints)
+        self.modalities = list(self.tower_blueprints.keys())
+        self.temperature = float(temperature)
+        self.towers = nn.ModuleDict(
+            {
+                mod: build_blueprint_model(bp_name, num_outputs=self.num_outputs)
+                for mod, bp_name in self.tower_blueprints.items()
+            }
+        )
+        self.fusion_logits = nn.Parameter(
+            torch.zeros(len(self.modalities), dtype=torch.float32)
+        )
+
+    def _parse_inputs(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+        if len(args) == 1 and isinstance(args[0], dict) and not kwargs:
+            return dict(args[0])
+        parsed: dict[str, Any] = {}
+        if args:
+            if len(args) == 1 and len(self.modalities) >= 1 and torch.is_tensor(args[0]):
+                # Single tensor passed (e.g. generic shape smoke check): route to first tower if compatible
+                parsed[self.modalities[0]] = args[0]
+            else:
+                for mod, val in zip(self.modalities, args):
+                    if val is not None:
+                        parsed[mod] = val
+        for k, val in kwargs.items():
+            if val is not None:
+                parsed[k] = val
+        return parsed
+
+    def forward_with_breakdown(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        inputs = self._parse_inputs(args, kwargs)
+        active = [m for m in self.modalities if m in inputs]
+        if not active:
+            raise ValueError(
+                f"MultiModalFusionCartridge expected inputs for at least one of {self.modalities}; got {sorted(inputs)}"
+            )
+
+        prior_w = F.softmax(self.fusion_logits.float(), dim=0)
+        mod_to_idx = {m: idx for idx, m in enumerate(self.modalities)}
+        per_mod_logits: dict[str, torch.Tensor] = {}
+        per_mod_weights: dict[str, torch.Tensor] = {}
+
+        weighted_sum: torch.Tensor | None = None
+        weight_total: torch.Tensor | None = None
+        denom_h = math.log(max(self.num_outputs, 2))
+
+        for mod in active:
+            tower = self.towers[mod]
+            inp = inputs[mod]
+            if (
+                mod == "text"
+                and isinstance(inp, (list, tuple))
+                and hasattr(tower, "forward_texts")
+            ):
+                raw_logits = tower.forward_texts(list(inp))
+            else:
+                raw_logits = tower(inp)
+            per_mod_logits[mod] = raw_logits
+
+            scaled = raw_logits.float() / max(self.temperature, 1e-4)
+            log_p = F.log_softmax(scaled, dim=-1)
+            p = log_p.exp()
+            if self.num_outputs >= 2:
+                norm_h = -(p * log_p).sum(dim=-1, keepdim=True) / denom_h
+                conf = (1.0 - norm_h).clamp(min=0.10)
+            else:
+                conf = torch.ones_like(log_p[:, :1])
+
+            w_m = prior_w[mod_to_idx[mod]] * conf
+            per_mod_weights[mod] = w_m
+            term = w_m * log_p
+            weighted_sum = term if weighted_sum is None else (weighted_sum + term)
+            weight_total = w_m if weight_total is None else (weight_total + w_m)
+
+        assert weighted_sum is not None and weight_total is not None
+        fused_log_scores = weighted_sum / weight_total.clamp(min=1e-8)
+        fused_logits = F.log_softmax(fused_log_scores, dim=-1)
+        return {
+            "logits": fused_logits,
+            "probs": fused_logits.exp(),
+            "per_modality_logits": per_mod_logits,
+            "per_modality_weights": per_mod_weights,
+        }
+
+    def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+        return self.forward_with_breakdown(*args, **kwargs)["logits"]
+
+
 @dataclass
 class BlueprintSpec:
     name: str
@@ -824,6 +944,15 @@ BLUEPRINT_CLASSES: dict[str, tuple[str, type[nn.Module], dict[str, Any]]] = {
             "layer_stride": 2,
         },
     ),
+    "multimodal_fusion": (
+        "fusion",
+        MultiModalFusionCartridge,
+        {
+            "type": "multimodal_fusion_cartridge",
+            "default_modalities": ["vision", "audio"],
+            "calling_convention": "model(vision=..., audio=...) or model({'vision': ..., 'audio': ...})",
+        },
+    ),
 }
 
 DEFAULT_SLOT_BLUEPRINT: dict[str, str] = {
@@ -837,6 +966,7 @@ DEFAULT_SLOT_BLUEPRINT: dict[str, str] = {
     "diffusion": "diffusion_unet_32",
     "tiny_lm": "tiny_chargpt_2l",
     "lora": "lora_qwen3_1p7b",
+    "fusion": "multimodal_fusion",
 }
 
 
@@ -851,10 +981,62 @@ def build_blueprint_model(
     return cls(num_outputs=num_outputs, **arch_kwargs)
 
 
+_MODALITY_HEADER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "vision",
+        re.compile(
+            r"\b(?:vision|visual|images?|rgb|32x32|photos?|camera|vit|convnext|audiovisual|audio-visual)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "audio",
+        re.compile(
+            r"\b(?:audio|speech|spoken|sounds?|voice|spectrograms?|khz|acoustic|waveforms?|audiovisual|audio-visual)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "text",
+        re.compile(
+            r"\b(?:text|nlp|textual|captions?|sentences?|documents?|transcripts?|headlines?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "timeseries",
+        re.compile(
+            r"\b(?:time[- ]series|timeseries|telemetry|sensor streams?|ecg|eeg|temporal signals?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "tabular",
+        re.compile(
+            r"\b(?:tabular|structured|numeric features?|csv|clinical|biomarkers?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def detect_fusion_modalities(prompt: str) -> list[str]:
+    """Detect 2..N ordered input modalities in a prompt's task clause (before ':' label list)."""
+    header = prompt.split(":", 1)[0] if ":" in prompt else prompt
+    hits: list[tuple[int, str]] = []
+    for mod, pat in _MODALITY_HEADER_PATTERNS:
+        m = pat.search(header)
+        if m is not None:
+            hits.append((m.start(), mod))
+    hits.sort(key=lambda item: item[0])
+    return [mod for _, mod in hits]
+
+
 def _infer_slot_from_prompt(prompt: str) -> str:
     p = prompt.lower()
     if any(w in p for w in ("lora", "peft", "adapter", "cartridge", "qwen")):
-        return "lora"
+        if not any(w in p for w in ("fusion cartridge", "multimodal cartridge", "multi-modal cartridge")):
+            return "lora"
     if any(
         w in p
         for w in (
@@ -906,6 +1088,12 @@ def _infer_slot_from_prompt(prompt: str) -> str:
         )
     ):
         return "tiny_lm"
+
+    detected_mods = detect_fusion_modalities(prompt)
+    if len(detected_mods) >= 2:
+        return "fusion"
+    if any(w in p for w in ("multimodal", "multi-modal", "trimodal", "tri-modal", "audiovisual", "audio-visual", "fusion cartridge")):
+        return "fusion"
     if any(
         w in p
         for w in (
@@ -1102,9 +1290,41 @@ def _infer_labels_and_outputs(
         "timeseries": 4,
         "tabular": 2,
         "rl": 4,
+        "fusion": 2,
     }.get(slot, 2)
     k = num_outputs if num_outputs is not None else default_k
     return k, [f"output_{i}" for i in range(k)]
+
+
+def resolve_fusion_tower_blueprints(
+    prompt: str,
+    modalities: list[str] | None = None,
+    preferred_slot_blueprints: dict[str, str] | None = None,
+) -> dict[str, str]:
+    mods = [m.strip().lower() for m in (modalities or []) if m.strip()]
+    if not mods:
+        mods = detect_fusion_modalities(prompt)
+    if len(mods) < 2:
+        for fallback in ("vision", "audio"):
+            if fallback not in mods:
+                mods.append(fallback)
+            if len(mods) >= 2:
+                break
+
+    tower_bps: dict[str, str] = {}
+    for mod in mods:
+        if mod not in FUSION_SUPPORTED_SLOTS:
+            raise ValueError(
+                f"Unsupported fusion tower modality {mod!r}. Supported: {FUSION_SUPPORTED_SLOTS}"
+            )
+        override = _infer_blueprint_override_from_prompt(prompt, mod)
+        if override is not None:
+            tower_bps[mod] = override
+        elif preferred_slot_blueprints and mod in preferred_slot_blueprints:
+            tower_bps[mod] = preferred_slot_blueprints[mod]
+        else:
+            tower_bps[mod] = DEFAULT_SLOT_BLUEPRINT[mod]
+    return tower_bps
 
 
 def route_prompt(
@@ -1113,8 +1333,14 @@ def route_prompt(
     blueprint_name: str | None = None,
     num_outputs: int | None = None,
     labels: list[str] | None = None,
+    modalities: list[str] | None = None,
+    preferred_slot_blueprints: dict[str, str] | None = None,
 ) -> BlueprintSpec:
-    resolved_slot = _infer_slot_from_prompt(prompt) if slot == "auto" else slot
+    if modalities and len(modalities) >= 2 and slot == "auto" and blueprint_name is None:
+        resolved_slot = "fusion"
+    else:
+        resolved_slot = _infer_slot_from_prompt(prompt) if slot == "auto" else slot
+
     if blueprint_name is not None:
         if blueprint_name not in BLUEPRINT_CLASSES:
             raise ValueError(
@@ -1122,20 +1348,43 @@ def route_prompt(
             )
         resolved_slot = BLUEPRINT_CLASSES[blueprint_name][0]
     else:
-        blueprint_name = (
-            _infer_blueprint_override_from_prompt(prompt, resolved_slot)
-            or DEFAULT_SLOT_BLUEPRINT[resolved_slot]
-        )
+        override = _infer_blueprint_override_from_prompt(prompt, resolved_slot)
+        if override is not None:
+            blueprint_name = override
+        elif preferred_slot_blueprints and resolved_slot in preferred_slot_blueprints:
+            blueprint_name = preferred_slot_blueprints[resolved_slot]
+        else:
+            blueprint_name = DEFAULT_SLOT_BLUEPRINT[resolved_slot]
 
     k, resolved_labels = _infer_labels_and_outputs(
         prompt, resolved_slot, num_outputs, labels
     )
-    _, _, input_spec = BLUEPRINT_CLASSES[blueprint_name]
+    _, _, base_input_spec = BLUEPRINT_CLASSES[blueprint_name]
+    input_spec = dict(base_input_spec)
+    arch_kwargs: dict[str, Any] = {}
+
+    if blueprint_name == "multimodal_fusion":
+        tower_bps = resolve_fusion_tower_blueprints(
+            prompt,
+            modalities=modalities,
+            preferred_slot_blueprints=preferred_slot_blueprints,
+        )
+        arch_kwargs = {"tower_blueprints": tower_bps}
+        input_spec = {
+            "type": "multimodal_fusion_cartridge",
+            "modalities": list(tower_bps.keys()),
+            "tower_blueprints": tower_bps,
+            "tower_inputs": {
+                mod: dict(BLUEPRINT_CLASSES[bp][2]) for mod, bp in tower_bps.items()
+            },
+            "calling_convention": "model(vision=..., audio=...) or model({'vision': ..., 'audio': ...})",
+        }
+
     return BlueprintSpec(
         name=blueprint_name,
         slot=resolved_slot,
         num_outputs=k,
         labels=resolved_labels,
-        input_spec=dict(input_spec),
-        arch_kwargs={},
+        input_spec=input_spec,
+        arch_kwargs=arch_kwargs,
     )

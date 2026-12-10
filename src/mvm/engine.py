@@ -11,7 +11,12 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 
-from .blueprints import BlueprintSpec, build_blueprint_model, route_prompt
+from .blueprints import (
+    BlueprintSpec,
+    MultiModalFusionCartridge,
+    build_blueprint_model,
+    route_prompt,
+)
 from .flow_generator import (
     LapeFlowTransformer,
     build_token_semantic_conditioning,
@@ -102,6 +107,92 @@ def resolve_checkpoint_path(
     return None
 
 
+def _build_tower_subprompt(
+    user_prompt: str,
+    modality: str,
+    blueprint_name: str,
+    labels: list[str],
+    num_outputs: int,
+) -> str:
+    """Build a crisp modality-specific prompt aligned with mvm-theta3b-v0.3's conditioning manifold."""
+    arch_hint = "ViT vision transformer " if blueprint_name == "vision_mini_vit" else ""
+    domain_phrase = {
+        "vision": f"{arch_hint}32x32 vision classifier",
+        "audio": "16kHz audio classifier",
+        "text": "text NLP classifier",
+        "timeseries": "4-channel time-series telemetry classifier",
+        "tabular": "24-feature structured tabular classifier",
+    }.get(modality, f"{modality} classifier")
+
+    generic_labels = all(lbl.startswith("output_") for lbl in labels)
+    if not generic_labels and len(labels) == 2 and num_outputs == 2:
+        return f"Binary {domain_phrase}: distinguish {labels[0]} from {labels[1]}"
+    if not generic_labels and labels:
+        return f"{num_outputs}-class {domain_phrase}: {', '.join(labels)}"
+    return f"{num_outputs}-class {domain_phrase}. {user_prompt}"
+
+
+def _synthesize_single_blueprint_sd(
+    *,
+    prompt: str,
+    blueprint_name: str,
+    slot: str,
+    labels: list[str],
+    skeleton: torch.nn.Module,
+    bridge: Any,
+    generator: LapeFlowTransformer | None,
+    prompt_enc: PromptEncoder | None,
+    steps: int,
+    cfg_scale: float,
+    seed: int,
+) -> tuple[dict[str, torch.Tensor], torch.Tensor, Any, str]:
+    prep = bridge.prepare_single_window(skeleton, pad_to_window=False)
+    if generator is not None and prompt_enc is not None:
+        p_cond = prompt_enc.encode_with_tokens(
+            [prompt], max_tokens=generator.config.max_prompt_tokens
+        )
+        label_queries = [f"{slot} class: {lbl}" for lbl in labels]
+        label_vecs = prompt_enc.encode(label_queries) if label_queries else None
+        tok_sem = build_token_semantic_conditioning(
+            pos=prep.pos,
+            reference_state_dict=prep.reference_state_dict,
+            pooled_prompt=p_cond.pooled[0],
+            label_vecs=label_vecs,
+        )
+        tok_mean, tok_std = resolve_blueprint_token_prior(
+            prior_bank=generator.prior_bank,
+            blueprint_name=blueprint_name,
+            pos=prep.pos,
+            reference_state_dict=prep.reference_state_dict,
+            fallback_mean=generator.z_mean.cpu(),
+            fallback_std=generator.z_std.cpu(),
+        )
+        latents = generator.sample(
+            pos=prep.pos,
+            lape=prep.signals["lape"].float(),
+            prompt_emb=p_cond.pooled[0],
+            prompt_tokens=p_cond.tokens[0],
+            prompt_mask=p_cond.mask[0],
+            token_sem=tok_sem,
+            tok_mean=tok_mean,
+            tok_std=tok_std,
+            steps=steps,
+            cfg_scale=cfg_scale,
+            seed=seed,
+            blueprint_name=blueprint_name,
+            reference_state_dict=prep.reference_state_dict,
+        )
+        generator_mode = "lape_flow_matching"
+    else:
+        rng = torch.Generator(device="cpu").manual_seed(seed)
+        raw_noise = torch.randn((prep.n_valid_tokens, 128), generator=rng)
+        latents = (128**0.5) * F.normalize(raw_noise, dim=-1)
+        generator_mode = "theta_prior_shell_baseline"
+
+    decoded_sd = bridge.decode_single_window(latents, prep)
+    return decoded_sd, latents, prep, generator_mode
+
+
 def vend_model(
     prompt: str,
     out_dir: Path,
@@ -109,6 +200,7 @@ def vend_model(
     blueprint_name: str | None = None,
     num_outputs: int | None = None,
     labels: list[str] | None = None,
+    modalities: list[str] | None = None,
     checkpoint_path: str | Path | None = None,
     theta_model: str = "weightspacelabs/theta-3B",
     steps: int = 32,
@@ -129,82 +221,90 @@ def vend_model(
             resolved_ckpt, device=exec_device
         )
 
-    # Allow checkpoint metadata to define preferred default slot blueprints unless prompt explicitly specifies an architecture
-    if blueprint_name is None and "slot_blueprints" in ckpt_meta:
-        from .blueprints import _infer_blueprint_override_from_prompt
-
-        tentative = route_prompt(prompt, slot=slot, num_outputs=num_outputs, labels=labels)
-        if _infer_blueprint_override_from_prompt(prompt, tentative.slot) is None:
-            preferred_bp = ckpt_meta["slot_blueprints"].get(tentative.slot)
-            if preferred_bp:
-                blueprint_name = preferred_bp
-
     spec: BlueprintSpec = route_prompt(
         prompt=prompt,
         slot=slot,
         blueprint_name=blueprint_name,
         num_outputs=num_outputs,
         labels=labels,
+        modalities=modalities,
+        preferred_slot_blueprints=ckpt_meta.get("slot_blueprints"),
     )
     skeleton = spec.instantiate()
-    prep = bridge.prepare_single_window(skeleton, pad_to_window=False)
 
-    t_gen0 = time.time()
+    prompt_enc: PromptEncoder | None = None
     if generator is not None:
         prompt_enc = PromptEncoder(
             model_id=ckpt_meta.get("prompt_encoder", PromptEncoder.DEFAULT_MODEL_ID),
             device=str(exec_device),
             use_hash_fallback=bool(ckpt_meta.get("use_hash_fallback", False)),
         )
-        p_cond = prompt_enc.encode_with_tokens(
-            [prompt], max_tokens=generator.config.max_prompt_tokens
+    elif str(checkpoint_path or "").lower() != "none":
+        print(
+            f"[mvm] Warning: no trained generator checkpoint available (checked {DEFAULT_GENERATOR_PATH} "
+            f"and {DEFAULT_HF_CHECKPOINT_REPO}); falling back to untrained theta_prior_shell_baseline.",
+            file=sys.stderr,
         )
-        label_queries = [f"{spec.slot} class: {lbl}" for lbl in spec.labels]
-        label_vecs = prompt_enc.encode(label_queries) if label_queries else None
-        tok_sem = build_token_semantic_conditioning(
-            pos=prep.pos,
-            reference_state_dict=prep.reference_state_dict,
-            pooled_prompt=p_cond.pooled[0],
-            label_vecs=label_vecs,
-        )
-        tok_mean, tok_std = resolve_blueprint_token_prior(
-            prior_bank=generator.prior_bank,
+
+    t_gen0 = time.time()
+    extra_artifacts: dict[str, Any] = {}
+    if isinstance(skeleton, MultiModalFusionCartridge):
+        decoded_sd: dict[str, torch.Tensor] = {}
+        n_total_params = int(skeleton.fusion_logits.numel())
+        n_valid_tokens = 0
+        pooled_accum = torch.zeros(128, dtype=torch.float32)
+        tower_provenance: dict[str, Any] = {}
+        generator_mode = "theta_prior_shell_baseline"
+
+        for idx, (mod, bp_mod) in enumerate(skeleton.tower_blueprints.items()):
+            sub_prompt = _build_tower_subprompt(
+                prompt, mod, bp_mod, spec.labels, spec.num_outputs
+            )
+            t_sd, t_lat, t_prep, generator_mode = _synthesize_single_blueprint_sd(
+                prompt=sub_prompt,
+                blueprint_name=bp_mod,
+                slot=mod,
+                labels=spec.labels,
+                skeleton=skeleton.towers[mod],
+                bridge=bridge,
+                generator=generator,
+                prompt_enc=prompt_enc,
+                steps=steps,
+                cfg_scale=cfg_scale,
+                seed=seed + idx * 101,
+            )
+            for k_sub, v_sub in t_sd.items():
+                decoded_sd[f"towers.{mod}.{k_sub}"] = v_sub
+            n_total_params += int(t_prep.n_total_params)
+            n_valid_tokens += int(t_prep.n_valid_tokens)
+            pooled_accum += t_lat[: t_prep.n_valid_tokens].float().sum(dim=0)
+            tower_provenance[mod] = {
+                "blueprint": bp_mod,
+                "sub_prompt": sub_prompt,
+                "n_params": int(t_prep.n_total_params),
+                "n_theta_tokens": int(t_prep.n_valid_tokens),
+            }
+
+        decoded_sd["fusion_logits"] = skeleton.fusion_logits.detach().cpu().clone()
+        fallback_pooled = pooled_accum / max(n_valid_tokens, 1)
+        extra_artifacts["fusion_towers"] = tower_provenance
+    else:
+        decoded_sd, latents, prep, generator_mode = _synthesize_single_blueprint_sd(
+            prompt=prompt,
             blueprint_name=spec.name,
-            pos=prep.pos,
-            reference_state_dict=prep.reference_state_dict,
-            fallback_mean=generator.z_mean.cpu(),
-            fallback_std=generator.z_std.cpu(),
-        )
-        latents = generator.sample(
-            pos=prep.pos,
-            lape=prep.signals["lape"].float(),
-            prompt_emb=p_cond.pooled[0],
-            prompt_tokens=p_cond.tokens[0],
-            prompt_mask=p_cond.mask[0],
-            token_sem=tok_sem,
-            tok_mean=tok_mean,
-            tok_std=tok_std,
+            slot=spec.slot,
+            labels=spec.labels,
+            skeleton=skeleton,
+            bridge=bridge,
+            generator=generator,
+            prompt_enc=prompt_enc,
             steps=steps,
             cfg_scale=cfg_scale,
             seed=seed,
-            blueprint_name=spec.name,
-            reference_state_dict=prep.reference_state_dict,
         )
-        generator_mode = "lape_flow_matching"
-    else:
-        if str(checkpoint_path or "").lower() != "none":
-            print(
-                f"[mvm] Warning: no trained generator checkpoint available (checked {DEFAULT_GENERATOR_PATH} "
-                f"and {DEFAULT_HF_CHECKPOINT_REPO}); falling back to untrained theta_prior_shell_baseline.",
-                file=sys.stderr,
-            )
-        # Untrained prior-shell baseline: sample Gaussian tokens projected to Theta's prior shell sqrt(128)
-        rng = torch.Generator(device="cpu").manual_seed(seed)
-        raw_noise = torch.randn((prep.n_valid_tokens, 128), generator=rng)
-        latents = (128**0.5) * F.normalize(raw_noise, dim=-1)
-        generator_mode = "theta_prior_shell_baseline"
-
-    decoded_sd = bridge.decode_single_window(latents, prep)
+        n_total_params = int(prep.n_total_params)
+        n_valid_tokens = int(prep.n_valid_tokens)
+        fallback_pooled = latents[: prep.n_valid_tokens].float().mean(dim=0)
     t_gen_elapsed = time.time() - t_gen0
 
     out_dir = Path(out_dir)
@@ -215,7 +315,6 @@ def vend_model(
     # Sanity-load into fresh module to guarantee strict loadability
     skeleton.load_state_dict(decoded_sd, strict=True)
 
-    extra_artifacts: dict[str, Any] = {}
     if spec.slot == "lora":
         from .lora_utils import QwenLoRACartridge, write_peft_companion_files
 
@@ -271,7 +370,7 @@ def vend_model(
         pooled_vec = (
             verification_report.get("pooled_embedding")
             if verification_report is not None and "pooled_embedding" in verification_report
-            else latents[: prep.n_valid_tokens].float().mean(dim=0)
+            else fallback_pooled
         )
         atlas_png_path = render_theta_atlas_png(
             pooled_128=pooled_vec,
@@ -279,8 +378,8 @@ def vend_model(
             blueprint=spec.name,
             slot=spec.slot,
             prompt=prompt,
-            n_params=prep.n_total_params,
-            n_theta_tokens=prep.n_valid_tokens,
+            n_params=n_total_params,
+            n_theta_tokens=n_valid_tokens,
             verification=verification_report,
         )
         if atlas_png_path is not None:
@@ -293,8 +392,8 @@ def vend_model(
         "mvm_version": "0.3.0",
         "prompt": prompt,
         **spec.to_dict(),
-        "n_params": prep.n_total_params,
-        "n_theta_tokens": prep.n_valid_tokens,
+        "n_params": n_total_params,
+        "n_theta_tokens": n_valid_tokens,
         "extra_artifacts": extra_artifacts,
         "provenance": {
             "generator_mode": generator_mode,
@@ -318,8 +417,8 @@ def vend_model(
         "blueprint": spec.name,
         "num_outputs": spec.num_outputs,
         "labels": spec.labels,
-        "n_params": prep.n_total_params,
-        "n_theta_tokens": prep.n_valid_tokens,
+        "n_params": n_total_params,
+        "n_theta_tokens": n_valid_tokens,
         "generator_mode": generator_mode,
         "total_seconds": round(total_elapsed, 3),
         **({"artifacts": extra_artifacts} if extra_artifacts else {}),

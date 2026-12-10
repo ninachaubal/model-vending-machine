@@ -55,6 +55,9 @@ See [JOURNAL.md](JOURNAL.md) for chronological experiments, diagnostic findings,
 .venv/bin/mvm --prompt "4-class text NLP classifier: joy, anger, sadness, fear" --out ./runs/m-text
 .venv/bin/mvm --prompt "High-gravity east-pad LunarLander RL thruster control policy" --out ./runs/m-rl
 
+# 6. Multimodal Fusion Cartridges (synthesizes 2..5 modality towers in isolated Theta windows + inverse-entropy fusion):
+.venv/bin/mvm --prompt "Multimodal 32x32 vision, 16kHz audio, and text NLP classifier: cat, dog, helicopter" --out ./runs/m-fusion
+
 # Or from a prompt file / re-verify & render theta_atlas.png on any existing model directory:
 .venv/bin/mvm --prompt-file ./runs/sample_prompt.txt --out ./runs/m-tabular
 .venv/bin/mvm --verify-dir ./runs/m-lora
