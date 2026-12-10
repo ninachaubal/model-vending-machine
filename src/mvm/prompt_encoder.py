@@ -39,14 +39,17 @@ class PromptEncoder:
             return
         from transformers import AutoModel, AutoTokenizer
 
-        self._tokenizer = AutoTokenizer.from_pretrained(
-            self.model_id, local_files_only=True
-        )
-        self._model = (
-            AutoModel.from_pretrained(self.model_id, local_files_only=True)
-            .eval()
-            .to(self.device)
-        )
+        try:
+            self._tokenizer = AutoTokenizer.from_pretrained(
+                self.model_id, local_files_only=True
+            )
+            model = AutoModel.from_pretrained(self.model_id, local_files_only=True)
+        except Exception:
+            self._tokenizer = AutoTokenizer.from_pretrained(
+                self.model_id, local_files_only=False
+            )
+            model = AutoModel.from_pretrained(self.model_id, local_files_only=False)
+        self._model = model.eval().to(self.device)
         self._model.requires_grad_(False)
 
     @torch.inference_mode()

@@ -9,7 +9,20 @@ description = "mvm (Model Vending Machine): zero-shot prompt-to-weights generato
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}
-dependencies = []
+dependencies = [
+    "wsl-theta>=1.0.1",
+    "transformers>=4.45",
+    "diffusers>=0.30,<0.40",
+    "huggingface-hub>=0.24",
+    "safetensors>=0.4",
+    "numpy>=1.26",
+    "Pillow>=10.0",
+    "pyarrow>=15.0",
+    "scikit-learn>=1.4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
 
 [project.scripts]
 mvm = "mvm.cli:main"

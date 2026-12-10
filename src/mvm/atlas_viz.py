@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import json
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +13,9 @@ from PIL import Image, ImageDraw, ImageFont
 from .verifier import ThetaAtlas, get_theta_atlas
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_ATLAS_2D_PATH = PROJECT_ROOT / "data" / "theta_3B_atlas_2d.pt"
-DEFAULT_ATLAS_BASE_PNG = PROJECT_ROOT / "data" / "theta_3B_atlas_base.png"
+DEFAULT_ATLAS_2D_PATH = PROJECT_ROOT / "assets" / "theta_3B_atlas_2d.npz"
+DEFAULT_ATLAS_BASE_PNG = PROJECT_ROOT / "assets" / "theta_3B_atlas_base.png"
+LEGACY_ATLAS_2D_PT = PROJECT_ROOT / "data" / "theta_3B_atlas_2d.pt"
 
 # Exact Weight Space Labs editorial palette & top-7 model_type families from theta.html
 WSL_BG_HEX = "#f3efe6"
@@ -80,6 +82,24 @@ def _load_font(size: int, bold: bool = False, mono: bool = False) -> ImageFont.F
     return ImageFont.load_default()
 
 
+def save_atlas_2d_npz(payload: dict[str, Any], out_path: Path = DEFAULT_ATLAS_2D_PATH) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    coords_np = payload["coords_01"].detach().cpu().numpy().astype(np.float16)
+    fam_np = payload["family_ids"].detach().cpu().numpy().astype(np.uint8)
+    fams_json = np.array(json.dumps(payload["families"]))
+    np.savez_compressed(out_path, coords_01=coords_np, family_ids=fam_np, families_json=fams_json)
+
+
+def load_atlas_2d_file(path: Path) -> dict[str, Any]:
+    if path.suffix == ".npz":
+        with np.load(path, allow_pickle=False) as zf:
+            coords = torch.from_numpy(zf["coords_01"].astype(np.float32))
+            fams = torch.from_numpy(zf["family_ids"].astype(np.uint8))
+            families = json.loads(str(zf["families_json"].item()))
+        return {"coords_01": coords, "family_ids": fams, "families": families}
+    return torch.load(path, map_location="cpu", weights_only=False)
+
+
 def compute_and_save_atlas_2d(
     atlas: ThetaAtlas | None = None,
     out_pt: Path = DEFAULT_ATLAS_2D_PATH,
@@ -95,10 +115,8 @@ def compute_and_save_atlas_2d(
     if atlas is None:
         atlas = get_theta_atlas("theta-3B")
     if atlas is None:
-        raise RuntimeError("Could not load cached weightspacelabs/theta-embeddings population.parquet")
+        raise RuntimeError("Could not load weightspacelabs/theta-embeddings population.parquet")
 
-    # embeddings_norm are already L2-normalized [50000, 128], so ||u - v||^2 = 2 * cosine_distance(u, v),
-    # allowing multi-threaded Barnes-Hut t-SNE in O(N log N).
     x_norm = atlas.embeddings_norm.numpy().astype(np.float32, copy=True)
     tsne = TSNE(
         n_components=2,
@@ -111,7 +129,6 @@ def compute_and_save_atlas_2d(
     )
     xy = tsne.fit_transform(x_norm).astype(np.float32)
 
-    # Isotropic normalization to [0, 1]^2 preserving circular t-SNE aspect ratio
     center = 0.5 * (np.percentile(xy, 99.8, axis=0) + np.percentile(xy, 0.2, axis=0))
     xy_c = xy - center
     half_span = float(np.max(np.abs(np.percentile(xy_c, [0.15, 99.85], axis=0)))) * 1.03
@@ -139,8 +156,11 @@ def compute_and_save_atlas_2d(
             for idx, (raw_k, disp, col) in enumerate([*TOP7_FAMILIES, OTHER_FAMILY])
         ],
     }
-    out_pt.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(payload, out_pt)
+    if out_pt.suffix == ".npz":
+        save_atlas_2d_npz(payload, out_pt)
+    else:
+        out_pt.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(payload, out_pt)
 
     base_img = _render_base_atlas_image(payload)
     out_base_png.parent.mkdir(parents=True, exist_ok=True)
@@ -233,15 +253,23 @@ def _render_base_atlas_image(atlas_2d: dict[str, Any]) -> Image.Image:
     return img
 
 
-def get_cached_atlas_2d_and_base() -> tuple[dict[str, Any], Image.Image] | None:
+def get_cached_atlas_2d_and_base(auto_build: bool = True) -> tuple[dict[str, Any], Image.Image] | None:
     global _CACHED_ATLAS_2D, _CACHED_BASE_IMAGE
     if _CACHED_ATLAS_2D is not None and _CACHED_BASE_IMAGE is not None:
         return _CACHED_ATLAS_2D, _CACHED_BASE_IMAGE
 
-    if not DEFAULT_ATLAS_2D_PATH.is_file():
+    if DEFAULT_ATLAS_2D_PATH.is_file():
+        _CACHED_ATLAS_2D = load_atlas_2d_file(DEFAULT_ATLAS_2D_PATH)
+    elif LEGACY_ATLAS_2D_PT.is_file():
+        _CACHED_ATLAS_2D = load_atlas_2d_file(LEGACY_ATLAS_2D_PT)
+    elif auto_build:
+        try:
+            _CACHED_ATLAS_2D = compute_and_save_atlas_2d()
+        except Exception:
+            return None
+    else:
         return None
 
-    _CACHED_ATLAS_2D = torch.load(DEFAULT_ATLAS_2D_PATH, map_location="cpu", weights_only=False)
     if DEFAULT_ATLAS_BASE_PNG.is_file():
         _CACHED_BASE_IMAGE = Image.open(DEFAULT_ATLAS_BASE_PNG).convert("RGB")
     else:

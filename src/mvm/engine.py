@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -23,13 +25,39 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_GENERATOR_PATH = PROJECT_ROOT / "runs" / "generator" / "best.pt"
 
 
-def resolve_checkpoint_path(checkpoint_path: Path | None) -> Path | None:
-    if checkpoint_path is not None:
-        if str(checkpoint_path).lower() == "none":
+def _download_hf_checkpoint(spec: str) -> Path:
+    from huggingface_hub import hf_hub_download
+
+    cleaned = spec.removeprefix("hf://").strip()
+    if ":" in cleaned:
+        repo_id, filename = cleaned.split(":", 1)
+    else:
+        parts = cleaned.split("/")
+        if len(parts) >= 3 and parts[-1].endswith(".pt"):
+            repo_id = "/".join(parts[:2])
+            filename = "/".join(parts[2:])
+        else:
+            repo_id = cleaned
+            filename = "best.pt"
+    try:
+        local = hf_hub_download(repo_id=repo_id, filename=filename, local_files_only=True)
+    except Exception:
+        local = hf_hub_download(repo_id=repo_id, filename=filename, local_files_only=False)
+    return Path(local)
+
+
+def resolve_checkpoint_path(checkpoint_path: str | Path | None) -> Path | None:
+    raw = checkpoint_path if checkpoint_path is not None else os.environ.get("MVM_CHECKPOINT")
+    if raw is not None:
+        raw_s = str(raw).strip()
+        if raw_s.lower() == "none":
             return None
-        if not checkpoint_path.is_file():
-            raise FileNotFoundError(f"Generator checkpoint not found: {checkpoint_path}")
-        return checkpoint_path
+        cand = Path(raw_s)
+        if cand.is_file():
+            return cand
+        if raw_s.startswith("hf://") or ("/" in raw_s and not cand.exists() and not raw_s.startswith((".", "/"))):
+            return _download_hf_checkpoint(raw_s)
+        raise FileNotFoundError(f"Generator checkpoint not found: {raw_s}")
     if DEFAULT_GENERATOR_PATH.is_file():
         return DEFAULT_GENERATOR_PATH
     return None
@@ -42,7 +70,7 @@ def vend_model(
     blueprint_name: str | None = None,
     num_outputs: int | None = None,
     labels: list[str] | None = None,
-    checkpoint_path: Path | None = None,
+    checkpoint_path: str | Path | None = None,
     theta_model: str = "weightspacelabs/theta-3B",
     steps: int = 32,
     cfg_scale: float = 2.0,
@@ -125,6 +153,14 @@ def vend_model(
         )
         generator_mode = "lape_flow_matching"
     else:
+        if str(checkpoint_path or "").lower() != "none":
+            print(
+                "[mvm] Warning: trained checkpoint runs/generator/best.pt not found; "
+                "falling back to untrained theta_prior_shell_baseline. "
+                "Place best.pt at runs/generator/best.pt, pass --checkpoint <path_or_hf_repo>, "
+                "or train locally via scripts/train_v3_mvm.py.",
+                file=sys.stderr,
+            )
         # Untrained prior-shell baseline: sample Gaussian tokens projected to Theta's prior shell sqrt(128)
         rng = torch.Generator(device="cpu").manual_seed(seed)
         raw_noise = torch.randn((prep.n_valid_tokens, 128), generator=rng)

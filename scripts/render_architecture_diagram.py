@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_PATH = ROOT / "assets" / "mvm_architecture.png"
-ATLAS_BASE_PATH = ROOT / "data" / "theta_3B_atlas_base.png"
+ATLAS_BASE_PATH = ROOT / "assets" / "theta_3B_atlas_base.png"
 
 # Render at 2x supersampling then downsample with LANCZOS for razor-sharp anti-aliased lines & curves
 SCALE = 2

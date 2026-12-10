@@ -297,6 +297,28 @@ def test_theta_atlas_static_viz_png(tmp_path: Path) -> None:
         assert im.size == (1200, 1340)
 
 
+def test_checkpoint_resolver_and_bundled_atlas_assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mvm.atlas_viz import DEFAULT_ATLAS_2D_PATH, DEFAULT_ATLAS_BASE_PNG, load_atlas_2d_file
+    from mvm.engine import resolve_checkpoint_path
+
+    assert DEFAULT_ATLAS_2D_PATH.is_file()
+    assert DEFAULT_ATLAS_BASE_PNG.is_file()
+    atlas_data = load_atlas_2d_file(DEFAULT_ATLAS_2D_PATH)
+    assert atlas_data["coords_01"].shape == (50000, 2)
+    assert len(atlas_data["families"]) == 8
+
+    assert resolve_checkpoint_path("none") is None
+    fake_ckpt = tmp_path / "custom.pt"
+    fake_ckpt.write_bytes(b"ok")
+    assert resolve_checkpoint_path(fake_ckpt) == fake_ckpt
+
+    monkeypatch.setenv("MVM_CHECKPOINT", str(fake_ckpt))
+    assert resolve_checkpoint_path(None) == fake_ckpt
+
+    with pytest.raises(FileNotFoundError):
+        resolve_checkpoint_path("./nonexistent_local_ckpt.pt")
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires ROCm/CUDA GPU for fast Theta-3B test")
 def test_end_to_end_cli_vend_and_load(tmp_path: Path) -> None:
     from mvm.cli import main

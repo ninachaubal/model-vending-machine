@@ -42,17 +42,33 @@ class ThetaBridge:
         self,
         model_id: str = "weightspacelabs/theta-3B",
         device: str = "auto",
-        local_files_only: bool = True,
+        local_files_only: bool | None = None,
     ) -> None:
         self.model_id = model_id
         self.device = resolve_device(device)
         use_bf16 = self.device.type == "cuda"
-        self.pipeline = WeightSpacePipeline.from_pretrained(
-            model_id,
-            local_files_only=local_files_only,
-            use_amp=use_bf16,
-            amp_dtype="bfloat16",
-        )
+        if local_files_only is None:
+            try:
+                self.pipeline = WeightSpacePipeline.from_pretrained(
+                    model_id,
+                    local_files_only=True,
+                    use_amp=use_bf16,
+                    amp_dtype="bfloat16",
+                )
+            except Exception:
+                self.pipeline = WeightSpacePipeline.from_pretrained(
+                    model_id,
+                    local_files_only=False,
+                    use_amp=use_bf16,
+                    amp_dtype="bfloat16",
+                )
+        else:
+            self.pipeline = WeightSpacePipeline.from_pretrained(
+                model_id,
+                local_files_only=local_files_only,
+                use_amp=use_bf16,
+                amp_dtype="bfloat16",
+            )
         dtype = torch.bfloat16 if use_bf16 else torch.float32
         self.pipeline.model.to(device=self.device, dtype=dtype)
         self.pipeline.model.eval()

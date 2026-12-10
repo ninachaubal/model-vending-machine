@@ -76,9 +76,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--checkpoint",
-        type=Path,
+        type=str,
         default=None,
-        help="Path to trained mvm latent generator checkpoint (.pt). If omitted, uses default or prior baseline.",
+        help="Path or Hugging Face repo ID (e.g. owner/repo or hf://owner/repo/best.pt) for mvm generator checkpoint.",
     )
     parser.add_argument(
         "--theta-model",

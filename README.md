@@ -8,6 +8,33 @@ Give `mvm` a natural-language prompt (as a string or from a file), and **one uni
 
 See [JOURNAL.md](JOURNAL.md) for chronological experiments, diagnostic findings, and run artifacts, and [AGENTS.md](AGENTS.md) for engineering conventions and ROCm setup.
 
+## Installation
+
+**Requirements:** Python `>= 3.11` and a CUDA or ROCm GPU with **`>= 8 GB` VRAM** (`Theta-3B` runs in `bfloat16` at `~6.5 GB`; CPU fallback works via `--device cpu` with `~14 GB` RAM).
+
+1. **Create a virtual environment and install PyTorch + `mvm`:**
+   ```bash
+   git clone https://github.com/<your-org>/model-vending-machine.git
+   cd model-vending-machine
+   python3 -m venv .venv
+   source .venv/bin/activate
+
+   # Install PyTorch >= 2.2 for your platform (CUDA, ROCm, or CPU) first, then install mvm:
+   pip install -e .
+   ```
+   *(ROCm note: install your ROCm `torch` wheel first so `pip` satisfies `wsl-theta`'s `torch>=2.2` requirement without pulling a CUDA wheel; see [AGENTS.md](AGENTS.md).)*
+
+2. **Get or train the `mvm` latent generator checkpoint (`best.pt`, ~252 MB):**
+   - **Pretrained checkpoint:** Place `best.pt` at `runs/generator/best.pt`, or point `mvm` at a Hugging Face Hub repo via `--checkpoint <owner/repo>` (or `export MVM_CHECKPOINT=<owner/repo>`) to download and cache `best.pt` automatically.
+   - **Train from scratch (~90 min on 1 GPU):**
+     ```bash
+     python scripts/prepare_v2_datasets.py
+     python scripts/train_v3_mvm.py
+     ```
+
+3. **First-run Hugging Face auto-downloads (~6.7 GB cached in `~/.cache/huggingface`):**
+   - On first invocation, `mvm` checks your local HF cache first and automatically downloads `weightspacelabs/theta-3B` (~6.5 GB), `BAAI/bge-small-en-v1.5` (~130 MB), and `weightspacelabs/theta-embeddings` (~30 MB, for 50k neighbor verification). The precomputed 50k 2D t-SNE coordinates (`assets/theta_3B_atlas_2d.npz`) and base map (`assets/theta_3B_atlas_base.png`) ship directly in `assets/` (`~458 KB`), so `theta_atlas.png` renders immediately out of the box.
+
 ## CLI Usage
 
 ```bash

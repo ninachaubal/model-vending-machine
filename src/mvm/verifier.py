@@ -26,12 +26,20 @@ class ThetaAtlas:
             import pyarrow.parquet as pq
             from huggingface_hub import hf_hub_download
 
-            parquet_path = hf_hub_download(
-                "weightspacelabs/theta-embeddings",
-                f"{backbone}/population.parquet",
-                repo_type="dataset",
-                local_files_only=True,
-            )
+            try:
+                parquet_path = hf_hub_download(
+                    "weightspacelabs/theta-embeddings",
+                    f"{backbone}/population.parquet",
+                    repo_type="dataset",
+                    local_files_only=True,
+                )
+            except Exception:
+                parquet_path = hf_hub_download(
+                    "weightspacelabs/theta-embeddings",
+                    f"{backbone}/population.parquet",
+                    repo_type="dataset",
+                    local_files_only=False,
+                )
         except Exception:
             return None
 

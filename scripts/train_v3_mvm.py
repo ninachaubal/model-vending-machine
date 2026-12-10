@@ -2054,12 +2054,16 @@ def main() -> None:
         log("[10/10] Building 20 SVD-Aligned Qwen/Qwen3-1.7B PEFT LoRA Cartridges...")
         lora_before = len(pending)
         qwen_id = "Qwen/Qwen3-1.7B"
-        q_tok = AutoTokenizer.from_pretrained(qwen_id, local_files_only=True)
-        q_lm = AutoModelForCausalLM.from_pretrained(
-            qwen_id,
-            local_files_only=True,
-            dtype=torch.bfloat16,
-        ).to(device).eval()
+        try:
+            q_tok = AutoTokenizer.from_pretrained(qwen_id, local_files_only=True)
+            q_lm = AutoModelForCausalLM.from_pretrained(
+                qwen_id, local_files_only=True, dtype=torch.bfloat16
+            ).to(device).eval()
+        except Exception:
+            q_tok = AutoTokenizer.from_pretrained(qwen_id, local_files_only=False)
+            q_lm = AutoModelForCausalLM.from_pretrained(
+                qwen_id, local_files_only=False, dtype=torch.bfloat16
+            ).to(device).eval()
         q_lm.requires_grad_(False)
         pad_id = q_tok.eos_token_id
 
@@ -2690,12 +2694,16 @@ def main() -> None:
     # [10/10] Qwen3-1.7B PEFT LoRA Evaluation (Live on Frozen Qwen/Qwen3-1.7B!)
     log("  Loading frozen Qwen/Qwen3-1.7B for live zero-shot PEFT LoRA cartridge evaluation...")
     qwen_id = "Qwen/Qwen3-1.7B"
-    q_tok = AutoTokenizer.from_pretrained(qwen_id, local_files_only=True)
-    q_lm = AutoModelForCausalLM.from_pretrained(
-        qwen_id,
-        local_files_only=True,
-        dtype=torch.bfloat16,
-    ).to(device).eval()
+    try:
+        q_tok = AutoTokenizer.from_pretrained(qwen_id, local_files_only=True)
+        q_lm = AutoModelForCausalLM.from_pretrained(
+            qwen_id, local_files_only=True, dtype=torch.bfloat16
+        ).to(device).eval()
+    except Exception:
+        q_tok = AutoTokenizer.from_pretrained(qwen_id, local_files_only=False)
+        q_lm = AutoModelForCausalLM.from_pretrained(
+            qwen_id, local_files_only=False, dtype=torch.bfloat16
+        ).to(device).eval()
     q_lm.requires_grad_(False)
     pad_id = q_tok.eos_token_id
 

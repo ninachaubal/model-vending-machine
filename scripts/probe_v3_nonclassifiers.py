@@ -283,12 +283,16 @@ def probe_tiny_chargpt(bridge, verifier, device: torch.device) -> dict[str, Any]
 def probe_qwen_lora(bridge, verifier, device: torch.device) -> dict[str, Any]:
     log("\n=== [4/4] Probing lora_qwen3_1p7b on Frozen Qwen/Qwen3-1.7B (Raw vs SVD-Canonicalized!) ===")
     model_id = "Qwen/Qwen3-1.7B"
-    tok = AutoTokenizer.from_pretrained(model_id, local_files_only=True)
-    base_lm = AutoModelForCausalLM.from_pretrained(
-        model_id,
-        local_files_only=True,
-        torch_dtype=torch.bfloat16,
-    ).to(device).eval()
+    try:
+        tok = AutoTokenizer.from_pretrained(model_id, local_files_only=True)
+        base_lm = AutoModelForCausalLM.from_pretrained(
+            model_id, local_files_only=True, dtype=torch.bfloat16
+        ).to(device).eval()
+    except Exception:
+        tok = AutoTokenizer.from_pretrained(model_id, local_files_only=False)
+        base_lm = AutoModelForCausalLM.from_pretrained(
+            model_id, local_files_only=False, dtype=torch.bfloat16
+        ).to(device).eval()
     base_lm.requires_grad_(False)
 
     # Strict structured response task that base Qwen3-1.7B never emits unprompted:
