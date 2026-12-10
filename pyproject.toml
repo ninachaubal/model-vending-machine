@@ -24,6 +24,10 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 
+[project.urls]
+Repository = "https://github.com/ninachaubal/model-vending-machine"
+HuggingFace = "https://huggingface.co/ninachaubal/mvm-theta3b-v0.3"
+
 [project.scripts]
 mvm = "mvm.cli:main"
 

@@ -296,8 +296,8 @@ def main() -> None:
         border="#b8c7d9",
     )
 
-    f_sub2 = load_font(12, bold=True, mono=True)
-    draw.text((s(c2_x0 + 18), s(cy0 + 56)), "ONE UNIFIED CHECKPOINT (runs/generator/best.pt)", fill=C_BLUE, font=f_sub2)
+    f_sub2 = load_font(11.5, bold=True, mono=True)
+    draw.text((s(c2_x0 + 18), s(cy0 + 56)), "ONE UNIFIED CHECKPOINT (ninachaubal/mvm-theta3b-v0.3)", fill=C_BLUE, font=f_sub2)
     f_desc2 = load_font(12, bold=False)
     draw.text(
         (s(c2_x0 + 18), s(cy0 + 75)),

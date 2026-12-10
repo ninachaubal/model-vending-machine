@@ -4,7 +4,7 @@
 
 ![Model Vending Machine (mvm) Architecture](assets/mvm_architecture.png)
 
-Give `mvm` a natural-language prompt (as a string or from a file), and **one unified Dual-Manifold `LapeFlowTransformer` checkpoint** (`runs/generator/best.pt`) synthesizes functional single-window ($\le 2,048$ Theta tokens) model weights across **10 model slots and 11 neural blueprints** — spanning classifiers (`K=2..N`), closed-loop RL policies, cross-modal MiniCLIP embedding models, `32×32` RGB diffusion/flow image generators, causal Character-GPT micro-LMs, and full 28-layer `Qwen/Qwen3-1.7B` PEFT LoRA cartridges — directly in Theta's 128-d continuous latent space with **zero target-data gradient steps ($K=0$)**. Every output folder automatically includes a static **50,000-model Theta latent-space map (`theta_atlas.png`)** marking where the synthesized model landed.
+Give `mvm` a natural-language prompt (as a string or from a file), and **one unified Dual-Manifold `LapeFlowTransformer` checkpoint** ([`ninachaubal/mvm-theta3b-v0.3`](https://huggingface.co/ninachaubal/mvm-theta3b-v0.3)) synthesizes functional single-window ($\le 2,048$ Theta tokens) model weights across **10 model slots and 11 neural blueprints** — spanning classifiers (`K=2..N`), closed-loop RL policies, cross-modal MiniCLIP embedding models, `32×32` RGB diffusion/flow image generators, causal Character-GPT micro-LMs, and full 28-layer `Qwen/Qwen3-1.7B` PEFT LoRA cartridges — directly in Theta's 128-d continuous latent space with **zero target-data gradient steps ($K=0$)**. Every output folder automatically includes a static **50,000-model Theta latent-space map (`theta_atlas.png`)** marking where the synthesized model landed.
 
 See [JOURNAL.md](JOURNAL.md) for chronological experiments, diagnostic findings, and run artifacts, and [AGENTS.md](AGENTS.md) for engineering conventions and ROCm setup.
 
@@ -14,7 +14,7 @@ See [JOURNAL.md](JOURNAL.md) for chronological experiments, diagnostic findings,
 
 1. **Create a virtual environment and install PyTorch + `mvm`:**
    ```bash
-   git clone https://github.com/<your-org>/model-vending-machine.git
+   git clone https://github.com/ninachaubal/model-vending-machine.git
    cd model-vending-machine
    python3 -m venv .venv
    source .venv/bin/activate
@@ -24,16 +24,14 @@ See [JOURNAL.md](JOURNAL.md) for chronological experiments, diagnostic findings,
    ```
    *(ROCm note: install your ROCm `torch` wheel first so `pip` satisfies `wsl-theta`'s `torch>=2.2` requirement without pulling a CUDA wheel; see [AGENTS.md](AGENTS.md).)*
 
-2. **Get or train the `mvm` latent generator checkpoint (`best.pt`, ~252 MB):**
-   - **Pretrained checkpoint:** Place `best.pt` at `runs/generator/best.pt`, or point `mvm` at a Hugging Face Hub repo via `--checkpoint <owner/repo>` (or `export MVM_CHECKPOINT=<owner/repo>`) to download and cache `best.pt` automatically.
-   - **Train from scratch (~90 min on 1 GPU):**
-     ```bash
-     python scripts/prepare_v2_datasets.py
-     python scripts/train_v3_mvm.py
-     ```
-
-3. **First-run Hugging Face auto-downloads (~6.7 GB cached in `~/.cache/huggingface`):**
-   - On first invocation, `mvm` checks your local HF cache first and automatically downloads `weightspacelabs/theta-3B` (~6.5 GB), `BAAI/bge-small-en-v1.5` (~130 MB), and `weightspacelabs/theta-embeddings` (~30 MB, for 50k neighbor verification). The precomputed 50k 2D t-SNE coordinates (`assets/theta_3B_atlas_2d.npz`) and base map (`assets/theta_3B_atlas_base.png`) ship directly in `assets/` (`~458 KB`), so `theta_atlas.png` renders immediately out of the box.
+2. **First-run Hugging Face auto-downloads (cached in `~/.cache/huggingface`):**
+   - On first invocation, `mvm` checks your local HF cache (and local `checkpoints/mvm-theta3b-v0.3/` if present) and automatically downloads:
+     - [`ninachaubal/mvm-theta3b-v0.3`](https://huggingface.co/ninachaubal/mvm-theta3b-v0.3) (~175 MiB, pickle-free `safetensors` shards for the 10-slot `mvm` flow generator),
+     - [`weightspacelabs/theta-3B`](https://huggingface.co/weightspacelabs/theta-3B) (~6.5 GB),
+     - [`BAAI/bge-small-en-v1.5`](https://huggingface.co/BAAI/bge-small-en-v1.5) (~130 MB), and
+     - [`weightspacelabs/theta-embeddings`](https://huggingface.co/datasets/weightspacelabs/theta-embeddings) (~30 MB, for 50k neighbor verification).
+   - The precomputed 50k 2D t-SNE coordinates (`assets/theta_3B_atlas_2d.npz`) and base map (`assets/theta_3B_atlas_base.png`) ship directly in `assets/` (`~458 KB`), so `theta_atlas.png` renders immediately out of the box.
+   - *(Optional)* Pass `--checkpoint <dir_or_hf_repo>` (or `export MVM_CHECKPOINT=...`) to use a custom checkpoint, or retrain from scratch (~90 min on 1 GPU) via `python scripts/prepare_v2_datasets.py && python scripts/train_v3_mvm.py`.
 
 ## CLI Usage
 
@@ -71,7 +69,7 @@ Each output directory contains:
 
 ## v0.3 Results (Strict Held-Out Zero-Shot, $K=0$ Gradient Steps across 52 Unseen Prompts & 10 Slots)
 
-Trained **one unified Dual-Manifold `LapeFlowTransformer`** (`runs/generator/best.pt`, `4,800` steps in `363s`) across **570 Theta-3B-encoded specialists** spanning **10 model slots and 11 blueprints** (`139` to `1,988` Theta tokens):
+Trained **one unified Dual-Manifold `LapeFlowTransformer`** ([`ninachaubal/mvm-theta3b-v0.3`](https://huggingface.co/ninachaubal/mvm-theta3b-v0.3), `4,800` steps in `363s`) across **570 Theta-3B-encoded specialists** spanning **10 model slots and 11 blueprints** (`139` to `1,988` Theta tokens):
 
 | Slot / Family | Blueprint(s) (`<= 2,048` tok) | Evaluation Metric (52 Held-Out Tasks) | Baseline / Chance | Nearest-Train Copy | **`mvm` Zero-Shot ($K=0$)** | Theta-3B Ceiling | Manifold $R^2$ |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -86,7 +84,7 @@ Trained **one unified Dual-Manifold `LapeFlowTransformer`** (`runs/generator/bes
 | **Tiny LLM** | `tiny_chargpt_2l` (1,956 tok) | Held-out Bits-Per-Character (lower = better) | 6.59 BPC | 2.68 BPC | **2.87 BPC** *(SQL **2.36**, JSON **2.60** < copy)* | 0.82 BPC | 0.977 |
 | **Qwen3-1.7B LoRA** | `lora_qwen3_1p7b` (1,568 tok) | Frozen `Qwen/Qwen3-1.7B` target NLL (lower = better) | 5.91 NLL (0% fmt) | 1.42 NLL | **3.36 NLL** *(down to **2.01**, **16.7%** strict JSON)* | — | 0.921 |
 
-**52/52 held-out synthetic models (`100%`)** passed `on_theta_manifold` and matched their exact target blueprint lineage in Theta-3B's latent space. Full per-task breakdowns are in [zero_shot_report_v3.json](runs/evaluation_v3/zero_shot_report_v3.json), [report.json](runs/milestone_v3_probe/report.json), and [JOURNAL.md](JOURNAL.md).
+**52/52 held-out synthetic models (`100%`)** passed `on_theta_manifold` and matched their exact target blueprint lineage in Theta-3B's latent space. Full per-task breakdowns are in [zero_shot_report_v3.json](benchmarks/zero_shot_report_v3.json), [nonclassifier_probe_v3.json](benchmarks/nonclassifier_probe_v3.json), and [JOURNAL.md](JOURNAL.md).
 
 ## Architecture
 

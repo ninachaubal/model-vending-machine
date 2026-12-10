@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -8,6 +9,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from safetensors.torch import load_file, save_file
 
 
 @dataclass
@@ -948,21 +950,78 @@ class LapeFlowTransformer(nn.Module):
             seed=seed,
         )
 
+    def save_safetensors_dir(
+        self,
+        out_dir: str | Path,
+        metadata: dict[str, Any] | None = None,
+        *,
+        max_shard_bytes: int = 44 * 1024 * 1024,
+        weight_dtype: torch.dtype | None = torch.bfloat16,
+    ) -> Path:
+        """Save pickle-free sharded `.safetensors` + `config.json` checkpoint directory (<45 MiB/shard)."""
+        directory = Path(out_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+
+        flow_tensors: dict[str, torch.Tensor] = {}
+        for k, v in self.state_dict().items():
+            t = v.detach().cpu().contiguous()
+            if (
+                weight_dtype is not None
+                and t.is_floating_point()
+                and t.ndim >= 2
+                and t.numel() >= 4096
+            ):
+                t = t.to(weight_dtype)
+            flow_tensors[k] = t
+
+        flow_shards = _write_safetensors_shards(
+            directory, prefix="flow", tensors=flow_tensors, max_shard_bytes=max_shard_bytes
+        )
+        prior_manifest, prior_tensors = _flatten_prior_bank(self.prior_bank)
+        prior_shards = _write_safetensors_shards(
+            directory, prefix="prior_bank", tensors=prior_tensors, max_shard_bytes=max_shard_bytes
+        )
+
+        config_payload = {
+            "format": "mvm-lape-flow-v3-safetensors",
+            "weight_dtype": str(weight_dtype).removeprefix("torch.") if weight_dtype is not None else "float32",
+            "config": asdict(self.config),
+            "flow_shards": flow_shards,
+            "prior_bank_shards": prior_shards,
+            "prior_bank_manifest": prior_manifest,
+            "metadata": metadata or {},
+        }
+        (directory / "config.json").write_text(
+            json.dumps(config_payload, indent=2) + "\n", encoding="utf-8"
+        )
+        return directory
+
     def save_checkpoint(
         self,
         path: str | Path,
         metadata: dict[str, Any] | None = None,
+        *,
+        max_shard_bytes: int = 44 * 1024 * 1024,
+        weight_dtype: torch.dtype | None = torch.bfloat16,
     ) -> None:
         out_path = Path(path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "format": "mvm-lape-flow-v3",
-            "config": asdict(self.config),
-            "state_dict": {k: v.detach().cpu() for k, v in self.state_dict().items()},
-            "prior_bank": self.prior_bank,
-            "metadata": metadata or {},
-        }
-        torch.save(payload, out_path)
+        if out_path.suffix.lower() in {".pt", ".pth", ".bin"}:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "format": "mvm-lape-flow-v3",
+                "config": asdict(self.config),
+                "state_dict": {k: v.detach().cpu() for k, v in self.state_dict().items()},
+                "prior_bank": self.prior_bank,
+                "metadata": metadata or {},
+            }
+            torch.save(payload, out_path)
+            return
+        self.save_safetensors_dir(
+            out_path,
+            metadata=metadata,
+            max_shard_bytes=max_shard_bytes,
+            weight_dtype=weight_dtype,
+        )
 
     @classmethod
     def load_checkpoint(
@@ -970,10 +1029,146 @@ class LapeFlowTransformer(nn.Module):
         path: str | Path,
         device: str | torch.device = "cpu",
     ) -> tuple["LapeFlowTransformer", dict[str, Any]]:
-        payload = torch.load(Path(path), map_location="cpu", weights_only=False)
+        ckpt_path = Path(path)
+        if ckpt_path.is_file() and ckpt_path.name == "config.json":
+            ckpt_path = ckpt_path.parent
+
+        if ckpt_path.is_dir():
+            manifest_payload = json.loads((ckpt_path / "config.json").read_text(encoding="utf-8"))
+            cfg = FlowGeneratorConfig(**manifest_payload["config"])
+            model = cls(cfg)
+            flow_sd: dict[str, torch.Tensor] = {}
+            for shard_name in manifest_payload.get("flow_shards", []):
+                flow_sd.update(load_file(ckpt_path / shard_name, device="cpu"))
+            model.load_state_dict(flow_sd, strict=False)
+
+            prior_tensors: dict[str, torch.Tensor] = {}
+            for shard_name in manifest_payload.get("prior_bank_shards", []):
+                prior_tensors.update(load_file(ckpt_path / shard_name, device="cpu"))
+            model.prior_bank = _unflatten_prior_bank(
+                manifest_payload.get("prior_bank_manifest", {}), prior_tensors
+            )
+            model = model.to(device).eval()
+            return model, manifest_payload.get("metadata", {})
+
+        payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         cfg = FlowGeneratorConfig(**payload["config"])
         model = cls(cfg)
         model.load_state_dict(payload["state_dict"], strict=False)
         model.prior_bank = payload.get("prior_bank", {})
         model = model.to(device).eval()
         return model, payload.get("metadata", {})
+
+
+def _write_safetensors_shards(
+    out_dir: Path,
+    prefix: str,
+    tensors: dict[str, torch.Tensor],
+    max_shard_bytes: int,
+) -> list[str]:
+    for stale in out_dir.glob(f"{prefix}-*.safetensors"):
+        stale.unlink()
+    if not tensors:
+        return []
+
+    bins: list[dict[str, torch.Tensor]] = []
+    cur_bin: dict[str, torch.Tensor] = {}
+    cur_bytes = 0
+    for key, tensor in tensors.items():
+        t_contig = tensor.detach().cpu().contiguous()
+        t_bytes = t_contig.numel() * t_contig.element_size() + len(key.encode("utf-8")) + 128
+        if cur_bin and (cur_bytes + t_bytes > max_shard_bytes):
+            bins.append(cur_bin)
+            cur_bin = {}
+            cur_bytes = 0
+        cur_bin[key] = t_contig
+        cur_bytes += t_bytes
+    if cur_bin:
+        bins.append(cur_bin)
+
+    total = len(bins)
+    shard_names: list[str] = []
+    for idx, shard_dict in enumerate(bins, start=1):
+        name = f"{prefix}-{idx:05d}-of-{total:05d}.safetensors"
+        save_file(shard_dict, out_dir / name)
+        shard_names.append(name)
+    return shard_names
+
+
+def _flatten_prior_bank(
+    prior_bank: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+    manifest: dict[str, Any] = {}
+    tensors: dict[str, torch.Tensor] = {}
+    for bp_name in sorted(prior_bank.keys()):
+        entry = prior_bank[bp_name]
+        bp_man: dict[str, Any] = {"layers": {}}
+        for gk in ("global_mean", "global_std"):
+            if gk in entry and torch.is_tensor(entry[gk]):
+                tkey = f"{bp_name}::{gk}"
+                tensors[tkey] = entry[gk].detach().cpu().contiguous()
+                bp_man[gk] = tkey
+
+        layers_dict = entry.get("layers", {})
+        if isinstance(layers_dict, dict):
+            for layer_name, lspec in layers_dict.items():
+                l_man: dict[str, Any] = {
+                    "per_row_tiled": bool(lspec.get("per_row_tiled", False)),
+                }
+                for lk in ("mean", "std"):
+                    if lk in lspec and torch.is_tensor(lspec[lk]):
+                        tkey = f"{bp_name}::layers::{layer_name}::{lk}"
+                        tensors[tkey] = lspec[lk].detach().cpu().contiguous()
+                        l_man[lk] = tkey
+                bp_man["layers"][layer_name] = l_man
+
+        sub = entry.get("subspace")
+        if isinstance(sub, dict):
+            s_man: dict[str, Any] = {
+                "bp_id": int(sub["bp_id"]),
+                "r_eff": int(sub["r_eff"]),
+            }
+            for sk in ("mean_body", "basis_vh", "scales", "mode_weights"):
+                if sk in sub and torch.is_tensor(sub[sk]):
+                    tkey = f"{bp_name}::subspace::{sk}"
+                    tensors[tkey] = sub[sk].detach().cpu().contiguous()
+                    s_man[sk] = tkey
+            bp_man["subspace"] = s_man
+
+        manifest[bp_name] = bp_man
+    return manifest, tensors
+
+
+def _unflatten_prior_bank(
+    manifest: dict[str, Any],
+    tensors: dict[str, torch.Tensor],
+) -> dict[str, dict[str, Any]]:
+    prior_bank: dict[str, dict[str, Any]] = {}
+    for bp_name, bp_man in manifest.items():
+        entry: dict[str, Any] = {"layers": {}}
+        for gk in ("global_mean", "global_std"):
+            if gk in bp_man and bp_man[gk] in tensors:
+                entry[gk] = tensors[bp_man[gk]]
+
+        for layer_name, l_man in bp_man.get("layers", {}).items():
+            lspec: dict[str, Any] = {
+                "per_row_tiled": bool(l_man.get("per_row_tiled", False)),
+            }
+            for lk in ("mean", "std"):
+                if lk in l_man and l_man[lk] in tensors:
+                    lspec[lk] = tensors[l_man[lk]]
+            entry["layers"][layer_name] = lspec
+
+        if "subspace" in bp_man:
+            s_man = bp_man["subspace"]
+            sub: dict[str, Any] = {
+                "bp_id": int(s_man["bp_id"]),
+                "r_eff": int(s_man["r_eff"]),
+            }
+            for sk in ("mean_body", "basis_vh", "scales", "mode_weights"):
+                if sk in s_man and s_man[sk] in tensors:
+                    sub[sk] = tensors[s_man[sk]]
+            entry["subspace"] = sub
+
+        prior_bank[bp_name] = entry
+    return prior_bank

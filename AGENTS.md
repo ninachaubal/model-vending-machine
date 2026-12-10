@@ -3,7 +3,7 @@
 ## Environment & ROCm Setup
 
 This machine runs an AMD Ryzen AI Max+ 395 w/ Radeon 8060S (`gfx1151`, 122 GB unified memory).
-The local `.venv` links to `/home/nina/workspace/ml-rocm/.venv/lib/python3.12/site-packages` via `.venv/lib/python3.12/site-packages/_ml_rocm.pth` so we use ROCm PyTorch (`torch 2.9.1+rocm7.13`) without duplicating or overwriting the ROCm wheel.
+The local `.venv` links to a shared ROCm PyTorch environment (`../ml-rocm/.venv/lib/python3.12/site-packages`) via `.venv/lib/python3.12/site-packages/_ml_rocm.pth` so we use ROCm PyTorch (`torch 2.9.1+rocm7.13`) without duplicating or overwriting the ROCm wheel.
 
 - **Never** run `uv pip install torch` without `--no-deps` inside `.venv`; doing so would pull a CUDA wheel that shadows ROCm PyTorch.
 - Run tests with `.venv/bin/python -m pytest`.

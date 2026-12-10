@@ -1,0 +1,90 @@
+{
+  "embed_miniclip": {
+    "n_params": 106208,
+    "n_theta_tokens": 1153,
+    "chance_pct": 10.0,
+    "original": {
+      "img2txt_recall1_pct": 44.65,
+      "img2img_1nn_pct": 34.0
+    },
+    "theta_decoded": {
+      "img2txt_recall1_pct": 43.35,
+      "img2img_1nn_pct": 32.65
+    },
+    "roundtrip_r2": 0.97284,
+    "matrix_r2": 0.94195
+  },
+  "diffusion_unet_32": {
+    "n_params": 244219,
+    "n_theta_tokens": 1988,
+    "random_unet": {
+      "target_class_hit_pct": 0.0,
+      "target_class_mean_prob": 0.0029,
+      "nearest_real_rmse": 0.6265
+    },
+    "original_unet": {
+      "target_class_hit_pct": 98.44,
+      "target_class_mean_prob": 0.9383,
+      "nearest_real_rmse": 0.3055
+    },
+    "theta_decoded_unet": {
+      "target_class_hit_pct": 92.19,
+      "target_class_mean_prob": 0.8772,
+      "nearest_real_rmse": 0.4428
+    },
+    "roundtrip_r2": 0.96161,
+    "matrix_r2": 0.9214
+  },
+  "tiny_chargpt_2l": {
+    "n_params": 289792,
+    "n_theta_tokens": 1956,
+    "uniform_bpc": 6.585,
+    "original_gpt": {
+      "heldout_bpc": 0.2343,
+      "valid_json_schema_pct": 100.0,
+      "sample_line": "{\"role\":\"navigator\",\"island\":\"lanai\",\"lvl\":1}"
+    },
+    "theta_decoded_gpt": {
+      "heldout_bpc": 0.5309,
+      "valid_json_schema_pct": 65.0,
+      "sample_line": "{\"role\":\"navigator\",\"island\":\"molokai\",\"lvl\":6}"
+    },
+    "roundtrip_r2": 0.94791,
+    "matrix_r2": 0.90184
+  },
+  "lora_qwen3_1p7b": {
+    "base_model": "Qwen/Qwen3-1.7B",
+    "n_lora_params": 401408,
+    "n_theta_tokens": 1568,
+    "unadapted_base_qwen": {
+      "heldout_target_nll": 3.8021,
+      "strict_tag_json_hit_pct": 0.0,
+      "sample_reply": "I'm sorry to hear that. I'm not sure what happened, but I'm here to help. If you need anything, just let me kn"
+    },
+    "trained_lora_oracle": {
+      "heldout_target_nll": 0.0008,
+      "strict_tag_json_hit_pct": 100.0,
+      "sample_reply": "<aloha_json>{\"topic\": \"plumeria\", \"vibe\": \"shaka\", \"status\": \"ok\"}</aloha_json>"
+    },
+    "svd_canonical_before_theta": {
+      "heldout_target_nll": 0.0007,
+      "strict_tag_json_hit_pct": 100.0,
+      "sample_reply": "<aloha_json>{\"topic\": \"plumeria\", \"vibe\": \"shaka\", \"status\": \"ok\"}</aloha_json>"
+    },
+    "theta_decoded_raw_lora": {
+      "heldout_target_nll": 0.073,
+      "strict_tag_json_hit_pct": 100.0,
+      "sample_reply": "<aloha_json>{\"topic\": \"plumeria\", \"vibe\": \"shaka\", \"status\": \"ok\"}</aloha_json>",
+      "roundtrip_r2": 0.82148,
+      "matrix_r2": 0.81727
+    },
+    "theta_decoded_svd_lora": {
+      "heldout_target_nll": 0.0506,
+      "strict_tag_json_hit_pct": 100.0,
+      "sample_reply": "<aloha_json>{\"topic\": \"plumeria\", \"vibe\": \"chill\", \"status\": \"ok\"}</aloha_json>",
+      "roundtrip_r2": 0.81976,
+      "matrix_r2": 0.81842
+    }
+  },
+  "elapsed_seconds": 228.04
+}

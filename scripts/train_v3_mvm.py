@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Train & evaluate mvm v0.3: 10 slots, 11 blueprints — classifiers, RL policies, AND 4 non-classifier families!
 
-Unified 10-slot Model Vending Machine stocked in ONE LapeFlowTransformer (runs/generator/best.pt):
+Unified 10-slot Model Vending Machine stocked in ONE LapeFlowTransformer (checkpoints/mvm-theta3b-v0.3):
   1. vision     (ConvNeXt-Pico + Mini-ViT): 120-concept CIFAR-10 + CIFAR-100 + Fashion-MNIST classifiers (arbitrary-K)
   2. audio      (AudioSpectrogramNet): Real Spoken Digits (0-9) + Real ESC-50 environmental audio classifiers
   3. text       (TextConvNetLN): Real AG News + Real Emotion raw-string NLP classifiers
@@ -930,6 +930,11 @@ def main() -> None:
     ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--lr", type=float, default=6.5e-4)
     ap.add_argument("--reuse-zoo", action="store_true")
+    ap.add_argument(
+        "--out-checkpoint",
+        type=Path,
+        default=ROOT / "checkpoints" / "mvm-theta3b-v0.3",
+    )
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -2359,7 +2364,7 @@ def main() -> None:
             rec = sum(loss_hist[-80:]) / len(loss_hist[-80:])
             log(f"  [Dual-Flow v0.3 step {step:4d}/{args.flow_steps_train}] loss={rec:.4f} | elapsed={time.time() - t_tr0:.1f}s")
 
-    ckpt_path = ROOT / "runs" / "generator" / "best.pt"
+    ckpt_path = args.out_checkpoint
     slot_bps = {
         "vision": "vision_convnext_pico",
         "audio": "audio_conv1d_ln",

@@ -172,12 +172,50 @@ def test_lape_flow_transformer_mixed_length_train_and_sample(tmp_path: Path) -> 
     assert torch.isfinite(loss) and loss.item() > 0.0
     loss.backward()
 
+    gen.prior_bank = {
+        "vision_convnext_pico": {
+            "global_mean": torch.zeros(128),
+            "global_std": torch.full((128,), 0.8),
+            "layers": {
+                "stages.0.dwconv.weight": {
+                    "mean": torch.zeros(4, 128),
+                    "std": torch.ones(4, 128),
+                    "per_row_tiled": False,
+                },
+                "classifier.weight": {
+                    "mean": torch.full((1, 128), 0.1),
+                    "std": torch.full((1, 128), 0.8),
+                    "per_row_tiled": True,
+                },
+            },
+            "subspace": {
+                "bp_id": 0,
+                "r_eff": 4,
+                "mean_body": torch.zeros(10, 128),
+                "basis_vh": torch.randn(4, 1280, dtype=torch.bfloat16),
+                "scales": torch.ones(4),
+                "mode_weights": torch.full((4,), 0.25),
+            },
+        }
+    }
+
     ckpt_path = tmp_path / "gen.pt"
     gen.save_checkpoint(ckpt_path, metadata={"test": True})
     loaded, meta = LapeFlowTransformer.load_checkpoint(ckpt_path)
     assert meta["test"] is True
 
-    sampled = loaded.sample(
+    ckpt_dir = tmp_path / "mvm-sharded"
+    gen.save_checkpoint(ckpt_dir, metadata={"test": True, "name": "sharded"}, max_shard_bytes=512 * 1024)
+    assert (ckpt_dir / "config.json").is_file()
+    assert any(ckpt_dir.glob("flow-*.safetensors"))
+    assert any(ckpt_dir.glob("prior_bank-*.safetensors"))
+    loaded_dir, meta_dir = LapeFlowTransformer.load_checkpoint(ckpt_dir)
+    assert meta_dir["name"] == "sharded"
+    assert "vision_convnext_pico" in loaded_dir.prior_bank
+    assert loaded_dir.prior_bank["vision_convnext_pico"]["subspace"]["r_eff"] == 4
+    assert loaded_dir.prior_bank["vision_convnext_pico"]["layers"]["classifier.weight"]["per_row_tiled"] is True
+
+    sampled = loaded_dir.sample(
         pos=pos[0, :14],
         lape=lape[0, :14],
         prompt_emb=pcond.pooled[0],
@@ -298,11 +336,14 @@ def test_theta_atlas_static_viz_png(tmp_path: Path) -> None:
 
 
 def test_checkpoint_resolver_and_bundled_atlas_assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import mvm.engine as eng
     from mvm.atlas_viz import DEFAULT_ATLAS_2D_PATH, DEFAULT_ATLAS_BASE_PNG, load_atlas_2d_file
-    from mvm.engine import resolve_checkpoint_path
+    from mvm.engine import DEFAULT_HF_CHECKPOINT_REPO, resolve_checkpoint_path
 
     assert DEFAULT_ATLAS_2D_PATH.is_file()
     assert DEFAULT_ATLAS_BASE_PNG.is_file()
+    assert DEFAULT_HF_CHECKPOINT_REPO == "ninachaubal/mvm-theta3b-v0.3"
+
     atlas_data = load_atlas_2d_file(DEFAULT_ATLAS_2D_PATH)
     assert atlas_data["coords_01"].shape == (50000, 2)
     assert len(atlas_data["families"]) == 8
@@ -312,11 +353,22 @@ def test_checkpoint_resolver_and_bundled_atlas_assets(tmp_path: Path, monkeypatc
     fake_ckpt.write_bytes(b"ok")
     assert resolve_checkpoint_path(fake_ckpt) == fake_ckpt
 
-    monkeypatch.setenv("MVM_CHECKPOINT", str(fake_ckpt))
-    assert resolve_checkpoint_path(None) == fake_ckpt
+    fake_dir = tmp_path / "custom-dir"
+    fake_dir.mkdir()
+    (fake_dir / "config.json").write_text("{}", encoding="utf-8")
+    assert resolve_checkpoint_path(fake_dir) == fake_dir
+
+    monkeypatch.setenv("MVM_CHECKPOINT", str(fake_dir))
+    assert resolve_checkpoint_path(None) == fake_dir
+
+    # When no local checkpoint exists and auto_download_hf is disabled, returns None cleanly
+    monkeypatch.delenv("MVM_CHECKPOINT", raising=False)
+    monkeypatch.setattr(eng, "DEFAULT_GENERATOR_PATH", tmp_path / "no-local-dir")
+    monkeypatch.setattr(eng, "LEGACY_GENERATOR_PATH", tmp_path / "no-legacy.pt")
+    assert resolve_checkpoint_path(None, auto_download_hf=False) is None
 
     with pytest.raises(FileNotFoundError):
-        resolve_checkpoint_path("./nonexistent_local_ckpt.pt")
+        resolve_checkpoint_path("./nonexistent_local_ckpt")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires ROCm/CUDA GPU for fast Theta-3B test")

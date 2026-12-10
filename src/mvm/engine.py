@@ -22,44 +22,83 @@ from .theta_bridge import get_theta_bridge, resolve_device
 from .verifier import ThetaVerifier
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_GENERATOR_PATH = PROJECT_ROOT / "runs" / "generator" / "best.pt"
+DEFAULT_CHECKPOINT_NAME = "mvm-theta3b-v0.3"
+DEFAULT_HF_CHECKPOINT_REPO = "ninachaubal/mvm-theta3b-v0.3"
+DEFAULT_GENERATOR_PATH = PROJECT_ROOT / "checkpoints" / DEFAULT_CHECKPOINT_NAME
+LEGACY_GENERATOR_PATH = PROJECT_ROOT / "runs" / "generator" / "best.pt"
+
+
+def _is_checkpoint_dir(path: Path) -> bool:
+    return path.is_dir() and (path / "config.json").is_file()
 
 
 def _download_hf_checkpoint(spec: str) -> Path:
-    from huggingface_hub import hf_hub_download
+    from huggingface_hub import hf_hub_download, snapshot_download
 
     cleaned = spec.removeprefix("hf://").strip()
+    explicit_file: str | None = None
     if ":" in cleaned:
-        repo_id, filename = cleaned.split(":", 1)
+        repo_id, explicit_file = cleaned.split(":", 1)
     else:
         parts = cleaned.split("/")
-        if len(parts) >= 3 and parts[-1].endswith(".pt"):
+        if len(parts) >= 3 and parts[-1].endswith((".pt", ".pth", ".bin")):
             repo_id = "/".join(parts[:2])
-            filename = "/".join(parts[2:])
+            explicit_file = "/".join(parts[2:])
         else:
-            repo_id = cleaned
-            filename = "best.pt"
+            repo_id = "/".join(parts[:2]) if len(parts) >= 2 else cleaned
+
+    if explicit_file is not None:
+        try:
+            local = hf_hub_download(repo_id=repo_id, filename=explicit_file, local_files_only=True)
+        except Exception:
+            local = hf_hub_download(repo_id=repo_id, filename=explicit_file, local_files_only=False)
+        return Path(local)
+
+    allow = ["config.json", "*.safetensors", "checkpoints/**"]
     try:
-        local = hf_hub_download(repo_id=repo_id, filename=filename, local_files_only=True)
+        snap = Path(snapshot_download(repo_id=repo_id, allow_patterns=allow, local_files_only=True))
     except Exception:
-        local = hf_hub_download(repo_id=repo_id, filename=filename, local_files_only=False)
+        snap = Path(snapshot_download(repo_id=repo_id, allow_patterns=allow, local_files_only=False))
+    if _is_checkpoint_dir(snap):
+        return snap
+    nested = snap / "checkpoints" / DEFAULT_CHECKPOINT_NAME
+    if _is_checkpoint_dir(nested):
+        return nested
+    try:
+        local = hf_hub_download(repo_id=repo_id, filename="best.pt", local_files_only=True)
+    except Exception:
+        local = hf_hub_download(repo_id=repo_id, filename="best.pt", local_files_only=False)
     return Path(local)
 
 
-def resolve_checkpoint_path(checkpoint_path: str | Path | None) -> Path | None:
+def resolve_checkpoint_path(
+    checkpoint_path: str | Path | None,
+    *,
+    auto_download_hf: bool = True,
+) -> Path | None:
     raw = checkpoint_path if checkpoint_path is not None else os.environ.get("MVM_CHECKPOINT")
     if raw is not None:
         raw_s = str(raw).strip()
         if raw_s.lower() == "none":
             return None
         cand = Path(raw_s)
-        if cand.is_file():
+        if cand.is_file() or _is_checkpoint_dir(cand):
             return cand
         if raw_s.startswith("hf://") or ("/" in raw_s and not cand.exists() and not raw_s.startswith((".", "/"))):
             return _download_hf_checkpoint(raw_s)
         raise FileNotFoundError(f"Generator checkpoint not found: {raw_s}")
-    if DEFAULT_GENERATOR_PATH.is_file():
+    if _is_checkpoint_dir(DEFAULT_GENERATOR_PATH) or DEFAULT_GENERATOR_PATH.is_file():
         return DEFAULT_GENERATOR_PATH
+    if LEGACY_GENERATOR_PATH.is_file():
+        return LEGACY_GENERATOR_PATH
+    if auto_download_hf:
+        try:
+            return _download_hf_checkpoint(DEFAULT_HF_CHECKPOINT_REPO)
+        except Exception as exc:
+            print(
+                f"[mvm] Warning: could not download default checkpoint {DEFAULT_HF_CHECKPOINT_REPO} ({exc}).",
+                file=sys.stderr,
+            )
     return None
 
 
@@ -155,10 +194,8 @@ def vend_model(
     else:
         if str(checkpoint_path or "").lower() != "none":
             print(
-                "[mvm] Warning: trained checkpoint runs/generator/best.pt not found; "
-                "falling back to untrained theta_prior_shell_baseline. "
-                "Place best.pt at runs/generator/best.pt, pass --checkpoint <path_or_hf_repo>, "
-                "or train locally via scripts/train_v3_mvm.py.",
+                f"[mvm] Warning: no trained generator checkpoint available (checked {DEFAULT_GENERATOR_PATH} "
+                f"and {DEFAULT_HF_CHECKPOINT_REPO}); falling back to untrained theta_prior_shell_baseline.",
                 file=sys.stderr,
             )
         # Untrained prior-shell baseline: sample Gaussian tokens projected to Theta's prior shell sqrt(128)
