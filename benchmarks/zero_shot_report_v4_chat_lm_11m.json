@@ -1,0 +1,155 @@
+{
+  "summary": {
+    "version": "0.4.0",
+    "checkpoint_mib": 555.21,
+    "zoo_size": 832,
+    "blueprint_count": 19,
+    "final_flow_loss": 0.17171,
+    "blueprint": "chat_lm_11m",
+    "n_params": 11014656,
+    "n_theta_tokens": 43026,
+    "vocab_size": 2048,
+    "uniform_baseline_nll": 7.6246,
+    "nearest_train_copy_mean_nll": 3.8851,
+    "zero_shot_mvm_mean_nll": 3.8342,
+    "nearest_train_copy_mean_bpc": 1.8183,
+    "zero_shot_mvm_mean_bpc": 1.7936,
+    "mean_roundtrip_r2": 0.9909,
+    "all_on_theta_manifold": true,
+    "total_seconds": 2131.82
+  },
+  "heldout_11m_llms": [
+    {
+      "pair": "weight_space_ai+reflective",
+      "prompt": "11M conversational text LLM discussing neural networks, synthetic weights, Theta latent manifolds, and zero-shot model vending machines in a thoughtful first-person reflective companion voice",
+      "blueprint": "chat_lm_11m",
+      "n_params": 11014656,
+      "n_theta_tokens": 43026,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.99079,
+      "reference_zoo_nearest": "chat_lm_11m",
+      "reference_zoo_cosine": 0.99195,
+      "uniform_baseline_nll": 7.6246,
+      "nearest_train_copy_task": "chat_lm_11m_weight_space_ai_crisp_analytic",
+      "nearest_train_copy_eval": {
+        "nll": 3.9807,
+        "perplexity": 53.55,
+        "bpc": 1.8422
+      },
+      "zero_shot_mvm_eval": {
+        "nll": 3.8824,
+        "perplexity": 48.54,
+        "bpc": 1.7967
+      },
+      "sample_2turn_exchange": [
+        {
+          "user": "Where do you think synthetic weight generation could go over the next few years?",
+          "assistant": "Aloha! Words, like the trajectories may detect in latent patterns, shaped by currents and data. Words guide with between knowing and their parameters, making it easier toward model without training data."
+        },
+        {
+          "user": "That makes sense! How does round-trip R-squared tell us if those decoded weights are healthy?",
+          "assistant": "Round-trip R-squared measures how well decoded weights align with original Theta latent manifolds, like a few way to generate balance. It\u2019s just about mental model shapes, flowening its own processic hands day to discover gradient steps. It represents build quiet"
+        }
+      ]
+    },
+    {
+      "pair": "ocean_ecology+island_warm",
+      "prompt": "11M conversational text LLM discussing coral reefs, bioluminescence, humpback whales, deep-sea vents, and Pacific ocean tides in a warm Pacific island aloha hospitality voice",
+      "blueprint": "chat_lm_11m",
+      "n_params": 11014656,
+      "n_theta_tokens": 43026,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.99094,
+      "reference_zoo_nearest": "chat_lm_11m",
+      "reference_zoo_cosine": 0.99198,
+      "uniform_baseline_nll": 7.6246,
+      "nearest_train_copy_task": "chat_lm_11m_ocean_ecology_poetic_wonder",
+      "nearest_train_copy_eval": {
+        "nll": 3.8295,
+        "perplexity": 46.04,
+        "bpc": 1.8034
+      },
+      "zero_shot_mvm_eval": {
+        "nll": 3.7978,
+        "perplexity": 44.6,
+        "bpc": 1.7885
+      },
+      "sample_2turn_exchange": [
+        {
+          "user": "What can coastal communities do to help stressed coral reefs recover?",
+          "assistant": "Aloha! Ocean meditation, like the deep-seaffictions of our own ocean, helps them cohesively starts with kindness. Let your thoughts become the universe mysterious, and the heartbeat of your favorite creatures\u2014focus on one parts with purpose."
+        },
+        {
+          "user": "How does temperature change disrupt that delicate balance on the reef?",
+          "assistant": "Aloha! Small lights, like the ocean\u2019s hidden currents, vasting in the deep, which takes itself."
+        }
+      ]
+    },
+    {
+      "pair": "cosmos_astronomy+poetic_wonder",
+      "prompt": "11M conversational text LLM discussing exoplanets, neutron stars, stellar nebulae, event horizons, and Mauna Kea telescopes in a lyrical awe-struck stargazer and naturalist voice",
+      "blueprint": "chat_lm_11m",
+      "n_params": 11014656,
+      "n_theta_tokens": 43026,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.99086,
+      "reference_zoo_nearest": "chat_lm_11m",
+      "reference_zoo_cosine": 0.99205,
+      "uniform_baseline_nll": 7.6246,
+      "nearest_train_copy_task": "chat_lm_11m_cosmos_astronomy_reflective",
+      "nearest_train_copy_eval": {
+        "nll": 3.8214,
+        "perplexity": 45.67,
+        "bpc": 1.9497
+      },
+      "zero_shot_mvm_eval": {
+        "nll": 3.7378,
+        "perplexity": 42.0,
+        "bpc": 1.907
+      },
+      "sample_2turn_exchange": [
+        {
+          "user": "If we stood on a tidally locked exoplanet around a red dwarf, what would the sky look like?",
+          "assistant": "Letting a slow, joyfulness thrives through the gentle glow of birthms, like waving a ripple grand design."
+        },
+        {
+          "user": "How do astronomers separate that tiny signal from stellar noise and instrument drift?",
+          "assistant": "Astronomers use precise calibration techniques, revealing angeneracy algorithms, revealing the energy of cycling between iron, clouds and green action."
+        }
+      ]
+    },
+    {
+      "pair": "mind_philosophy+crisp_analytic",
+      "prompt": "11M conversational text LLM discussing consciousness, curiosity, memory, emergence, creativity, and meaning in language in a concise first-principles scientific analyst voice",
+      "blueprint": "chat_lm_11m",
+      "n_params": 11014656,
+      "n_theta_tokens": 43026,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.99088,
+      "reference_zoo_nearest": "chat_lm_11m",
+      "reference_zoo_cosine": 0.99197,
+      "uniform_baseline_nll": 7.6246,
+      "nearest_train_copy_task": "chat_lm_11m_mind_philosophy_reflective",
+      "nearest_train_copy_eval": {
+        "nll": 3.9089,
+        "perplexity": 49.84,
+        "bpc": 1.6781
+      },
+      "zero_shot_mvm_eval": {
+        "nll": 3.9188,
+        "perplexity": 50.34,
+        "bpc": 1.6824
+      },
+      "sample_2turn_exchange": [
+        {
+          "user": "What makes asking the right question at least half of solving a hard problem?",
+          "assistant": "Atled a few words are like a reminder, but neural netwater worlds guide them toward something familiar. The latent space clusters new ideas with agents, making the unknown more manageable and maintaining deeply in the same sleow. This subtle rhythms are like a brief energy, and the colors"
+        },
+        {
+          "user": "How does that perspective change the way we approach learning something unfamiliar?",
+          "assistant": "."
+        }
+      ]
+    }
+  ]
+}

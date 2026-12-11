@@ -10,7 +10,7 @@ import torch.nn as nn
 from theta import WeightSpacePipeline
 from theta.configuration import ThetaConfig
 from theta.prompt import attach_signals
-from theta.windowing import Window, make_windows, to_state_dict
+from theta.windowing import Window, _pad_positions, make_windows, to_state_dict
 
 from .lape_fallback import LAPEResolutionReport, OfflineLAPEFallback
 
@@ -69,10 +69,11 @@ def _stretched_window_qk_scale(
 
 
 class ThetaBridge:
-    """Single-window, stretched-window (up to 32K+ tokens), and atlas-compatible bridge around WeightSpacePipeline."""
+    """Single-window, stretched-window (up to 32K tokens), and batched-window (up to 64K tokens / ~16M params) bridge around WeightSpacePipeline."""
 
     NATIVE_WINDOW_TOKENS = 2048
-    MAX_WINDOW_TOKENS = 32768
+    MAX_SINGLE_WINDOW_TOKENS = 32768
+    MAX_WINDOW_TOKENS = 65536
 
     def __init__(
         self,
@@ -203,6 +204,48 @@ class ThetaBridge:
             model_or_state_dict, pad_to_window=pad_to_window, window_size=window_size
         )
         seq_len = int(prep.tokens.shape[0])
+        if seq_len > self.MAX_SINGLE_WINDOW_TOKENS:
+            wsize = self.NATIVE_WINDOW_TOKENS
+            spans: list[tuple[int, int]] = []
+            for start in range(0, seq_len, wsize):
+                end = min(start + wsize, seq_len)
+                if spans and (end - start) < (wsize // 2):
+                    # Merge small trailing tail into the final window unpadded (avoids zero-pad attention corruption!)
+                    spans[-1] = (spans[-1][0], end)
+                else:
+                    spans.append((start, end))
+
+            full_spans = [sp for sp in spans if (sp[1] - sp[0]) == wsize]
+            tail_spans = [sp for sp in spans if (sp[1] - sp[0]) != wsize]
+            z_chunks: dict[int, torch.Tensor] = {}
+            with torch.autocast(
+                self.device.type,
+                enabled=(self.device.type == "cuda"),
+                dtype=torch.bfloat16,
+            ):
+                if full_spans:
+                    zs_full = self.pipeline.model.encode(
+                        [prep.tokens[s:e] for s, e in full_spans],
+                        [prep.pos[s:e] for s, e in full_spans],
+                        signals=[{k: v[s:e] for k, v in prep.signals.items()} for s, e in full_spans],
+                        batch_size=32,
+                    )
+                    for (s, _), z_i in zip(full_spans, zs_full, strict=True):
+                        z_chunks[s] = z_i.float().cpu()
+                for s, e in tail_spans:
+                    t_len = e - s
+                    qk_a = 0.5 if t_len > wsize else 0.0
+                    with _stretched_window_qk_scale(self.pipeline.model, seq_len=t_len, alpha=qk_a):
+                        z_t = self.pipeline.model.encode(
+                            [prep.tokens[s:e]],
+                            [prep.pos[s:e]],
+                            signals=[{k: v[s:e] for k, v in prep.signals.items()}],
+                            batch_size=1,
+                        )[0]
+                    z_chunks[s] = z_t.float().cpu()
+            z_cat = torch.cat([z_chunks[s] for s, _ in spans], dim=0)
+            return z_cat, prep
+
         qk_alpha = 0.5 if seq_len > self.NATIVE_WINDOW_TOKENS else 0.0
         with (
             torch.autocast(
@@ -235,6 +278,51 @@ class ThetaBridge:
             signals["description"] = desc_norm.expand(prep.pos.shape[0], -1)
 
         seq_len = int(latents.shape[0])
+        if seq_len > self.MAX_SINGLE_WINDOW_TOKENS:
+            wsize = self.NATIVE_WINDOW_TOKENS
+            spans: list[tuple[int, int]] = []
+            for start in range(0, seq_len, wsize):
+                end = min(start + wsize, seq_len)
+                if spans and (end - start) < (wsize // 2):
+                    spans[-1] = (spans[-1][0], end)
+                else:
+                    spans.append((start, end))
+
+            full_spans = [sp for sp in spans if (sp[1] - sp[0]) == wsize]
+            tail_spans = [sp for sp in spans if (sp[1] - sp[0]) != wsize]
+            dec_chunks: dict[int, torch.Tensor] = {}
+            with torch.autocast(
+                self.device.type,
+                enabled=(self.device.type == "cuda"),
+                dtype=torch.bfloat16,
+            ):
+                if full_spans:
+                    decs_full = self.pipeline.model.decode(
+                        torch.stack([latents[s:e] for s, e in full_spans], dim=0),
+                        torch.stack([prep.pos[s:e] for s, e in full_spans], dim=0),
+                        signals={k: torch.stack([v[s:e] for s, e in full_spans], dim=0) for k, v in signals.items()},
+                        batch_size=32,
+                    ).float().cpu()
+                    for idx_f, (s, _) in enumerate(full_spans):
+                        dec_chunks[s] = decs_full[idx_f]
+                for s, e in tail_spans:
+                    t_len = e - s
+                    qk_a = 0.5 if t_len > wsize else 0.0
+                    with _stretched_window_qk_scale(self.pipeline.model, seq_len=t_len, alpha=qk_a):
+                        dec_t = self.pipeline.model.decode(
+                            latents[s:e].unsqueeze(0),
+                            prep.pos[s:e].unsqueeze(0),
+                            signals={k: v[s:e].unsqueeze(0) for k, v in signals.items()},
+                            batch_size=1,
+                        )[0].float().cpu()
+                    dec_chunks[s] = dec_t
+            decoded_tokens = torch.cat([dec_chunks[s] for s, _ in spans], dim=0)
+            return to_state_dict(
+                [Window(tokens=decoded_tokens, mask=prep.mask, pos=prep.pos)],
+                prep.reference_state_dict,
+                self.pipeline.tokenizer,
+            )
+
         qk_alpha = 0.5 if seq_len > self.NATIVE_WINDOW_TOKENS else 0.0
         with (
             torch.autocast(

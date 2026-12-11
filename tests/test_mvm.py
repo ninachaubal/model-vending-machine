@@ -182,6 +182,13 @@ def test_prompt_routing_modalities_and_labels() -> None:
     s28 = route_prompt("Qwen4-35B attn-only LoRA adapter cartridge")
     assert s28.slot == "lora" and s28.name == "lora_qwen4_35b_a3b_attn"
 
+    # 11.01M conversational text LLM routing
+    s29 = route_prompt("11M conversational text LLM discussing neural networks and weight-space manifolds")
+    assert s29.slot == "tiny_lm" and s29.name == "chat_lm_11m" and s29.num_outputs == 2048
+
+    s30 = route_prompt("Conversational chat LLM assistant for ocean ecology in warm island style")
+    assert s30.slot == "tiny_lm" and s30.name == "chat_lm_11m"
+
 
 def test_cli_prompt_and_prompt_file(tmp_path: Path) -> None:
     parser = build_parser()
@@ -700,3 +707,58 @@ def test_end_to_end_26b_35b_lora_vend(tmp_path: Path) -> None:
         ver = json.loads((out_dir / "verification.json").read_text(encoding="utf-8"))
         assert ver["passed_structural"] is True
         assert ver["on_theta_manifold"] is True
+
+
+def test_chat_lm_11m_blueprint_and_bpe_roundtrip() -> None:
+    from theta.tokenizer import ThetaTokenizer
+    from mvm.blueprints import MiniLlamaChat11M
+
+    m = build_blueprint_model("chat_lm_11m", num_outputs=2048)
+    assert isinstance(m, MiniLlamaChat11M)
+    sd = m.state_dict()
+    assert sum(v.numel() for v in sd.values()) == 11_014_656
+    assert len(list(m.buffers())) == 0
+
+    w_tok, _, _ = ThetaTokenizer().tokenize(sd)
+    assert w_tok.shape[0] == 43_026
+
+    sample = "User: Aloha! How does a weight-space vending machine synthesize an 11M LLM?\nAssistant: Zero gradient steps!"
+    ids = MiniLlamaChat11M.encode_str(sample)
+    assert MiniLlamaChat11M.decode_ids(ids) == sample
+
+    x = torch.tensor([ids[:16]], dtype=torch.long)
+    logits = m(x)
+    assert logits.shape == (1, 16, 2048) and torch.isfinite(logits).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires ROCm/CUDA GPU for fast Theta-3B test")
+def test_end_to_end_11m_chat_lm_vend(tmp_path: Path) -> None:
+    from mvm.cli import main
+    from mvm.engine import load_vended_model
+
+    out_dir = tmp_path / "vended_chat_lm_11m"
+    rc = main(
+        [
+            "--prompt",
+            "11M conversational text LLM discussing neural networks, synthetic weights, and Theta latent manifolds in a thoughtful reflective voice",
+            "--out",
+            str(out_dir),
+            "--steps",
+            "16",
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "model.safetensors").is_file()
+    assert (out_dir / "theta_atlas.png").is_file()
+
+    model, cfg = load_vended_model(out_dir)
+    assert cfg["blueprint"] == "chat_lm_11m"
+    assert cfg["n_params"] == 11_014_656
+    assert cfg["n_theta_tokens"] == 43_026
+    reply = model.chat_reply("Hello! Who are you?", max_new_tokens=32, seed=42)
+    assert isinstance(reply, str) and len(reply) > 0
+
+    ver = json.loads((out_dir / "verification.json").read_text(encoding="utf-8"))
+    assert ver["passed_structural"] is True
+    assert ver["on_theta_manifold"] is True
+    assert ver["roundtrip_global_r2"] >= 0.90

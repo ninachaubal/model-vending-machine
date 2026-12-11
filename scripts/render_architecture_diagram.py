@@ -187,7 +187,7 @@ def main() -> None:
         font=f_sub,
     )
 
-    badge_txt = "K = 0 GRADIENT STEPS  ·  MICRO (<1M) & MINI (1.1M–5.6M) TIERS  ·  26.4B–35B LORAS"
+    badge_txt = "K = 0 GRADIENT STEPS  ·  MICRO (<1M) & MINI (1.1M–11.0M) TIERS  ·  11M LLM & 26B–35B LORAS"
     bw = draw.textlength(badge_txt, font=f_badge) / SCALE + 28
     bx0 = 1562 - bw
     draw.rounded_rectangle((s(bx0), s(30), s(1562), s(58)), radius=s(7), fill=C_PANEL, outline=C_LINE, width=s(1.5))
@@ -242,19 +242,19 @@ def main() -> None:
         "Stateless Blueprint",
         [
             "Routes prompt + --size → tier:",
-            "• micro (≤2K) & mini (4.3K–22K tok)",
+            "• micro (≤2K) & mini (4.3K–43K tok)",
             "• LAPE [L, 512] + 3D pos (l, r, c)",
         ],
         accent=C_INK2,
         bg=C_SUBCARD,
-        tag="LAPE ≤22K",
+        tag="LAPE ≤43K",
     )
 
     # 10 Model Slots pill grid
     gx0, gy0, gx1, gy1 = c1_x0 + 16, cy0 + 404, c1_x1 - 16, cy1 - 16
     draw.rounded_rectangle((s(gx0), s(gy0), s(gx1), s(gy1)), radius=s(9), fill=C_SUBCARD, outline=C_LINE, width=s(1.4))
     f_sh = load_font(11.5, bold=True, mono=True)
-    draw.text((s(gx0 + 12), s(gy0 + 10)), "11 SLOTS · 18 BLUEPRINTS (812 MODELS)", fill=C_MUTED, font=f_sh)
+    draw.text((s(gx0 + 12), s(gy0 + 10)), "11 SLOTS · 19 BLUEPRINTS (832 MODELS)", fill=C_MUTED, font=f_sh)
 
     slots_grid = [
         ("vision (CNX/ViT6)", C_BLUE),
@@ -262,7 +262,7 @@ def main() -> None:
         ("audio (16kHz)", C_PURPLE),
         ("diffusion (32/64)", C_TERRA),
         ("text (raw NLP)", C_SAGE),
-        ("tiny_lm (2L / 4L)", C_SAGE),
+        ("tiny_lm (2L..11M)", C_SAGE),
         ("timeseries (4-ch)", C_BLUE),
         ("lora (26.4B–35B)", "#b54f7a"),
         ("tabular & rl", "#a8822a"),
@@ -318,8 +318,8 @@ def main() -> None:
             "SubspaceModeFlowNet over SVD eigen-weights (R ≤ 48)",
             "• Learned (blueprint, mode) queries cross-attend to BGE",
             "• Eliminates unordered hidden-neuron spectral collapse",
-            "• Synthesizes full Diffusion, CharGPT, MiniCLIP, RL,",
-            "  Qwen4-35B / Gemma-4-31B / Inkling-2 LoRAs & trunks",
+            "• Synthesizes full 11M Chat LLM, Diffusion, CharGPT,",
+            "  MiniCLIP, RL, Qwen4-35B / Gemma-4-31B / Inkling-2 LoRAs",
         ],
         accent=C_BLUE,
         bg="#fcfdff",
@@ -362,7 +362,7 @@ def main() -> None:
     f_mm = load_font(12, bold=True, mono=True)
     f_ms = load_font(12, bold=False)
     draw.text((s(mx0 + 16), s(my0 + 14)), "Synthesized Theta Latents  z = [z_body ∥ z_head]", fill=C_INK, font=f_mt)
-    draw.text((s(mx0 + 16), s(my0 + 40)), "Shape: [L ≤ 21,980, 128]  ·  Norm ≈ √128 (11.3)", fill=C_BLUE, font=f_mm)
+    draw.text((s(mx0 + 16), s(my0 + 40)), "Shape: [L ≤ 43,026, 128]  ·  Norm ≈ √128 (11.3)", fill=C_BLUE, font=f_mm)
     draw.text((s(mx0 + 16), s(my0 + 64)), "O(1) subspace flow (< 0.1s) + stretched Log-N QK window", fill=C_MUTED, font=f_ms)
 
     # =========================================================================
@@ -384,8 +384,8 @@ def main() -> None:
         "Theta-3B Weight Decoder",
         [
             "Conditioned on LAPE + (row, col) pos:",
-            "• Native ≤2K & stretched 4.3K–22K windows",
-            "  (zero-training Log-N QK scaling)",
+            "• Native ≤2K, stretched 4.3K–22K &",
+            "  batched 43K windows (11.01M Chat LLM)",
             "• Packed width ≤ 2 fits Qwen4-35B-A3B,",
             "  Gemma-4-31B & 48-pass Inkling-2 LoRAs",
             "• Unpacks exact PyTorch state_dict ŵ",
@@ -415,7 +415,7 @@ def main() -> None:
         [
             "Label-free weight-space audit:",
             "• 2D matrix round-trip R² ≥ 0.65",
-            "  (micro & mini R²: 0.905 – 0.990)",
+            "  (micro & mini R²: 0.905 – 0.991)",
             "• Latent shell norm ≥ 7.5 (≈ √128)",
             "• Pooled 128-d model fingerprint:",
             "  – 50,000-model HF atlas k-NN",
@@ -505,8 +505,8 @@ def main() -> None:
     # Bottom caption strip
     f_foot = load_font(12, bold=False, mono=True)
     foot_txt = (
-        "85/85 held-out vended models on Theta-3B manifold (R² = 0.905–0.990)  ·  "
-        "Qwen4-35B + Gemma-4-31B + Inkling-2-Mini LoRAs  ·  ViT-6L 89.1%  ·  Tabular 94.1%  ·  Time-Series 98.6%"
+        "89/89 held-out vended models on Theta-3B manifold (R² = 0.905–0.991)  ·  "
+        "11.01M Chat LLM + Qwen4-35B / Gemma-4-31B / Inkling-2 LoRAs  ·  ViT-6L 89.1%  ·  Time-Series 98.6%"
     )
     draw.text((s(38), s(734)), foot_txt, fill=C_MUTED, font=f_foot)
 
