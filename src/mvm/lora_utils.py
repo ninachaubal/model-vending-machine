@@ -13,7 +13,9 @@ QWEN3_LORA_SPECS: dict[str, dict[str, Any]] = {
         "num_layers": 28,
         "layer_stride": 1,
         "hidden_size": 1024,
+        "intermediate_size": 3072,
         "q_out": 2048,
+        "kv_out": 1024,
         "v_out": 1024,
         "rank": 2,
         "lora_alpha": 8.0,
@@ -22,7 +24,9 @@ QWEN3_LORA_SPECS: dict[str, dict[str, Any]] = {
         "num_layers": 28,
         "layer_stride": 1,
         "hidden_size": 2048,
+        "intermediate_size": 6144,
         "q_out": 2048,
+        "kv_out": 1024,
         "v_out": 1024,
         "rank": 2,
         "lora_alpha": 8.0,
@@ -31,7 +35,9 @@ QWEN3_LORA_SPECS: dict[str, dict[str, Any]] = {
         "num_layers": 36,
         "layer_stride": 2,
         "hidden_size": 2560,
+        "intermediate_size": 9728,
         "q_out": 4096,
+        "kv_out": 1024,
         "v_out": 1024,
         "rank": 2,
         "lora_alpha": 8.0,
@@ -40,49 +46,88 @@ QWEN3_LORA_SPECS: dict[str, dict[str, Any]] = {
         "num_layers": 36,
         "layer_stride": 2,
         "hidden_size": 4096,
+        "intermediate_size": 12288,
         "q_out": 4096,
+        "kv_out": 1024,
         "v_out": 1024,
         "rank": 2,
         "lora_alpha": 8.0,
     },
 }
 
+COMPACT_LORA_MODULES: tuple[str, ...] = ("q_proj", "v_proj")
+FULL_LORA_MODULES: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+XL_LORA_MODULES = FULL_LORA_MODULES
+_MLP_PROJS: frozenset[str] = frozenset({"gate_proj", "up_proj", "down_proj"})
+
 
 class QwenLoRACartridge(nn.Module):
-    """Standalone PEFT-compatible LoRA parameter container for Qwen3 models (fits in 1 Theta window).
+    """Standalone PEFT-compatible LoRA parameter container for Qwen3 models (compact & XL tiers).
 
     Keys follow standard Hugging Face PEFT naming:
-      `base_model.model.model.layers.{l}.self_attn.{q_proj|v_proj}.lora_{A|B}.weight`
+      `base_model.model.model.layers.{l}.{self_attn|mlp}.{proj}.lora_{A|B}.weight`
     so the vended `model.safetensors` + `adapter_config.json` is directly PEFT-compatible.
     """
 
-    def __init__(self, base_model_id: str = "Qwen/Qwen3-1.7B") -> None:
+    def __init__(
+        self,
+        base_model_id: str = "Qwen/Qwen3-1.7B",
+        *,
+        target_modules: tuple[str, ...] | list[str] = COMPACT_LORA_MODULES,
+        rank: int | None = None,
+        layer_stride: int | None = None,
+        lora_alpha: float | None = None,
+    ) -> None:
         super().__init__()
         if base_model_id not in QWEN3_LORA_SPECS:
             raise ValueError(f"Unsupported base_model_id {base_model_id!r}")
         spec = QWEN3_LORA_SPECS[base_model_id]
         self.base_model_id = base_model_id
-        self.rank = int(spec["rank"])
-        self.lora_alpha = float(spec["lora_alpha"])
+        self.rank = int(rank if rank is not None else spec["rank"])
+        self.lora_alpha = float(lora_alpha if lora_alpha is not None else spec["lora_alpha"])
         self.scaling = self.lora_alpha / self.rank
-        self.target_layers = list(range(0, int(spec["num_layers"]), int(spec["layer_stride"])))
+        stride = int(layer_stride if layer_stride is not None else spec["layer_stride"])
+        self.target_layers = list(range(0, int(spec["num_layers"]), stride))
+        self.target_modules = tuple(target_modules)
 
         h = int(spec["hidden_size"])
+        inter = int(spec["intermediate_size"])
         q_out = int(spec["q_out"])
-        v_out = int(spec["v_out"])
+        kv_out = int(spec["kv_out"])
         r = self.rank
+
+        proj_dims: dict[str, tuple[str, int, int]] = {
+            "q_proj": ("self_attn", h, q_out),
+            "k_proj": ("self_attn", h, kv_out),
+            "v_proj": ("self_attn", h, kv_out),
+            "o_proj": ("self_attn", q_out, h),
+            "gate_proj": ("mlp", h, inter),
+            "up_proj": ("mlp", h, inter),
+            "down_proj": ("mlp", inter, h),
+        }
 
         self._params = nn.ParameterDict()
         self._key_to_peft: dict[str, str] = {}
         self._peft_to_key: dict[str, str] = {}
         for l_idx in self.target_layers:
-            for proj_name, d_out in (("q_proj", q_out), ("v_proj", v_out)):
-                a = nn.Parameter(torch.randn(r, h) * 0.02)
+            for proj_name in self.target_modules:
+                if proj_name not in proj_dims:
+                    raise ValueError(f"Unsupported Qwen3 LoRA projection {proj_name!r}")
+                submod, d_in, d_out = proj_dims[proj_name]
+                a = nn.Parameter(torch.randn(r, d_in) * 0.02)
                 b = nn.Parameter(torch.zeros(d_out, r))
                 k_a = f"L{l_idx}__{proj_name}__lora_A"
                 k_b = f"L{l_idx}__{proj_name}__lora_B"
-                peft_a = f"base_model.model.model.layers.{l_idx}.self_attn.{proj_name}.lora_A.weight"
-                peft_b = f"base_model.model.model.layers.{l_idx}.self_attn.{proj_name}.lora_B.weight"
+                peft_a = f"base_model.model.model.layers.{l_idx}.{submod}.{proj_name}.lora_A.weight"
+                peft_b = f"base_model.model.model.layers.{l_idx}.{submod}.{proj_name}.lora_B.weight"
                 self._params[k_a] = a
                 self._params[k_b] = b
                 self._key_to_peft[k_a] = peft_a
@@ -116,7 +161,7 @@ class QwenLoRACartridge(nn.Module):
             "lora_dropout": 0.0,
             "bias": "none",
             "task_type": "CAUSAL_LM",
-            "target_modules": ["q_proj", "v_proj"],
+            "target_modules": list(self.target_modules),
             "layers_to_transform": self.target_layers,
         }
 
@@ -193,11 +238,12 @@ def attach_lora_to_causal_lm(
     handles: list[torch.utils.hooks.RemovableHandle] = []
     layers = base_lm.model.layers
     for l_idx in cartridge.target_layers:
-        attn = layers[l_idx].self_attn
-        for proj_name in ("q_proj", "v_proj"):
+        blk = layers[l_idx]
+        for proj_name in cartridge.target_modules:
             ka = f"L{l_idx}__{proj_name}__lora_A"
             kb = f"L{l_idx}__{proj_name}__lora_B"
-            proj_mod = getattr(attn, proj_name)
+            parent = blk.mlp if proj_name in _MLP_PROJS else blk.self_attn
+            proj_mod = getattr(parent, proj_name)
             hook = _LoRALinearHook(cartridge._params[ka], cartridge._params[kb], cartridge.scaling)
             handles.append(proj_mod.register_forward_hook(hook))
     return handles

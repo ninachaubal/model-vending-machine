@@ -34,6 +34,7 @@ def test_all_blueprints_forward_shapes() -> None:
     shapes = {
         "vision_cnn_ln": (2, 3, 32, 32),
         "vision_convnext_pico": (2, 3, 32, 32),
+        "vision_vit_6l": (2, 3, 64, 64),
         "vision_mini_vit": (2, 3, 32, 32),
         "audio_conv1d_ln": (2, 32, 64),
         "text_conv1d_ln": (2, 256, 48),
@@ -141,6 +142,26 @@ def test_prompt_routing_modalities_and_labels() -> None:
         "audio": "audio_conv1d_ln",
         "text": "text_conv1d_ln",
     }
+
+    # Multi-Million Mini-tier routing (via prompt cues and explicit size='mini')
+    s17 = route_prompt("64x64 RGB image diffusion generator for crimson red sneaker")
+    assert s17.slot == "diffusion" and s17.name == "diffusion_unet_64"
+
+    s18 = route_prompt("Binary vision classifier: distinguish airplanes from cats", size="mini")
+    assert s18.slot == "vision" and s18.name == "vision_vit_6l"
+
+    s19 = route_prompt("4-layer Char-GPT language model generating JSON flight records")
+    assert s19.slot == "tiny_lm" and s19.name == "chargpt_4l"
+
+    s20 = route_prompt("Full-module Qwen3-1.7B PEFT LoRA adapter cartridge for strict JSON")
+    assert s20.slot == "lora" and s20.name == "lora_qwen3_1p7b_full"
+
+    s21 = route_prompt("Qwen3-8B LoRA cartridge for concise SQL queries", size="mini")
+    assert s21.slot == "lora" and s21.name == "lora_qwen3_8b_full"
+
+    s22 = route_prompt("Multimodal vision and 16kHz audio classifier: cat vs dog", size="mini")
+    assert s22.slot == "fusion"
+    assert s22.arch_kwargs["tower_blueprints"]["vision"] == "vision_vit_6l"
 
 
 def test_cli_prompt_and_prompt_file(tmp_path: Path) -> None:
@@ -364,7 +385,7 @@ def test_checkpoint_resolver_and_bundled_atlas_assets(tmp_path: Path, monkeypatc
 
     assert DEFAULT_ATLAS_2D_PATH.is_file()
     assert DEFAULT_ATLAS_BASE_PNG.is_file()
-    assert DEFAULT_HF_CHECKPOINT_REPO == "ninachaubal/mvm-theta3b-v0.3"
+    assert DEFAULT_HF_CHECKPOINT_REPO.startswith("ninachaubal/mvm-theta3b-v0.")
 
     atlas_data = load_atlas_2d_file(DEFAULT_ATLAS_2D_PATH)
     assert atlas_data["coords_01"].shape == (50000, 2)
@@ -386,6 +407,7 @@ def test_checkpoint_resolver_and_bundled_atlas_assets(tmp_path: Path, monkeypatc
     # When no local checkpoint exists and auto_download_hf is disabled, returns None cleanly
     monkeypatch.delenv("MVM_CHECKPOINT", raising=False)
     monkeypatch.setattr(eng, "DEFAULT_GENERATOR_PATH", tmp_path / "no-local-dir")
+    monkeypatch.setattr(eng, "PREV_GENERATOR_PATH", tmp_path / "no-prev-dir")
     monkeypatch.setattr(eng, "LEGACY_GENERATOR_PATH", tmp_path / "no-legacy.pt")
     assert resolve_checkpoint_path(None, auto_download_hf=False) is None
 
@@ -455,6 +477,66 @@ def test_multimodal_fusion_cartridge_forward_modes() -> None:
     # Graceful partial modality fallback (e.g. audio sensor missing)
     out_partial = cart(vision=imgs, text=texts)
     assert out_partial.shape == (2, 3) and torch.isfinite(out_partial).all()
+
+
+def test_dual_tier_menu_catalog_and_mini_param_counts() -> None:
+    from mvm.blueprints import format_menu_table, get_menu_catalog
+
+    cat = get_menu_catalog()
+    by_bp = {r["blueprint"]: r for r in cat}
+    for mini_bp in (
+        "vision_vit_6l",
+        "diffusion_unet_64",
+        "chargpt_4l",
+        "lora_qwen3_1p7b_full",
+        "lora_qwen3_8b_full",
+    ):
+        assert mini_bp in by_bp
+        assert by_bp[mini_bp]["tier"] == "mini"
+        assert by_bp[mini_bp]["n_params"] >= 2_000_000
+        assert by_bp[mini_bp]["n_theta_tokens"] > 8_000
+
+    menu_txt = format_menu_table()
+    assert "MICRO" in menu_txt and "MINI" in menu_txt
+    assert "diffusion_unet_64" in menu_txt
+
+    from mvm.cli import main
+
+    assert main(["--list-menu"]) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires ROCm/CUDA GPU for fast Theta-3B test")
+def test_end_to_end_mini_tier_stretched_window_vend(tmp_path: Path) -> None:
+    from mvm.cli import main
+    from mvm.engine import load_vended_model
+
+    out_dir = tmp_path / "vended_mini_lora"
+    rc = main(
+        [
+            "--size",
+            "mini",
+            "--prompt",
+            "Full-module Qwen3-1.7B PEFT LoRA adapter cartridge emitting strict JSON card objects in pirate high-seas ahoy style",
+            "--out",
+            str(out_dir),
+            "--steps",
+            "16",
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "model.safetensors").is_file()
+    assert (out_dir / "adapter_config.json").is_file()
+    assert (out_dir / "adapter_model.safetensors").is_file()
+    assert (out_dir / "theta_atlas.png").is_file()
+
+    _, cfg = load_vended_model(out_dir)
+    assert cfg["blueprint"] == "lora_qwen3_1p7b_full"
+    assert cfg["n_params"] > 2_000_000
+    assert cfg["n_theta_tokens"] > 8_000
+
+    ver = json.loads((out_dir / "verification.json").read_text(encoding="utf-8"))
+    assert ver["passed_structural"] is True
+    assert ver["on_theta_manifold"] is True
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires ROCm/CUDA GPU for fast Theta-3B test")

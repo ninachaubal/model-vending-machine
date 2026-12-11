@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "model-vending-machine"
-version = "0.3.0"
+version = "0.4.0"
 description = "mvm (Model Vending Machine): zero-shot prompt-to-weights generator built on Theta-3B"
 readme = "README.md"
 requires-python = ">=3.11"

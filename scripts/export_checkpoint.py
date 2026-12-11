@@ -23,7 +23,7 @@ def main() -> int:
     parser.add_argument(
         "--dst",
         type=Path,
-        default=ROOT / "checkpoints" / "mvm-theta3b-v0.3",
+        default=ROOT / "checkpoints" / "mvm-theta3b-v0.4",
         help="Destination sharded safetensors checkpoint directory.",
     )
     parser.add_argument(

@@ -1,0 +1,394 @@
+{
+  "summary": {
+    "checkpoint_mib": 382.49,
+    "zoo_size": 752,
+    "blueprint_count": 15,
+    "vision_micro_mean_acc": 96.56,
+    "vision_mini_32_mean_acc": 89.11,
+    "vision_mini_64_mean_acc": 88.41,
+    "diffusion_micro_mean_color_pct": 53.82,
+    "diffusion_mini_64_mean_color_pct": 43.75,
+    "diffusion_micro_mean_shape_pct": 14.93,
+    "diffusion_mini_64_mean_shape_pct": 14.93,
+    "diffusion_micro_mean_joint_pct": 2.08,
+    "diffusion_mini_64_mean_joint_pct": 2.78,
+    "chargpt_micro_mean_bpc": 3.2642,
+    "chargpt_mini_mean_bpc": 3.7599,
+    "lora_micro_mean_nll": 3.5145,
+    "lora_mini_mean_nll": 1.2732,
+    "lora_mini_mean_format_hit_pct": 50.0,
+    "all_mini_on_theta_manifold": true,
+    "total_seconds": 4768.66
+  },
+  "vision_vit_6l": [
+    {
+      "task_id": "airplane_vs_cat",
+      "micro_acc": 93.9,
+      "mini_32_acc": 89.15,
+      "mini_64_acc": 85.55,
+      "mini_params": 3980546,
+      "mini_tokens": 15758,
+      "mini_on_manifold": true,
+      "mini_r2": 0.98937
+    },
+    {
+      "task_id": "cat_vs_airplane",
+      "micro_acc": 95.2,
+      "mini_32_acc": 90.4,
+      "mini_64_acc": 87.05,
+      "mini_params": 3980546,
+      "mini_tokens": 15758,
+      "mini_on_manifold": true,
+      "mini_r2": 0.98938
+    },
+    {
+      "task_id": "automobile_vs_deer",
+      "micro_acc": 97.85,
+      "mini_32_acc": 92.05,
+      "mini_64_acc": 92.9,
+      "mini_params": 3980546,
+      "mini_tokens": 15758,
+      "mini_on_manifold": true,
+      "mini_r2": 0.9893
+    },
+    {
+      "task_id": "rocket_vs_tiger",
+      "micro_acc": 98.5,
+      "mini_32_acc": 91.5,
+      "mini_64_acc": 93.0,
+      "mini_params": 3980546,
+      "mini_tokens": 15758,
+      "mini_on_manifold": true,
+      "mini_r2": 0.98936
+    },
+    {
+      "task_id": "sunflower_vs_oak",
+      "micro_acc": 99.5,
+      "mini_32_acc": 96.0,
+      "mini_64_acc": 96.0,
+      "mini_params": 3980546,
+      "mini_tokens": 15758,
+      "mini_on_manifold": true,
+      "mini_r2": 0.98936
+    },
+    {
+      "task_id": "sneaker_vs_dress",
+      "micro_acc": 99.95,
+      "mini_32_acc": 96.45,
+      "mini_64_acc": 95.0,
+      "mini_params": 3980546,
+      "mini_tokens": 15758,
+      "mini_on_manifold": true,
+      "mini_r2": 0.98924
+    },
+    {
+      "task_id": "unseen_K5_multiclass",
+      "micro_acc": 91.0,
+      "mini_32_acc": 68.2,
+      "mini_64_acc": 69.4,
+      "mini_params": 3981317,
+      "mini_tokens": 15761,
+      "mini_on_manifold": true,
+      "mini_r2": 0.98929
+    }
+  ],
+  "diffusion_unet_64": [
+    {
+      "pair": "crimson red sneaker",
+      "micro_32": {
+        "shape_hit_pct": 0.0,
+        "color_hit_pct": 100.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_64": {
+        "shape_hit_pct": 0.0,
+        "color_hit_pct": 0.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_params": 3985459,
+      "mini_tokens": 16241,
+      "mini_on_manifold": true,
+      "mini_r2": 0.95058
+    },
+    {
+      "pair": "cobalt blue dress",
+      "micro_32": {
+        "shape_hit_pct": 0.0,
+        "color_hit_pct": 0.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_64": {
+        "shape_hit_pct": 10.42,
+        "color_hit_pct": 0.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_params": 3985459,
+      "mini_tokens": 16241,
+      "mini_on_manifold": true,
+      "mini_r2": 0.94995
+    },
+    {
+      "pair": "golden amber ankle boot",
+      "micro_32": {
+        "shape_hit_pct": 0.0,
+        "color_hit_pct": 100.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_64": {
+        "shape_hit_pct": 0.0,
+        "color_hit_pct": 100.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_params": 3985459,
+      "mini_tokens": 16241,
+      "mini_on_manifold": true,
+      "mini_r2": 0.95283
+    },
+    {
+      "pair": "emerald green trouser",
+      "micro_32": {
+        "shape_hit_pct": 0.0,
+        "color_hit_pct": 100.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_64": {
+        "shape_hit_pct": 0.0,
+        "color_hit_pct": 100.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_params": 3985459,
+      "mini_tokens": 16241,
+      "mini_on_manifold": true,
+      "mini_r2": 0.94676
+    },
+    {
+      "pair": "royal purple bag",
+      "micro_32": {
+        "shape_hit_pct": 22.92,
+        "color_hit_pct": 12.5,
+        "joint_hit_pct": 6.25
+      },
+      "mini_64": {
+        "shape_hit_pct": 22.92,
+        "color_hit_pct": 56.25,
+        "joint_hit_pct": 16.67
+      },
+      "mini_params": 3985459,
+      "mini_tokens": 16241,
+      "mini_on_manifold": true,
+      "mini_r2": 0.95052
+    },
+    {
+      "pair": "ivory white t-shirt",
+      "micro_32": {
+        "shape_hit_pct": 66.67,
+        "color_hit_pct": 10.42,
+        "joint_hit_pct": 6.25
+      },
+      "mini_64": {
+        "shape_hit_pct": 56.25,
+        "color_hit_pct": 6.25,
+        "joint_hit_pct": 0.0
+      },
+      "mini_params": 3985459,
+      "mini_tokens": 16241,
+      "mini_on_manifold": true,
+      "mini_r2": 0.94883
+    }
+  ],
+  "chargpt_4l": [
+    {
+      "pair": "json+flight",
+      "micro_290k": {
+        "bpc": 2.9273,
+        "syntax_valid_pct": 0.0,
+        "joint_pct": 0.0,
+        "sample_line": "{\"alt{\":\"mitaflat\",\",umetr\":\",\"ck\",\",\"monglhundundd\",\",\",\",\",\",\",\",\",\",\",\",\",\",\",\",\",\",\",\""
+      },
+      "mini_3p22m": {
+        "bpc": 3.5502,
+        "syntax_valid_pct": 0.0,
+        "joint_pct": 0.0,
+        "sample_line": "flew\"genenensore\",\"r\":\",\"ralend\":\"ower>\",\"sorand\":\"d\"ranisth\":\"donenenonenonissonenokthone"
+      },
+      "mini_params": 3216896,
+      "mini_tokens": 12566,
+      "mini_on_manifold": true,
+      "mini_r2": 0.98052
+    },
+    {
+      "pair": "sql+crew",
+      "micro_290k": {
+        "bpc": 2.7521,
+        "syntax_valid_pct": 0.0,
+        "joint_pct": 0.0,
+        "sample_line": "terpr iter iter iler | ilother | iter ilor | i| ilor i| ilor i| i| i| i| i| i| i| i| i| i|"
+      },
+      "mini_3p22m": {
+        "bpc": 3.4862,
+        "syntax_valid_pct": 0.0,
+        "joint_pct": 0.0,
+        "sample_line": "leresensorore Forder For Forder For Forder Forder |IIIII Fhur FREI Fod,sod\"dkad\"d\"dkad,sos"
+      },
+      "mini_params": 3216896,
+      "mini_tokens": 12566,
+      "mini_on_manifold": true,
+      "mini_r2": 0.98458
+    },
+    {
+      "pair": "kv+agent",
+      "micro_290k": {
+        "bpc": 4.26,
+        "syntax_valid_pct": 0.0,
+        "joint_pct": 0.0,
+        "sample_line": "sensorth sth | | | ssollltre=sr\" solll=\"ckth\",\",\",\",\",\",\",\",\",\",\",\",\",\",\",\",\",\",\",\",\",\",\","
+      },
+      "mini_3p22m": {
+        "bpc": 4.2289,
+        "syntax_valid_pct": 0.0,
+        "joint_pct": 0.0,
+        "sample_line": "raflentrank\",\"istrestr\",\"r\"denesor\":\"der\":\":\"der\":\"rh\":\"thory\":\"thory\"thorthorthorthert\"t\""
+      },
+      "mini_params": 3216896,
+      "mini_tokens": 12566,
+      "mini_on_manifold": true,
+      "mini_r2": 0.97519
+    },
+    {
+      "pair": "xml+weather",
+      "micro_290k": {
+        "bpc": 3.1173,
+        "syntax_valid_pct": 0.0,
+        "joint_pct": 0.0,
+        "sample_line": "weallllorth | ssth\":\",\",\",\"itttttth\":\",\",\",\",\",\",\",\",\",\",\",\"ranttttttttts\":\",\",\",\",\",\",\",\""
+      },
+      "mini_3p22m": {
+        "bpc": 3.7744,
+        "syntax_valid_pct": 0.0,
+        "joint_pct": 0.0,
+        "sample_line": "light LIMIIIIIIIICICCICCICICICCCCICICCICCICCCICICCCCCCCCCCCCCMIMICICICCIICCCICIT          "
+      },
+      "mini_params": 3216896,
+      "mini_tokens": 12566,
+      "mini_on_manifold": true,
+      "mini_r2": 0.97863
+    }
+  ],
+  "lora_qwen3_1p7b_full": [
+    {
+      "pair": "xml_packet+aloha",
+      "micro_401k": {
+        "nll": 4.1565,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_2p18m": {
+        "nll": 1.2126,
+        "format_hit_pct": 100.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_params": 2179072,
+      "mini_tokens": 8512,
+      "mini_on_manifold": true,
+      "mini_r2": 0.94138
+    },
+    {
+      "pair": "json_card+pirate",
+      "micro_401k": {
+        "nll": 2.2371,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_2p18m": {
+        "nll": 0.4126,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_params": 2179072,
+      "mini_tokens": 8512,
+      "mini_on_manifold": true,
+      "mini_r2": 0.94011
+    },
+    {
+      "pair": "yaml_block+mission",
+      "micro_401k": {
+        "nll": 3.8417,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_2p18m": {
+        "nll": 2.1006,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_params": 2179072,
+      "mini_tokens": 8512,
+      "mini_on_manifold": true,
+      "mini_r2": 0.94882
+    },
+    {
+      "pair": "kv_badge+scholar",
+      "micro_401k": {
+        "nll": 3.8225,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_2p18m": {
+        "nll": 1.3671,
+        "format_hit_pct": 100.0,
+        "joint_hit_pct": 0.0
+      },
+      "mini_params": 2179072,
+      "mini_tokens": 8512,
+      "mini_on_manifold": true,
+      "mini_r2": 0.96551
+    }
+  ],
+  "fusion_mini_trimodal": {
+    "out_dir": "runs/evaluation_v4/fusion_mini_trimodal",
+    "weights": "runs/evaluation_v4/fusion_mini_trimodal/model.safetensors",
+    "slot": "fusion",
+    "blueprint": "multimodal_fusion",
+    "num_outputs": 3,
+    "labels": [
+      "cat",
+      "dog",
+      "helicopter"
+    ],
+    "n_params": 4084412,
+    "n_theta_tokens": 16317,
+    "generator_mode": "lape_flow_matching",
+    "total_seconds": 36.149,
+    "artifacts": {
+      "fusion_towers": {
+        "vision": {
+          "blueprint": "vision_vit_6l",
+          "sub_prompt": "3-class 6-layer ViT 64x64 vision classifier: cat, dog, helicopter",
+          "n_params": 3980803,
+          "n_theta_tokens": 15759
+        },
+        "audio": {
+          "blueprint": "audio_conv1d_ln",
+          "sub_prompt": "3-class 16kHz audio classifier: cat, dog, helicopter",
+          "n_params": 42579,
+          "n_theta_tokens": 223
+        },
+        "text": {
+          "blueprint": "text_conv1d_ln",
+          "sub_prompt": "3-class text NLP classifier: cat, dog, helicopter",
+          "n_params": 61027,
+          "n_theta_tokens": 335
+        }
+      },
+      "theta_atlas_png": "runs/evaluation_v4/fusion_mini_trimodal/theta_atlas.png"
+    },
+    "verification": {
+      "on_theta_manifold": true,
+      "roundtrip_global_r2": 0.98916,
+      "roundtrip_weight_cosine": 0.99587,
+      "atlas_majority_domain": "text",
+      "atlas_top1_domain": "text",
+      "reference_zoo_nearest": "fusion(vision+audio+text)"
+    }
+  }
+}

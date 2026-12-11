@@ -15,13 +15,13 @@ def main() -> int:
     parser.add_argument(
         "--checkpoint-dir",
         type=Path,
-        default=ROOT / "checkpoints" / "mvm-theta3b-v0.3",
+        default=ROOT / "checkpoints" / "mvm-theta3b-v0.4",
         help="Local checkpoint directory containing config.json, *.safetensors, and README.md.",
     )
     parser.add_argument(
         "--repo-id",
         type=str,
-        default="ninachaubal/mvm-theta3b-v0.3",
+        default="ninachaubal/mvm-theta3b-v0.4",
         help="Target Hugging Face Hub model repository ID.",
     )
     parser.add_argument(
@@ -32,7 +32,7 @@ def main() -> int:
     parser.add_argument(
         "--commit-message",
         type=str,
-        default="Upload mvm-theta3b-v0.3 zero-shot Dual-Manifold LapeFlowTransformer checkpoint",
+        default="Upload mvm-theta3b-v0.4 dual-tier (Compact + Multi-Million XL) LapeFlowTransformer checkpoint",
         help="Commit message on Hugging Face Hub.",
     )
     parser.add_argument(

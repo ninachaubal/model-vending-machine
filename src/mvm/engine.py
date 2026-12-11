@@ -27,9 +27,12 @@ from .theta_bridge import get_theta_bridge, resolve_device
 from .verifier import ThetaVerifier
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CHECKPOINT_NAME = "mvm-theta3b-v0.3"
-DEFAULT_HF_CHECKPOINT_REPO = "ninachaubal/mvm-theta3b-v0.3"
+DEFAULT_CHECKPOINT_NAME = "mvm-theta3b-v0.4"
+LEGACY_CHECKPOINT_NAME = "mvm-theta3b-v0.3"
+DEFAULT_HF_CHECKPOINT_REPO = "ninachaubal/mvm-theta3b-v0.4"
+FALLBACK_HF_CHECKPOINT_REPO = "ninachaubal/mvm-theta3b-v0.3"
 DEFAULT_GENERATOR_PATH = PROJECT_ROOT / "checkpoints" / DEFAULT_CHECKPOINT_NAME
+PREV_GENERATOR_PATH = PROJECT_ROOT / "checkpoints" / LEGACY_CHECKPOINT_NAME
 LEGACY_GENERATOR_PATH = PROJECT_ROOT / "runs" / "generator" / "best.pt"
 
 
@@ -94,16 +97,20 @@ def resolve_checkpoint_path(
         raise FileNotFoundError(f"Generator checkpoint not found: {raw_s}")
     if _is_checkpoint_dir(DEFAULT_GENERATOR_PATH) or DEFAULT_GENERATOR_PATH.is_file():
         return DEFAULT_GENERATOR_PATH
+    if _is_checkpoint_dir(PREV_GENERATOR_PATH) or PREV_GENERATOR_PATH.is_file():
+        return PREV_GENERATOR_PATH
     if LEGACY_GENERATOR_PATH.is_file():
         return LEGACY_GENERATOR_PATH
     if auto_download_hf:
-        try:
-            return _download_hf_checkpoint(DEFAULT_HF_CHECKPOINT_REPO)
-        except Exception as exc:
-            print(
-                f"[mvm] Warning: could not download default checkpoint {DEFAULT_HF_CHECKPOINT_REPO} ({exc}).",
-                file=sys.stderr,
-            )
+        for repo_cand in (DEFAULT_HF_CHECKPOINT_REPO, FALLBACK_HF_CHECKPOINT_REPO):
+            try:
+                return _download_hf_checkpoint(repo_cand)
+            except Exception:
+                continue
+        print(
+            f"[mvm] Warning: could not download default checkpoint ({DEFAULT_HF_CHECKPOINT_REPO}).",
+            file=sys.stderr,
+        )
     return None
 
 
@@ -115,9 +122,14 @@ def _build_tower_subprompt(
     num_outputs: int,
 ) -> str:
     """Build a crisp modality-specific prompt aligned with mvm-theta3b-v0.3's conditioning manifold."""
-    arch_hint = "ViT vision transformer " if blueprint_name == "vision_mini_vit" else ""
+    if blueprint_name == "vision_vit_6l":
+        vision_phrase = "6-layer ViT 64x64 vision classifier"
+    elif blueprint_name == "vision_mini_vit":
+        vision_phrase = "ViT vision transformer 32x32 vision classifier"
+    else:
+        vision_phrase = "32x32 vision classifier"
     domain_phrase = {
-        "vision": f"{arch_hint}32x32 vision classifier",
+        "vision": vision_phrase,
         "audio": "16kHz audio classifier",
         "text": "text NLP classifier",
         "timeseries": "4-channel time-series telemetry classifier",
@@ -197,6 +209,7 @@ def vend_model(
     prompt: str,
     out_dir: Path,
     slot: str = "auto",
+    size: str = "auto",
     blueprint_name: str | None = None,
     num_outputs: int | None = None,
     labels: list[str] | None = None,
@@ -229,6 +242,7 @@ def vend_model(
         labels=labels,
         modalities=modalities,
         preferred_slot_blueprints=ckpt_meta.get("slot_blueprints"),
+        size=size,
     )
     skeleton = spec.instantiate()
 
@@ -327,11 +341,13 @@ def vend_model(
             import numpy as np
             from PIL import Image
 
-            imgs = skeleton.to(exec_device).sample(num_samples=16, steps=24, seed=seed)  # [16, 3, 32, 32]
-            grid = imgs.reshape(4, 4, 3, 32, 32).permute(0, 3, 1, 4, 2).reshape(128, 128, 3)
+            imgs = skeleton.to(exec_device).sample(num_samples=16, steps=24, seed=seed)  # [16, 3, H, W]
+            h_img, w_img = int(imgs.shape[-2]), int(imgs.shape[-1])
+            grid = imgs.reshape(4, 4, 3, h_img, w_img).permute(0, 3, 1, 4, 2).reshape(4 * h_img, 4 * w_img, 3)
             arr = (grid.numpy() * 255.0).clip(0, 255).astype(np.uint8)
             preview_path = out_dir / "samples_preview.png"
-            Image.fromarray(arr).resize((256, 256), Image.NEAREST).save(preview_path)
+            target_px = max(256, 4 * w_img)
+            Image.fromarray(arr).resize((target_px, target_px), Image.NEAREST).save(preview_path)
             extra_artifacts["samples_preview_png"] = str(preview_path)
         except Exception:
             pass
@@ -389,7 +405,7 @@ def vend_model(
 
     total_elapsed = time.time() - t_start
     config_payload = {
-        "mvm_version": "0.3.0",
+        "mvm_version": "0.4.0",
         "prompt": prompt,
         **spec.to_dict(),
         "n_params": n_total_params,

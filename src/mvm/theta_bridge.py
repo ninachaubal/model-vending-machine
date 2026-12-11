@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,10 +36,43 @@ def resolve_device(device: str = "auto") -> torch.device:
     return torch.device(device)
 
 
-class ThetaBridge:
-    """Single-window and atlas-compatible bridge around WeightSpacePipeline."""
+@contextlib.contextmanager
+def _stretched_window_qk_scale(
+    theta_model: nn.Module,
+    seq_len: int,
+    native_window: int = 2048,
+    alpha: float = 0.5,
+):
+    """Apply zero-training Log-N QK attention scaling when stretching Theta-3B beyond 2,048 tokens."""
+    if alpha <= 0.0 or seq_len <= native_window:
+        yield
+        return
+    factor = (math.log(seq_len) / math.log(native_window)) ** alpha
+    patched: list[tuple[Any, Any]] = []
+    for mod in theta_model.modules():
+        if mod.__class__.__name__ == "SelfAttention" and hasattr(mod, "q_norm"):
+            orig_fwd = mod.q_norm.forward
 
-    MAX_WINDOW_TOKENS = 2048
+            def _make_scaled(fn: Any, s: float):
+                def _fwd(x: torch.Tensor) -> torch.Tensor:
+                    return fn(x) * s
+
+                return _fwd
+
+            patched.append((mod.q_norm, orig_fwd))
+            mod.q_norm.forward = _make_scaled(orig_fwd, factor)
+    try:
+        yield
+    finally:
+        for qn, fn in patched:
+            qn.forward = fn
+
+
+class ThetaBridge:
+    """Single-window, stretched-window (up to 32K+ tokens), and atlas-compatible bridge around WeightSpacePipeline."""
+
+    NATIVE_WINDOW_TOKENS = 2048
+    MAX_WINDOW_TOKENS = 32768
 
     def __init__(
         self,
@@ -92,12 +127,24 @@ class ThetaBridge:
         else:
             state_dict = {k: v.detach().cpu() for k, v in model_or_state_dict.items()}
 
-        eff_wsize = int(window_size or self.MAX_WINDOW_TOKENS)
         n_params = sum(
             v.numel() for v in state_dict.values() if torch.is_tensor(v) and v.is_floating_point()
         )
         lape_report = self.lape_fallback.resolve_state_dict(state_dict)
-        if eff_wsize == int(self.pipeline.config["window_config"]["window_size"]):
+        native_wsize = int(self.pipeline.config["window_config"]["window_size"])
+        if window_size is not None:
+            eff_wsize = int(window_size)
+        else:
+            raw_toks, _, _ = self.pipeline.tokenizer.tokenize(state_dict)
+            n_toks = int(raw_toks.shape[0])
+            if n_toks <= native_wsize:
+                eff_wsize = native_wsize
+            elif n_toks <= self.MAX_WINDOW_TOKENS:
+                eff_wsize = n_toks
+            else:
+                eff_wsize = self.MAX_WINDOW_TOKENS
+
+        if eff_wsize == native_wsize:
             windows = self.pipeline.prepare_state(
                 state_dict, lape=lape_report.vectors, description=description
             )
@@ -155,10 +202,15 @@ class ThetaBridge:
         prep = self.prepare_single_window(
             model_or_state_dict, pad_to_window=pad_to_window, window_size=window_size
         )
-        with torch.autocast(
-            self.device.type,
-            enabled=(self.device.type == "cuda"),
-            dtype=torch.bfloat16,
+        seq_len = int(prep.tokens.shape[0])
+        qk_alpha = 0.5 if seq_len > self.NATIVE_WINDOW_TOKENS else 0.0
+        with (
+            torch.autocast(
+                self.device.type,
+                enabled=(self.device.type == "cuda"),
+                dtype=torch.bfloat16,
+            ),
+            _stretched_window_qk_scale(self.pipeline.model, seq_len=seq_len, alpha=qk_alpha),
         ):
             z = self.pipeline.model.encode(
                 [prep.tokens],
@@ -182,12 +234,22 @@ class ThetaBridge:
             desc_norm = prepare_description(description, 512)
             signals["description"] = desc_norm.expand(prep.pos.shape[0], -1)
 
-        decoded_tokens = self.pipeline.model.decode(
-            latents.unsqueeze(0),
-            prep.pos.unsqueeze(0),
-            signals={k: v.unsqueeze(0) for k, v in signals.items()},
-            batch_size=1,
-        )[0].cpu()
+        seq_len = int(latents.shape[0])
+        qk_alpha = 0.5 if seq_len > self.NATIVE_WINDOW_TOKENS else 0.0
+        with (
+            torch.autocast(
+                self.device.type,
+                enabled=(self.device.type == "cuda"),
+                dtype=torch.bfloat16,
+            ),
+            _stretched_window_qk_scale(self.pipeline.model, seq_len=seq_len, alpha=qk_alpha),
+        ):
+            decoded_tokens = self.pipeline.model.decode(
+                latents.unsqueeze(0),
+                prep.pos.unsqueeze(0),
+                signals={k: v.unsqueeze(0) for k, v in signals.items()},
+                batch_size=1,
+            )[0].float().cpu()
         reconstructed = to_state_dict(
             [Window(tokens=decoded_tokens, mask=prep.mask, pos=prep.pos)],
             prep.reference_state_dict,

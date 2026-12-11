@@ -869,7 +869,12 @@ class LapeFlowTransformer(nn.Module):
 
         c_act = c[0, :r_eff].float().cpu()
         scales = sub_spec["scales"].float().cpu()[:r_eff]
-        basis_vh = sub_spec["basis_vh"].float().cpu()[:r_eff]  # [r_eff, L_body * 128]
+        raw_vh = sub_spec["basis_vh"]
+        if raw_vh.dtype == torch.int8 and "basis_vh_row_scale" in sub_spec:
+            row_sc = sub_spec["basis_vh_row_scale"].float().cpu()[:r_eff].unsqueeze(1)
+            basis_vh = raw_vh[:r_eff].float().cpu() * row_sc
+        else:
+            basis_vh = raw_vh.float().cpu()[:r_eff]  # [r_eff, L_body * 128]
         mean_body = sub_spec["mean_body"].float().cpu()        # [L_body, 128]
         delta_flat = (c_act * scales) @ basis_vh
         return mean_body + delta_flat.reshape_as(mean_body)
@@ -1128,10 +1133,26 @@ def _flatten_prior_bank(
                 "bp_id": int(sub["bp_id"]),
                 "r_eff": int(sub["r_eff"]),
             }
-            for sk in ("mean_body", "basis_vh", "scales", "mode_weights"):
+            for sk in ("mean_body", "basis_vh", "basis_vh_row_scale", "scales", "mode_weights"):
                 if sk in sub and torch.is_tensor(sub[sk]):
+                    t_val = sub[sk].detach().cpu().contiguous()
+                    # Compress large XL eigen-bases (>8M elements) via symmetric per-row int8 + fp32 row scale (cos > 0.9999)
+                    if sk == "basis_vh" and t_val.is_floating_point() and t_val.numel() >= 8_000_000 and "basis_vh_row_scale" not in sub:
+                        vf = t_val.float()
+                        row_max = vf.abs().amax(dim=1, keepdim=True).clamp(min=1e-12)
+                        row_sc = (row_max / 127.0).squeeze(1).contiguous()
+                        q_vh = torch.round(vf / row_max * 127.0).clamp(-127, 127).to(torch.int8).contiguous()
+                        tkey_q = f"{bp_name}::subspace::basis_vh"
+                        tkey_s = f"{bp_name}::subspace::basis_vh_row_scale"
+                        tensors[tkey_q] = q_vh
+                        tensors[tkey_s] = row_sc
+                        s_man["basis_vh"] = tkey_q
+                        s_man["basis_vh_row_scale"] = tkey_s
+                        continue
+                    if sk == "mean_body" and t_val.dtype == torch.float32 and t_val.shape[0] > 2048:
+                        t_val = t_val.to(torch.bfloat16)
                     tkey = f"{bp_name}::subspace::{sk}"
-                    tensors[tkey] = sub[sk].detach().cpu().contiguous()
+                    tensors[tkey] = t_val
                     s_man[sk] = tkey
             bp_man["subspace"] = s_man
 
@@ -1165,7 +1186,7 @@ def _unflatten_prior_bank(
                 "bp_id": int(s_man["bp_id"]),
                 "r_eff": int(s_man["r_eff"]),
             }
-            for sk in ("mean_body", "basis_vh", "scales", "mode_weights"):
+            for sk in ("mean_body", "basis_vh", "basis_vh_row_scale", "scales", "mode_weights"):
                 if sk in s_man and s_man[sk] in tensors:
                     sub[sk] = tensors[s_man[sk]]
             entry["subspace"] = sub

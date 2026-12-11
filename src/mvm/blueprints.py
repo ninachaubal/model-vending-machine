@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .lora_utils import QwenLoRACartridge
+from .lora_utils import COMPACT_LORA_MODULES, FULL_LORA_MODULES, QwenLoRACartridge
 
 
 class ChannelLayerNorm2d(nn.Module):
@@ -92,9 +92,9 @@ class VisionConvNetLN(nn.Module):
 
 
 class ConvNeXtPicoBlock(nn.Module):
-    def __init__(self, dim: int, mlp_ratio: int = 2) -> None:
+    def __init__(self, dim: int, mlp_ratio: int = 2, kernel_size: int = 5) -> None:
         super().__init__()
-        self.dwconv = nn.Conv2d(dim, dim, kernel_size=5, padding=2, groups=dim)
+        self.dwconv = nn.Conv2d(dim, dim, kernel_size=kernel_size, padding=kernel_size // 2, groups=dim)
         self.norm = nn.LayerNorm(dim)
         self.fc1 = nn.Linear(dim, dim * mlp_ratio)
         self.act = nn.GELU()
@@ -198,6 +198,56 @@ class MiniViT(nn.Module):
         for blk in self.blocks:
             x = blk(x)
         return self.norm(x.mean(dim=1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.classifier(self.forward_features(x))
+
+
+class ViT6L(nn.Module):
+    """Mini-tier 6-layer d=256 Vision Transformer (~3.17M params, ~12,500 Theta tokens, multi-res RGB).
+
+    Uses pure dense GEMMs + FlashAttention and dynamic 2D positional embedding interpolation
+    so a single model accepts 32x32, 64x64, or 128x128+ RGB images with zero stateful buffers.
+    """
+
+    def __init__(
+        self,
+        num_outputs: int = 10,
+        image_size: int = 32,
+        patch_size: int = 4,
+        in_channels: int = 3,
+        dim: int = 256,
+        depth: int = 6,
+        num_heads: int = 8,
+        mlp_ratio: int = 3,
+    ) -> None:
+        super().__init__()
+        self.base_grid = image_size // patch_size
+        num_patches = self.base_grid * self.base_grid
+        self.conv_proj = nn.Conv2d(in_channels, dim, kernel_size=patch_size, stride=patch_size)
+        self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, dim))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        self.blocks = nn.ModuleList(
+            [MiniViTBlock(dim=dim, num_heads=num_heads, mlp_ratio=mlp_ratio) for _ in range(depth)]
+        )
+        self.norm = nn.LayerNorm(dim)
+        self.classifier = nn.Linear(dim, num_outputs)
+
+    def _interp_pos_embed(self, h_grid: int, w_grid: int) -> torch.Tensor:
+        if h_grid == self.base_grid and w_grid == self.base_grid:
+            return self.pos_embed
+        pe = self.pos_embed.reshape(1, self.base_grid, self.base_grid, -1).permute(0, 3, 1, 2)
+        pe = F.interpolate(pe, size=(h_grid, w_grid), mode="bicubic", align_corners=False)
+        return pe.permute(0, 2, 3, 1).reshape(1, h_grid * w_grid, -1)
+
+    def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+        feat = self.conv_proj(x)
+        hp, wp = int(feat.shape[-2]), int(feat.shape[-1])
+        tokens = feat.flatten(2).transpose(1, 2)
+        tokens = tokens + self._interp_pos_embed(hp, wp).to(tokens.dtype)
+        for blk in self.blocks:
+            tokens = blk(tokens)
+        return self.norm(tokens.mean(dim=1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.classifier(self.forward_features(x))
@@ -573,8 +623,158 @@ class ImageFlowUNet32(nn.Module):
         return ((x.float().clamp(-1.0, 1.0) + 1.0) * 0.5).cpu()
 
 
+class ImageFlowUNet64(nn.Module):
+    """Mini-tier native 64x64 RGB x1-Rectified-Flow UNet (~3.99M params, 16,241 Theta tokens).
+
+    4-scale pure-LayerNorm encoder/decoder (64 -> 32 -> 16 -> 8) + 8x8 global 8-head ViT attention.
+    """
+
+    DEFAULT_IMAGE_SIZE = 64
+
+    def __init__(
+        self,
+        num_outputs: int = 3,
+        c1: int = 48,
+        c2: int = 96,
+        c3: int = 192,
+        c4: int = 256,
+    ) -> None:
+        super().__init__()
+        self.out_channels = num_outputs
+        self.t_mlp = nn.Sequential(
+            nn.Linear(64, c4),
+            nn.SiLU(),
+            nn.Linear(c4, c4),
+        )
+
+        # 64x64
+        self.enc1_conv = nn.Conv2d(num_outputs, c1, kernel_size=3, padding=1)
+        self.enc1_norm = ChannelLayerNorm2d(c1)
+        self.film1 = nn.Linear(c4, c1 * 2)
+
+        # 64x64 -> 32x32
+        self.enc2_conv = nn.Conv2d(c1, c2, kernel_size=3, stride=2, padding=1)
+        self.enc2_norm = ChannelLayerNorm2d(c2)
+        self.film2 = nn.Linear(c4, c2 * 2)
+
+        # 32x32 -> 16x16
+        self.enc3_conv = nn.Conv2d(c2, c3, kernel_size=3, stride=2, padding=1)
+        self.enc3_norm = ChannelLayerNorm2d(c3)
+        self.film3 = nn.Linear(c4, c3 * 2)
+
+        # 16x16 -> 8x8
+        self.enc4_conv = nn.Conv2d(c3, c4, kernel_size=3, stride=2, padding=1)
+        self.enc4_norm = ChannelLayerNorm2d(c4)
+        self.film4 = nn.Linear(c4, c4 * 2)
+
+        # 8x8 bottleneck + global 64-token self-attention
+        self.mid_conv = nn.Conv2d(c4, c4, kernel_size=3, padding=1)
+        self.mid_norm = ChannelLayerNorm2d(c4)
+        self.film_mid = nn.Linear(c4, c4 * 2)
+        self.mid_attn = MiniViTBlock(dim=c4, num_heads=8, mlp_ratio=2)
+
+        # 8x8 -> 16x16
+        self.up3_conv = nn.Conv2d(c4, c3, kernel_size=3, padding=1)
+        self.up3_norm = ChannelLayerNorm2d(c3)
+        self.dec3_conv = nn.Conv2d(c3 * 2, c3, kernel_size=3, padding=1)
+        self.dec3_norm = ChannelLayerNorm2d(c3)
+        self.film_dec3 = nn.Linear(c4, c3 * 2)
+
+        # 16x16 -> 32x32
+        self.up2_conv = nn.Conv2d(c3, c2, kernel_size=3, padding=1)
+        self.up2_norm = ChannelLayerNorm2d(c2)
+        self.dec2_conv = nn.Conv2d(c2 * 2, c2, kernel_size=3, padding=1)
+        self.dec2_norm = ChannelLayerNorm2d(c2)
+        self.film_dec2 = nn.Linear(c4, c2 * 2)
+
+        # 32x32 -> 64x64
+        self.up1_conv = nn.Conv2d(c2, c1, kernel_size=3, padding=1)
+        self.up1_norm = ChannelLayerNorm2d(c1)
+        self.dec1_conv = nn.Conv2d(c1 * 2, c1, kernel_size=3, padding=1)
+        self.dec1_norm = ChannelLayerNorm2d(c1)
+        self.film_dec1 = nn.Linear(c4, c1 * 2)
+
+        self.out_conv = nn.Conv2d(c1, num_outputs, kernel_size=3, padding=1)
+
+    def _time_emb(self, t: torch.Tensor) -> torch.Tensor:
+        freqs = torch.exp(
+            -math.log(10000.0) * torch.arange(0, 32, device=t.device, dtype=torch.float32) / 32.0
+        )
+        angles = t.float().view(-1, 1) * 1000.0 * freqs
+        sin_cos = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+        return self.t_mlp(sin_cos.to(self.t_mlp[0].weight.dtype))
+
+    @staticmethod
+    def _apply_film(h: torch.Tensor, film_out: torch.Tensor) -> torch.Tensor:
+        scale, shift = film_out.chunk(2, dim=-1)
+        return F.silu(h * (1.0 + scale[:, :, None, None]) + shift[:, :, None, None])
+
+    def predict_x1(self, x_t: torch.Tensor, t: torch.Tensor | None = None) -> torch.Tensor:
+        if t is None:
+            t = torch.full((x_t.shape[0],), 0.5, device=x_t.device, dtype=x_t.dtype)
+        temb = self._time_emb(t)
+        h1 = self._apply_film(self.enc1_norm(self.enc1_conv(x_t)), self.film1(temb))
+        h2 = self._apply_film(self.enc2_norm(self.enc2_conv(h1)), self.film2(temb))
+        h3 = self._apply_film(self.enc3_norm(self.enc3_conv(h2)), self.film3(temb))
+        h4 = self._apply_film(self.enc4_norm(self.enc4_conv(h3)), self.film4(temb))
+        hm = h4 + self._apply_film(self.mid_norm(self.mid_conv(h4)), self.film_mid(temb))
+        b, c, hh, ww = hm.shape
+        hm = self.mid_attn(hm.flatten(2).transpose(1, 2)).transpose(1, 2).reshape(b, c, hh, ww)
+
+        u3 = F.silu(self.up3_norm(self.up3_conv(F.interpolate(hm, scale_factor=2.0, mode="nearest"))))
+        d3 = self._apply_film(
+            self.dec3_norm(self.dec3_conv(torch.cat([u3, h3], dim=1))),
+            self.film_dec3(temb),
+        )
+        u2 = F.silu(self.up2_norm(self.up2_conv(F.interpolate(d3, scale_factor=2.0, mode="nearest"))))
+        d2 = self._apply_film(
+            self.dec2_norm(self.dec2_conv(torch.cat([u2, h2], dim=1))),
+            self.film_dec2(temb),
+        )
+        u1 = F.silu(self.up1_norm(self.up1_conv(F.interpolate(d2, scale_factor=2.0, mode="nearest"))))
+        d1 = self._apply_film(
+            self.dec1_norm(self.dec1_conv(torch.cat([u1, h1], dim=1))),
+            self.film_dec1(temb),
+        )
+        return torch.tanh(self.out_conv(d1))
+
+    def forward(self, x_t: torch.Tensor, t: torch.Tensor | None = None) -> torch.Tensor:
+        if t is None:
+            t = torch.full((x_t.shape[0],), 0.5, device=x_t.device, dtype=x_t.dtype)
+        x1_hat = self.predict_x1(x_t, t)
+        denom = (1.0 - t.float()).clamp(min=0.05).view(-1, 1, 1, 1).to(x1_hat.dtype)
+        return (x1_hat - x_t) / denom
+
+    @torch.inference_mode()
+    def sample(
+        self,
+        num_samples: int = 16,
+        steps: int = 24,
+        seed: int = 42,
+        image_size: int = 64,
+    ) -> torch.Tensor:
+        device = next(self.parameters()).device
+        dtype = next(self.parameters()).dtype
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        x = torch.randn((num_samples, self.out_channels, image_size, image_size), generator=g).to(
+            device=device, dtype=dtype
+        )
+        n_steps = max(steps, 1)
+        for s_idx in range(n_steps):
+            t_cur = s_idx / n_steps
+            t_next = (s_idx + 1) / n_steps
+            t_vec = torch.full((num_samples,), t_cur, device=device, dtype=torch.float32)
+            x1_hat = self.predict_x1(x, t_vec)
+            if s_idx == n_steps - 1:
+                x = x1_hat
+            else:
+                alpha = (t_next - t_cur) / max(1.0 - t_cur, 1e-4)
+                x = (1.0 - alpha) * x + alpha * x1_hat
+        return ((x.float().clamp(-1.0, 1.0) + 1.0) * 0.5).cpu()
+
+
 class TinyCharGPTBlock(nn.Module):
-    def __init__(self, dim: int = 128, num_heads: int = 4) -> None:
+    def __init__(self, dim: int = 128, num_heads: int = 4, mlp_ratio: int = 2) -> None:
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -582,8 +782,8 @@ class TinyCharGPTBlock(nn.Module):
         self.qkv = nn.Linear(dim, dim * 3)
         self.proj = nn.Linear(dim, dim)
         self.ln2 = nn.LayerNorm(dim)
-        self.fc1 = nn.Linear(dim, dim * 2)
-        self.fc2 = nn.Linear(dim * 2, dim)
+        self.fc1 = nn.Linear(dim, dim * mlp_ratio)
+        self.fc2 = nn.Linear(dim * mlp_ratio, dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, t, c = x.shape
@@ -608,6 +808,7 @@ class TinyCharGPT(nn.Module):
         depth: int = 2,
         num_heads: int = 4,
         max_seq_len: int = 96,
+        mlp_ratio: int = 2,
     ) -> None:
         super().__init__()
         self.vocab_size = self.VOCAB_SIZE
@@ -617,7 +818,7 @@ class TinyCharGPT(nn.Module):
         nn.init.normal_(self.tok_emb.weight, std=0.02)
         nn.init.normal_(self.pos_emb, std=0.02)
         self.blocks = nn.ModuleList(
-            [TinyCharGPTBlock(dim=dim, num_heads=num_heads) for _ in range(depth)]
+            [TinyCharGPTBlock(dim=dim, num_heads=num_heads, mlp_ratio=mlp_ratio) for _ in range(depth)]
         )
         self.ln_f = nn.LayerNorm(dim)
 
@@ -679,6 +880,28 @@ class TinyCharGPT(nn.Module):
         return (prefix if prefix != "\n" else "") + self.decode_ids(generated)
 
 
+class CharGPT4L(TinyCharGPT):
+    """Mini-tier 4-layer d=256 causal Character-GPT (~3.22M params, 12,566 Theta tokens)."""
+
+    def __init__(
+        self,
+        num_outputs: int = 96,
+        dim: int = 256,
+        depth: int = 4,
+        num_heads: int = 8,
+        max_seq_len: int = 128,
+        mlp_ratio: int = 4,
+    ) -> None:
+        super().__init__(
+            num_outputs=num_outputs,
+            dim=dim,
+            depth=depth,
+            num_heads=num_heads,
+            max_seq_len=max_seq_len,
+            mlp_ratio=mlp_ratio,
+        )
+
+
 class QwenLoRABlueprint(QwenLoRACartridge):
     """Blueprint wrapper accepting standard num_outputs kwarg while exposing PEFT LoRA parameters."""
 
@@ -686,8 +909,14 @@ class QwenLoRABlueprint(QwenLoRACartridge):
         self,
         num_outputs: int = 1,
         base_model_id: str = "Qwen/Qwen3-1.7B",
+        target_modules: tuple[str, ...] | list[str] = COMPACT_LORA_MODULES,
+        layer_stride: int | None = None,
     ) -> None:
-        super().__init__(base_model_id=base_model_id)
+        super().__init__(
+            base_model_id=base_model_id,
+            target_modules=target_modules,
+            layer_stride=layer_stride,
+        )
 
 
 FUSION_SUPPORTED_SLOTS: tuple[str, ...] = (
@@ -849,7 +1078,18 @@ BLUEPRINT_CLASSES: dict[str, tuple[str, type[nn.Module], dict[str, Any]]] = {
     "vision_mini_vit": (
         "vision",
         MiniViT,
-        {"type": "rgb_image", "shape": [3, 32, 32], "normalization": "cifar_rgb"},
+        {"type": "rgb_image", "shape": [3, 32, 32], "normalization": "cifar_rgb", "tier": "micro"},
+    ),
+    "vision_vit_6l": (
+        "vision",
+        ViT6L,
+        {
+            "type": "rgb_image",
+            "shape": [3, 64, 64],
+            "supports_variable_resolution": True,
+            "normalization": "cifar_rgb",
+            "tier": "mini",
+        },
     ),
     "audio_conv1d_ln": (
         "audio",
@@ -897,6 +1137,17 @@ BLUEPRINT_CLASSES: dict[str, tuple[str, type[nn.Module], dict[str, Any]]] = {
             "type": "rectified_flow_image_generator",
             "shape": [3, 32, 32],
             "sampler": "model.sample(num_samples=16, steps=32)",
+            "tier": "micro",
+        },
+    ),
+    "diffusion_unet_64": (
+        "diffusion",
+        ImageFlowUNet64,
+        {
+            "type": "rectified_flow_image_generator",
+            "shape": [3, 64, 64],
+            "sampler": "model.sample(num_samples=16, steps=24, image_size=64)",
+            "tier": "mini",
         },
     ),
     "tiny_chargpt_2l": (
@@ -907,6 +1158,18 @@ BLUEPRINT_CLASSES: dict[str, tuple[str, type[nn.Module], dict[str, Any]]] = {
             "vocab_size": 96,
             "max_seq_len": 96,
             "generator": "model.generate_text(prefix='', max_new_tokens=64)",
+            "tier": "micro",
+        },
+    ),
+    "chargpt_4l": (
+        "tiny_lm",
+        CharGPT4L,
+        {
+            "type": "ascii_causal_char_lm",
+            "vocab_size": 96,
+            "max_seq_len": 128,
+            "generator": "model.generate_text(prefix='', max_new_tokens=96)",
+            "tier": "mini",
         },
     ),
     "lora_qwen3_1p7b": (
@@ -917,6 +1180,24 @@ BLUEPRINT_CLASSES: dict[str, tuple[str, type[nn.Module], dict[str, Any]]] = {
             "base_model": "Qwen/Qwen3-1.7B",
             "rank": 2,
             "target_modules": ["q_proj", "v_proj"],
+            "tier": "micro",
+        },
+    ),
+    "lora_qwen3_1p7b_full": (
+        "lora",
+        lambda num_outputs=1, **kw: QwenLoRABlueprint(
+            num_outputs=num_outputs,
+            base_model_id="Qwen/Qwen3-1.7B",
+            target_modules=FULL_LORA_MODULES,
+            layer_stride=1,
+            **kw,
+        ),
+        {
+            "type": "peft_lora_adapter",
+            "base_model": "Qwen/Qwen3-1.7B",
+            "rank": 2,
+            "target_modules": list(FULL_LORA_MODULES),
+            "tier": "mini",
         },
     ),
     "lora_qwen3_0p6b": (
@@ -929,6 +1210,7 @@ BLUEPRINT_CLASSES: dict[str, tuple[str, type[nn.Module], dict[str, Any]]] = {
             "base_model": "Qwen/Qwen3-0.6B",
             "rank": 2,
             "target_modules": ["q_proj", "v_proj"],
+            "tier": "micro",
         },
     ),
     "lora_qwen3_8b": (
@@ -942,6 +1224,25 @@ BLUEPRINT_CLASSES: dict[str, tuple[str, type[nn.Module], dict[str, Any]]] = {
             "rank": 2,
             "target_modules": ["q_proj", "v_proj"],
             "layer_stride": 2,
+            "tier": "micro",
+        },
+    ),
+    "lora_qwen3_8b_full": (
+        "lora",
+        lambda num_outputs=1, **kw: QwenLoRABlueprint(
+            num_outputs=num_outputs,
+            base_model_id="Qwen/Qwen3-8B",
+            target_modules=FULL_LORA_MODULES,
+            layer_stride=1,
+            **kw,
+        ),
+        {
+            "type": "peft_lora_adapter",
+            "base_model": "Qwen/Qwen3-8B",
+            "rank": 2,
+            "target_modules": list(FULL_LORA_MODULES),
+            "layer_stride": 1,
+            "tier": "mini",
         },
     ),
     "multimodal_fusion": (
@@ -1187,21 +1488,66 @@ def _infer_slot_from_prompt(prompt: str) -> str:
     return "vision"
 
 
-def _infer_blueprint_override_from_prompt(prompt: str, slot: str) -> str | None:
+# Scale taxonomy calibrated toward 1B-30B open-weights LLMs (Gemma / Inkling-Mini):
+#   micro : < 1M params   (single native 2,048-token Theta window)
+#   mini  : 1M - 25M      (single stretched 8K-32K Theta window)
+#   small : 25M - 300M    (reserved: block-aligned multi-window)
+#   base  : 300M - 3B     (reserved: Inkling-Mini / Gemma-2B class)
+#   large : 3B - 30B      (reserved: Gemma-9B / 27B class)
+MINI_SLOT_BLUEPRINT: dict[str, str] = {
+    "vision": "vision_vit_6l",
+    "diffusion": "diffusion_unet_64",
+    "tiny_lm": "chargpt_4l",
+    "lora": "lora_qwen3_1p7b_full",
+}
+
+
+def _prompt_requests_mini(prompt: str) -> bool:
     p = prompt.lower()
+    if "miniclip" in p or "mini-vit" in p or "mini vit" in p or "minivit" in p:
+        return False
+    return bool(
+        re.search(
+            r"\b(?:mini[- ]tier|multi[- ]million|million[- ]param|high[- ]capacity|high[- ]res|64x64|128x128|4[- ]layer|6[- ]layer|vit[- ]6l|chargpt[- ]4l|full[- ]module|all[- ]module|attn\+mlp|mlp lora|2m|3m|4m|5m)\b",
+            p,
+        )
+    )
+
+
+def _infer_blueprint_override_from_prompt(
+    prompt: str,
+    slot: str,
+    size: str = "auto",
+) -> str | None:
+    p = prompt.lower()
+    norm_size = "micro" if size == "compact" else size
+    want_mini = (norm_size == "mini") or (norm_size == "auto" and _prompt_requests_mini(prompt))
+    if norm_size == "micro":
+        want_mini = False
+
     if slot == "vision":
+        if want_mini or "vit_6l" in p or "vit-6l" in p or "6-layer vit" in p:
+            return "vision_vit_6l"
         if any(w in p for w in ("vit", "vision transformer", "attention", "patch")):
             return "vision_mini_vit"
         if "convnext" in p:
             return "vision_convnext_pico"
+    if slot == "diffusion":
+        if want_mini or "64x64" in p:
+            return "diffusion_unet_64"
+    if slot == "tiny_lm":
+        if want_mini or "4-layer" in p or "chargpt_4l" in p or "chargpt-4l" in p:
+            return "chargpt_4l"
     if slot == "lora":
         if "0.6b" in p or "0p6b" in p:
             return "lora_qwen3_0p6b"
         if "8b" in p:
-            return "lora_qwen3_8b"
+            return "lora_qwen3_8b_full" if want_mini else "lora_qwen3_8b"
+        if want_mini:
+            return "lora_qwen3_1p7b_full"
         if "1.7b" in p or "1p7b" in p:
             return "lora_qwen3_1p7b"
-    return None
+    return MINI_SLOT_BLUEPRINT.get(slot) if want_mini else None
 
 
 def _infer_labels_and_outputs(
@@ -1300,6 +1646,7 @@ def resolve_fusion_tower_blueprints(
     prompt: str,
     modalities: list[str] | None = None,
     preferred_slot_blueprints: dict[str, str] | None = None,
+    size: str = "auto",
 ) -> dict[str, str]:
     mods = [m.strip().lower() for m in (modalities or []) if m.strip()]
     if not mods:
@@ -1317,7 +1664,7 @@ def resolve_fusion_tower_blueprints(
             raise ValueError(
                 f"Unsupported fusion tower modality {mod!r}. Supported: {FUSION_SUPPORTED_SLOTS}"
             )
-        override = _infer_blueprint_override_from_prompt(prompt, mod)
+        override = _infer_blueprint_override_from_prompt(prompt, mod, size=size)
         if override is not None:
             tower_bps[mod] = override
         elif preferred_slot_blueprints and mod in preferred_slot_blueprints:
@@ -1335,6 +1682,7 @@ def route_prompt(
     labels: list[str] | None = None,
     modalities: list[str] | None = None,
     preferred_slot_blueprints: dict[str, str] | None = None,
+    size: str = "auto",
 ) -> BlueprintSpec:
     if modalities and len(modalities) >= 2 and slot == "auto" and blueprint_name is None:
         resolved_slot = "fusion"
@@ -1348,7 +1696,7 @@ def route_prompt(
             )
         resolved_slot = BLUEPRINT_CLASSES[blueprint_name][0]
     else:
-        override = _infer_blueprint_override_from_prompt(prompt, resolved_slot)
+        override = _infer_blueprint_override_from_prompt(prompt, resolved_slot, size=size)
         if override is not None:
             blueprint_name = override
         elif preferred_slot_blueprints and resolved_slot in preferred_slot_blueprints:
@@ -1359,6 +1707,9 @@ def route_prompt(
     k, resolved_labels = _infer_labels_and_outputs(
         prompt, resolved_slot, num_outputs, labels
     )
+    if blueprint_name == "diffusion_unet_64":
+        resolved_labels = ["rgb_64x64"]
+
     _, _, base_input_spec = BLUEPRINT_CLASSES[blueprint_name]
     input_spec = dict(base_input_spec)
     arch_kwargs: dict[str, Any] = {}
@@ -1368,6 +1719,7 @@ def route_prompt(
             prompt,
             modalities=modalities,
             preferred_slot_blueprints=preferred_slot_blueprints,
+            size=size,
         )
         arch_kwargs = {"tower_blueprints": tower_bps}
         input_spec = {
@@ -1388,3 +1740,56 @@ def route_prompt(
         input_spec=input_spec,
         arch_kwargs=arch_kwargs,
     )
+
+
+def get_menu_catalog() -> list[dict[str, Any]]:
+    """Return structured metadata (tier, slot, params, Theta tokens) across all stocked & supported blueprints."""
+    from theta.tokenizer import ThetaTokenizer
+
+    tok = ThetaTokenizer()
+    catalog: list[dict[str, Any]] = []
+    for bp_name, (slot, _, spec) in BLUEPRINT_CLASSES.items():
+        default_out = 64 if slot == "embed" else (3 if slot == "diffusion" else (96 if slot == "tiny_lm" else (1 if slot == "lora" else 4)))
+        mod = build_blueprint_model(bp_name, num_outputs=default_out)
+        sd = mod.state_dict()
+        n_params = sum(int(v.numel()) for v in sd.values() if torch.is_tensor(v))
+        if slot == "fusion":
+            n_tokens = 0
+            for sub_m in mod.towers.values():
+                w_sub, _, _ = tok.tokenize(sub_m.state_dict())
+                n_tokens += int(w_sub.shape[0])
+        else:
+            w_tok, _, _ = tok.tokenize(sd)
+            n_tokens = int(w_tok.shape[0])
+        tier = spec.get("tier") or ("mini" if n_params >= 1_000_000 else "micro")
+        catalog.append(
+            {
+                "blueprint": bp_name,
+                "slot": slot,
+                "tier": tier,
+                "n_params": n_params,
+                "n_theta_tokens": n_tokens,
+                "input_type": spec.get("type", "tensor"),
+            }
+        )
+    catalog.sort(key=lambda r: (0 if r["tier"] == "micro" else 1, r["slot"], r["n_params"]))
+    return catalog
+
+
+def format_menu_table() -> str:
+    rows = get_menu_catalog()
+    lines = [
+        "Model Vending Machine (mvm) Blueprint Menu",
+        "Scale ladder: micro (<1M) -> mini (1M-25M) -> [roadmap: small 25M-300M | base 300M-3B | large 3B-30B]",
+        "=" * 98,
+        f"{'Tier':8s}  {'Slot':11s}  {'Blueprint':23s}  {'Params':>11s}  {'Theta Tok':>10s}  {'Input / Family'}",
+        "-" * 98,
+    ]
+    for r in rows:
+        lines.append(
+            f"{r['tier'].upper():8s}  {r['slot']:11s}  {r['blueprint']:23s}  "
+            f"{r['n_params']:11,d}  {r['n_theta_tokens']:10,d}  {r['input_type']}"
+        )
+    lines.append("-" * 98)
+    lines.append("Tip: pass --size mini (or mention '64x64', '4-layer', '6-layer', 'full-module') for multi-million-param nets.")
+    return "\n".join(lines)

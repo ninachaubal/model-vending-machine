@@ -187,7 +187,7 @@ def main() -> None:
         font=f_sub,
     )
 
-    badge_txt = "K = 0 GRADIENT STEPS  ·  SINGLE WINDOW (≤ 2,048 TOKENS)  ·  10 MODEL SLOTS"
+    badge_txt = "K = 0 GRADIENT STEPS  ·  MICRO (<1M) & MINI (2.2M–5.5M) TIERS  ·  11 MODEL SLOTS"
     bw = draw.textlength(badge_txt, font=f_badge) / SCALE + 28
     bx0 = 1562 - bw
     draw.rounded_rectangle((s(bx0), s(30), s(1562), s(58)), radius=s(7), fill=C_PANEL, outline=C_LINE, width=s(1.5))
@@ -209,7 +209,7 @@ def main() -> None:
     draw.rounded_rectangle((s(tx0), s(ty0), s(tx1), s(ty1)), radius=s(9), fill=C_TERM)
     f_term_cmd = load_font(11.5, bold=True, mono=True)
     f_term = load_font(11, bold=False, mono=True)
-    draw.text((s(tx0 + 13), s(ty0 + 12)), "$ mvm --prompt \\", fill=C_TERM_ACC, font=f_term_cmd)
+    draw.text((s(tx0 + 13), s(ty0 + 12)), "$ mvm --size mini --prompt \\", fill=C_TERM_ACC, font=f_term_cmd)
     draw.text((s(tx0 + 13), s(ty0 + 32)), '  "Qwen3-1.7B LoRA cartridge', fill=C_TERM_TEXT, font=f_term)
     draw.text((s(tx0 + 13), s(ty0 + 50)), '   for strict JSON cards" \\', fill=C_TERM_TEXT, font=f_term)
     draw.text((s(tx0 + 13), s(ty0 + 68)), "  --out ./m1", fill=C_TERM_ACC, font=f_term_cmd)
@@ -241,32 +241,32 @@ def main() -> None:
         cy0 + 388,
         "Stateless Blueprint",
         [
-            "Routes prompt → architecture:",
-            "• Pure LayerNorm (0 BatchNorm)",
+            "Routes prompt + --size → tier:",
+            "• micro (≤2K) & mini (8K–21K tok)",
             "• LAPE [L, 512] + 3D pos (l, r, c)",
         ],
         accent=C_INK2,
         bg=C_SUBCARD,
-        tag="LAPE ≤2048",
+        tag="LAPE ≤21K",
     )
 
     # 10 Model Slots pill grid
     gx0, gy0, gx1, gy1 = c1_x0 + 16, cy0 + 404, c1_x1 - 16, cy1 - 16
     draw.rounded_rectangle((s(gx0), s(gy0), s(gx1), s(gy1)), radius=s(9), fill=C_SUBCARD, outline=C_LINE, width=s(1.4))
     f_sh = load_font(11.5, bold=True, mono=True)
-    draw.text((s(gx0 + 12), s(gy0 + 10)), "10 STOCKED MODEL SLOTS (11 BLUEPRINTS)", fill=C_MUTED, font=f_sh)
+    draw.text((s(gx0 + 12), s(gy0 + 10)), "11 SLOTS · 16 BLUEPRINTS (MICRO + MINI)", fill=C_MUTED, font=f_sh)
 
     slots_grid = [
-        ("vision (ViT/CNX)", C_BLUE),
+        ("vision (CNX/ViT6)", C_BLUE),
         ("embed (MiniCLIP)", C_TEAL),
         ("audio (16kHz)", C_PURPLE),
-        ("diffusion (UNet32)", C_TERRA),
+        ("diffusion (32/64)", C_TERRA),
         ("text (raw NLP)", C_SAGE),
-        ("tiny_lm (CharGPT)", C_SAGE),
+        ("tiny_lm (2L / 4L)", C_SAGE),
         ("timeseries (4-ch)", C_BLUE),
-        ("lora (Qwen3-1.7B)", "#b54f7a"),
-        ("tabular (UCI/24f)", "#a8822a"),
-        ("rl (LunarLander)", C_TERRA),
+        ("lora (Qwen 1.7/8B)", "#b54f7a"),
+        ("tabular & rl", "#a8822a"),
+        ("fusion (2..5-mod)", C_BEACON),
     ]
     f_chip = load_font(11, bold=True, mono=True)
     col_w = (gx1 - gx0 - 30) / 2
@@ -297,7 +297,7 @@ def main() -> None:
     )
 
     f_sub2 = load_font(11.5, bold=True, mono=True)
-    draw.text((s(c2_x0 + 18), s(cy0 + 56)), "ONE UNIFIED CHECKPOINT (ninachaubal/mvm-theta3b-v0.3)", fill=C_BLUE, font=f_sub2)
+    draw.text((s(c2_x0 + 18), s(cy0 + 56)), "ONE UNIFIED CHECKPOINT (ninachaubal/mvm-theta3b-v0.4)", fill=C_BLUE, font=f_sub2)
     f_desc2 = load_font(12, bold=False)
     draw.text(
         (s(c2_x0 + 18), s(cy0 + 75)),
@@ -362,8 +362,8 @@ def main() -> None:
     f_mm = load_font(12, bold=True, mono=True)
     f_ms = load_font(12, bold=False)
     draw.text((s(mx0 + 16), s(my0 + 14)), "Synthesized Theta Latents  z = [z_body ∥ z_head]", fill=C_INK, font=f_mt)
-    draw.text((s(mx0 + 16), s(my0 + 40)), "Shape: [L ≤ 2,048, 128]  ·  Norm ≈ √128 (11.3)", fill=C_BLUE, font=f_mm)
-    draw.text((s(mx0 + 16), s(my0 + 64)), "Assembled in < 0.2s on GPU with zero target training data", fill=C_MUTED, font=f_ms)
+    draw.text((s(mx0 + 16), s(my0 + 40)), "Shape: [L ≤ 21,312, 128]  ·  Norm ≈ √128 (11.3)", fill=C_BLUE, font=f_mm)
+    draw.text((s(mx0 + 16), s(my0 + 64)), "O(1) subspace flow (< 0.1s) + stretched Log-N QK window", fill=C_MUTED, font=f_ms)
 
     # =========================================================================
     # STAGE 03: FROZEN THETA-3B AUTOENCODER (x: 890 -> 1210)
@@ -383,11 +383,11 @@ def main() -> None:
         cy0 + 258,
         "Theta-3B Weight Decoder",
         [
-            "Conditioned on LAPE + 3D token pos:",
-            "• Decodes [L, 128] → 256-weight rows",
-            "• Packed width ≤ 2 slicing fits full",
-            "  28-layer Qwen3-1.7B LoRA in 1,568",
-            "  tokens (0% row-padding waste)",
+            "Conditioned on LAPE + (row, col) pos:",
+            "• Native ≤2K & stretched 8K–21K windows",
+            "  (zero-training Log-N QK scaling)",
+            "• Packed width ≤ 2 fits full 28-layer",
+            "  Attn+MLP Qwen3 LoRAs (2.2M–5.5M)",
             "• Unpacks exact PyTorch state_dict ŵ",
         ],
         accent=C_TERRA,
@@ -415,7 +415,7 @@ def main() -> None:
         [
             "Label-free weight-space audit:",
             "• 2D matrix round-trip R² ≥ 0.65",
-            "  (v0.3 held-out R²: 0.917 – 0.990)",
+            "  (micro & mini R²: 0.917 – 0.990)",
             "• Latent shell norm ≥ 7.5 (≈ √128)",
             "• Pooled 128-d model fingerprint:",
             "  – 50,000-model HF atlas k-NN",

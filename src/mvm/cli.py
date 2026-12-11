@@ -38,6 +38,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verify an existing vended model directory in Theta-3B's latent space and exit.",
     )
     parser.add_argument(
+        "--list-menu",
+        action="store_true",
+        help="Print the full Micro (<1M) + Mini (2M-5.5M) blueprint menu and exit.",
+    )
+    parser.add_argument(
+        "--size",
+        type=str,
+        default="auto",
+        choices=["auto", "micro", "mini", "compact"],
+        help="Capacity tier on the micro (<1M) -> mini (1M-25M) [-> small -> base -> large] scale ladder (default: auto).",
+    )
+    parser.add_argument(
         "--slot",
         type=str,
         default="auto",
@@ -149,6 +161,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.list_menu:
+        from .blueprints import format_menu_table
+
+        print(format_menu_table())
+        return 0
+
     if args.verify_dir is not None:
         from .engine import verify_model_directory
 
@@ -180,6 +198,7 @@ def main(argv: list[str] | None = None) -> int:
         prompt=prompt_text,
         out_dir=args.out,
         slot=args.slot,
+        size=args.size,
         blueprint_name=args.blueprint,
         num_outputs=args.num_outputs,
         labels=labels,
