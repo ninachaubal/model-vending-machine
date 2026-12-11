@@ -8,6 +8,66 @@ import torch
 import torch.nn as nn
 
 
+def _gemma4_31b_layer_projs(l_idx: int) -> dict[str, tuple[str, int, int]]:
+    h = 5376
+    inter = 21504
+    # Every 6th layer (5, 11, ..., 59) is global full_attention with attention_k_eq_v=True (head_dim=512, q=32h, k=4h, no v_proj)
+    if l_idx % 6 == 5:
+        return {
+            "q_proj": ("self_attn", h, 16384),
+            "k_proj": ("self_attn", h, 2048),
+            "o_proj": ("self_attn", 16384, h),
+            "gate_proj": ("mlp", h, inter),
+            "up_proj": ("mlp", h, inter),
+            "down_proj": ("mlp", inter, h),
+        }
+    return {
+        "q_proj": ("self_attn", h, 8192),
+        "k_proj": ("self_attn", h, 4096),
+        "v_proj": ("self_attn", h, 4096),
+        "o_proj": ("self_attn", 8192, h),
+        "gate_proj": ("mlp", h, inter),
+        "up_proj": ("mlp", h, inter),
+        "down_proj": ("mlp", inter, h),
+    }
+
+
+def _inkling2_mini_layer_projs(_l_idx: int) -> dict[str, tuple[str, int, int]]:
+    h = 2304
+    return {
+        "wq_du": ("attn", h, 3072),
+        "wk_dv": ("attn", h, 1024),
+        "wv_dv": ("attn", h, 1024),
+        "wo_ud": ("attn", 3072, h),
+        "gate_attn": ("attn", h, 3072),
+        "wr_du": ("attn", h, 384),
+    }
+
+
+def _qwen4_35b_a3b_layer_projs(l_idx: int) -> dict[str, tuple[str, int, int]]:
+    h = 2048
+    shared_inter = 512
+    # Every 4th layer (3, 7, ..., 39) is QSA gated full_attention; the other 30 layers are Gated-DeltaNet linear_attention
+    if l_idx % 4 == 3:
+        return {
+            "q_proj": ("self_attn", h, 8192),
+            "k_proj": ("self_attn", h, 512),
+            "v_proj": ("self_attn", h, 512),
+            "o_proj": ("self_attn", 4096, h),
+            "gate_proj": ("mlp.shared_expert", h, shared_inter),
+            "up_proj": ("mlp.shared_expert", h, shared_inter),
+            "down_proj": ("mlp.shared_expert", shared_inter, h),
+        }
+    return {
+        "in_proj_qkv": ("linear_attn", h, 8192),
+        "in_proj_z": ("linear_attn", h, 4096),
+        "out_proj": ("linear_attn", 4096, h),
+        "gate_proj": ("mlp.shared_expert", h, shared_inter),
+        "up_proj": ("mlp.shared_expert", h, shared_inter),
+        "down_proj": ("mlp.shared_expert", shared_inter, h),
+    }
+
+
 QWEN3_LORA_SPECS: dict[str, dict[str, Any]] = {
     "Qwen/Qwen3-0.6B": {
         "num_layers": 28,
@@ -19,6 +79,7 @@ QWEN3_LORA_SPECS: dict[str, dict[str, Any]] = {
         "v_out": 1024,
         "rank": 2,
         "lora_alpha": 8.0,
+        "peft_layer_prefix": "base_model.model.model.layers",
     },
     "Qwen/Qwen3-1.7B": {
         "num_layers": 28,
@@ -30,6 +91,7 @@ QWEN3_LORA_SPECS: dict[str, dict[str, Any]] = {
         "v_out": 1024,
         "rank": 2,
         "lora_alpha": 8.0,
+        "peft_layer_prefix": "base_model.model.model.layers",
     },
     "Qwen/Qwen3-4B": {
         "num_layers": 36,
@@ -41,6 +103,7 @@ QWEN3_LORA_SPECS: dict[str, dict[str, Any]] = {
         "v_out": 1024,
         "rank": 2,
         "lora_alpha": 8.0,
+        "peft_layer_prefix": "base_model.model.model.layers",
     },
     "Qwen/Qwen3-8B": {
         "num_layers": 36,
@@ -52,11 +115,73 @@ QWEN3_LORA_SPECS: dict[str, dict[str, Any]] = {
         "v_out": 1024,
         "rank": 2,
         "lora_alpha": 8.0,
+        "peft_layer_prefix": "base_model.model.model.layers",
+    },
+    "google/gemma-4-31B-it": {
+        "num_layers": 60,
+        "layer_stride": 1,
+        "hidden_size": 5376,
+        "intermediate_size": 21504,
+        "rank": 2,
+        "lora_alpha": 8.0,
+        "peft_layer_prefix": "base_model.model.model.language_model.layers",
+        "layer_proj_fn": _gemma4_31b_layer_projs,
+        "k_eq_v_fallback": True,
+    },
+    "thinkingmachines/Inkling-2-Mini": {
+        "num_layers": 24,
+        "layer_stride": 1,
+        "hidden_size": 2304,
+        "intermediate_size": 1152,
+        "rank": 2,
+        "lora_alpha": 8.0,
+        "peft_layer_prefix": "base_model.model.model.llm.layers",
+        "layer_proj_fn": _inkling2_mini_layer_projs,
+    },
+    "Qwen/Qwen4-35B-A3B": {
+        "num_layers": 40,
+        "layer_stride": 1,
+        "hidden_size": 2048,
+        "intermediate_size": 512,
+        "rank": 2,
+        "lora_alpha": 8.0,
+        "peft_layer_prefix": "base_model.model.model.language_model.layers",
+        "layer_proj_fn": _qwen4_35b_a3b_layer_projs,
+        "skip_missing_layer_projs": True,
     },
 }
 
+LORA_MODEL_SPECS = QWEN3_LORA_SPECS
+
 COMPACT_LORA_MODULES: tuple[str, ...] = ("q_proj", "v_proj")
+ATTN_ALL_LORA_MODULES: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
 FULL_LORA_MODULES: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+INKLING2_QV_LORA_MODULES: tuple[str, ...] = ("wq_du", "wv_dv")
+INKLING2_ATTN_LORA_MODULES: tuple[str, ...] = (
+    "wq_du",
+    "wk_dv",
+    "wv_dv",
+    "wo_ud",
+    "gate_attn",
+)
+QWEN4_ATTN_LORA_MODULES: tuple[str, ...] = (
+    "in_proj_qkv",
+    "out_proj",
+    "q_proj",
+    "v_proj",
+)
+QWEN4_HYBRID_LORA_MODULES: tuple[str, ...] = (
+    "in_proj_qkv",
+    "in_proj_z",
+    "out_proj",
     "q_proj",
     "k_proj",
     "v_proj",
@@ -69,11 +194,27 @@ XL_LORA_MODULES = FULL_LORA_MODULES
 _MLP_PROJS: frozenset[str] = frozenset({"gate_proj", "up_proj", "down_proj"})
 
 
+def _default_layer_projs(spec: dict[str, Any]) -> dict[str, tuple[str, int, int]]:
+    h = int(spec["hidden_size"])
+    inter = int(spec["intermediate_size"])
+    q_out = int(spec["q_out"])
+    kv_out = int(spec["kv_out"])
+    return {
+        "q_proj": ("self_attn", h, q_out),
+        "k_proj": ("self_attn", h, kv_out),
+        "v_proj": ("self_attn", h, kv_out),
+        "o_proj": ("self_attn", q_out, h),
+        "gate_proj": ("mlp", h, inter),
+        "up_proj": ("mlp", h, inter),
+        "down_proj": ("mlp", inter, h),
+    }
+
+
 class QwenLoRACartridge(nn.Module):
-    """Standalone PEFT-compatible LoRA parameter container for Qwen3 models (compact & XL tiers).
+    """Standalone PEFT-compatible LoRA parameter container for Qwen3, Gemma-4, and Inkling-2 models.
 
     Keys follow standard Hugging Face PEFT naming:
-      `base_model.model.model.layers.{l}.{self_attn|mlp}.{proj}.lora_{A|B}.weight`
+      `<peft_layer_prefix>.{l}.{submod}.{proj}.lora_{A|B}.weight`
     so the vended `model.safetensors` + `adapter_config.json` is directly PEFT-compatible.
     """
 
@@ -87,9 +228,9 @@ class QwenLoRACartridge(nn.Module):
         lora_alpha: float | None = None,
     ) -> None:
         super().__init__()
-        if base_model_id not in QWEN3_LORA_SPECS:
+        if base_model_id not in LORA_MODEL_SPECS:
             raise ValueError(f"Unsupported base_model_id {base_model_id!r}")
-        spec = QWEN3_LORA_SPECS[base_model_id]
+        spec = LORA_MODEL_SPECS[base_model_id]
         self.base_model_id = base_model_id
         self.rank = int(rank if rank is not None else spec["rank"])
         self.lora_alpha = float(lora_alpha if lora_alpha is not None else spec["lora_alpha"])
@@ -97,43 +238,64 @@ class QwenLoRACartridge(nn.Module):
         stride = int(layer_stride if layer_stride is not None else spec["layer_stride"])
         self.target_layers = list(range(0, int(spec["num_layers"]), stride))
         self.target_modules = tuple(target_modules)
-
-        h = int(spec["hidden_size"])
-        inter = int(spec["intermediate_size"])
-        q_out = int(spec["q_out"])
-        kv_out = int(spec["kv_out"])
+        self.peft_layer_prefix = str(
+            spec.get("peft_layer_prefix", "base_model.model.model.layers")
+        )
+        layer_proj_fn = spec.get("layer_proj_fn")
+        k_eq_v_fallback = bool(spec.get("k_eq_v_fallback", False))
+        skip_missing_layer_projs = bool(spec.get("skip_missing_layer_projs", False))
         r = self.rank
-
-        proj_dims: dict[str, tuple[str, int, int]] = {
-            "q_proj": ("self_attn", h, q_out),
-            "k_proj": ("self_attn", h, kv_out),
-            "v_proj": ("self_attn", h, kv_out),
-            "o_proj": ("self_attn", q_out, h),
-            "gate_proj": ("mlp", h, inter),
-            "up_proj": ("mlp", h, inter),
-            "down_proj": ("mlp", inter, h),
-        }
 
         self._params = nn.ParameterDict()
         self._key_to_peft: dict[str, str] = {}
         self._peft_to_key: dict[str, str] = {}
+        self._layer_projs: list[tuple[int, str, str, str, str]] = []
+        used_modules: list[str] = []
+
         for l_idx in self.target_layers:
-            for proj_name in self.target_modules:
-                if proj_name not in proj_dims:
-                    raise ValueError(f"Unsupported Qwen3 LoRA projection {proj_name!r}")
-                submod, d_in, d_out = proj_dims[proj_name]
+            proj_dims = (
+                layer_proj_fn(l_idx)
+                if layer_proj_fn is not None
+                else _default_layer_projs(spec)
+            )
+            seen_in_layer: set[str] = set()
+            for req_proj in self.target_modules:
+                actual_proj = req_proj
+                if actual_proj not in proj_dims:
+                    if (
+                        k_eq_v_fallback
+                        and actual_proj == "v_proj"
+                        and "k_proj" in proj_dims
+                    ):
+                        actual_proj = "k_proj"
+                    elif skip_missing_layer_projs:
+                        continue
+                    else:
+                        raise ValueError(
+                            f"Unsupported LoRA projection {req_proj!r} on {base_model_id} layer {l_idx}"
+                        )
+                if actual_proj in seen_in_layer:
+                    continue
+                seen_in_layer.add(actual_proj)
+                if actual_proj not in used_modules:
+                    used_modules.append(actual_proj)
+
+                submod, d_in, d_out = proj_dims[actual_proj]
                 a = nn.Parameter(torch.randn(r, d_in) * 0.02)
                 b = nn.Parameter(torch.zeros(d_out, r))
-                k_a = f"L{l_idx}__{proj_name}__lora_A"
-                k_b = f"L{l_idx}__{proj_name}__lora_B"
-                peft_a = f"base_model.model.model.layers.{l_idx}.{submod}.{proj_name}.lora_A.weight"
-                peft_b = f"base_model.model.model.layers.{l_idx}.{submod}.{proj_name}.lora_B.weight"
+                k_a = f"L{l_idx}__{actual_proj}__lora_A"
+                k_b = f"L{l_idx}__{actual_proj}__lora_B"
+                peft_a = f"{self.peft_layer_prefix}.{l_idx}.{submod}.{actual_proj}.lora_A.weight"
+                peft_b = f"{self.peft_layer_prefix}.{l_idx}.{submod}.{actual_proj}.lora_B.weight"
                 self._params[k_a] = a
                 self._params[k_b] = b
                 self._key_to_peft[k_a] = peft_a
                 self._key_to_peft[k_b] = peft_b
                 self._peft_to_key[peft_a] = k_a
                 self._peft_to_key[peft_b] = k_b
+                self._layer_projs.append((l_idx, submod, actual_proj, k_a, k_b))
+
+        self.effective_target_modules = tuple(used_modules)
 
     def state_dict(self, *args: Any, **kwargs: Any) -> dict[str, torch.Tensor]:
         raw = super().state_dict(*args, **kwargs)
@@ -161,9 +323,12 @@ class QwenLoRACartridge(nn.Module):
             "lora_dropout": 0.0,
             "bias": "none",
             "task_type": "CAUSAL_LM",
-            "target_modules": list(self.target_modules),
+            "target_modules": list(self.effective_target_modules),
             "layers_to_transform": self.target_layers,
         }
+
+
+CausalLMLoRACartridge = QwenLoRACartridge
 
 
 @torch.no_grad()
@@ -230,22 +395,62 @@ class _LoRALinearHook:
         return output + (delta * self.scaling).to(output.dtype)
 
 
+def _resolve_causal_lm_layers(base_lm: nn.Module) -> Any:
+    if hasattr(base_lm, "model"):
+        inner = base_lm.model
+        if hasattr(inner, "language_model") and hasattr(inner.language_model, "layers"):
+            return inner.language_model.layers
+        if hasattr(inner, "llm") and hasattr(inner.llm, "layers"):
+            return inner.llm.layers
+        if hasattr(inner, "layers"):
+            return inner.layers
+    if hasattr(base_lm, "language_model") and hasattr(base_lm.language_model, "layers"):
+        return base_lm.language_model.layers
+    if hasattr(base_lm, "llm") and hasattr(base_lm.llm, "layers"):
+        return base_lm.llm.layers
+    if hasattr(base_lm, "layers"):
+        return base_lm.layers
+    raise AttributeError(f"Cannot locate transformer layers on {type(base_lm).__name__}")
+
+
+_INKLING2_HF_SUBPATHS: dict[str, str] = {
+    "wq_du": "self_attn.q_proj.linear",
+    "wk_dv": "self_attn.k_proj.linear",
+    "wv_dv": "self_attn.v_proj.linear",
+    "wo_ud": "self_attn.o_proj.linear",
+    "gate_attn": "self_attn.o_proj.gate_proj",
+    "wr_du": "self_attn.relative_position_bias.linear",
+}
+
+
+def _get_dotted_attr(obj: Any, dotted: str) -> Any:
+    cur = obj
+    for part in dotted.split("."):
+        cur = getattr(cur, part)
+    return cur
+
+
 def attach_lora_to_causal_lm(
     base_lm: nn.Module,
     cartridge: QwenLoRACartridge,
 ) -> list[torch.utils.hooks.RemovableHandle]:
-    """Attach a QwenLoRACartridge live to a frozen Hugging Face Qwen3ForCausalLM via forward hooks."""
+    """Attach a LoRA cartridge live to a frozen Qwen3, Gemma-4, or Inkling-2 model via forward hooks."""
     handles: list[torch.utils.hooks.RemovableHandle] = []
-    layers = base_lm.model.layers
-    for l_idx in cartridge.target_layers:
+    layers = _resolve_causal_lm_layers(base_lm)
+    for l_idx, submod, proj_name, ka, kb in cartridge._layer_projs:
         blk = layers[l_idx]
-        for proj_name in cartridge.target_modules:
-            ka = f"L{l_idx}__{proj_name}__lora_A"
-            kb = f"L{l_idx}__{proj_name}__lora_B"
-            parent = blk.mlp if proj_name in _MLP_PROJS else blk.self_attn
-            proj_mod = getattr(parent, proj_name)
-            hook = _LoRALinearHook(cartridge._params[ka], cartridge._params[kb], cartridge.scaling)
-            handles.append(proj_mod.register_forward_hook(hook))
+        proj_mod = None
+        try:
+            proj_mod = _get_dotted_attr(blk, f"{submod}.{proj_name}")
+        except AttributeError:
+            if proj_name in _INKLING2_HF_SUBPATHS:
+                proj_mod = _get_dotted_attr(blk, _INKLING2_HF_SUBPATHS[proj_name])
+        if proj_mod is None:
+            raise AttributeError(
+                f"Layer {l_idx} ({type(blk).__name__}) has no {submod}.{proj_name}"
+            )
+        hook = _LoRALinearHook(cartridge._params[ka], cartridge._params[kb], cartridge.scaling)
+        handles.append(proj_mod.register_forward_hook(hook))
     return handles
 
 

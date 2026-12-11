@@ -4,7 +4,7 @@
 
 ![Model Vending Machine (mvm) Architecture](assets/mvm_architecture.png)
 
-Give `mvm` a natural-language prompt (as a string or from a file), and **one unified Dual-Manifold `LapeFlowTransformer` checkpoint** (`mvm-theta3b-v0.4`, backward-compatible with [`ninachaubal/mvm-theta3b-v0.3`](https://huggingface.co/ninachaubal/mvm-theta3b-v0.3)) synthesizes functional model weights across **11 model slots, 20 registered blueprints (`15` stocked in the unified checkpoint + `multimodal_fusion` + `Qwen3-0.6B/8B` LoRA shells), and two parameter tiers** — **`micro` (`< 1M` params, `≤ 2,048` native Theta tokens)** and **`mini` (`2.18M – 5.46M` params, `8,512 – 21,312` stretched Theta tokens)** — spanning classifiers (`K=2..N`), 2..5-tower multimodal fusion cartridges, closed-loop RL policies, cross-modal MiniCLIP embedding models, `32×32` & `64×64` RGB diffusion/flow image generators, 2-layer & 4-layer causal Character-GPT micro-LMs, and 28..36-layer `Qwen3` PEFT LoRA cartridges (including full 7-module `Attn + SwiGLU MLP` adapters) directly in Theta's 128-d continuous latent space with **zero target-data gradient steps ($K=0$)**. Every output folder automatically includes a static **50,000-model Theta latent-space map (`theta_atlas.png`)** marking where the synthesized model landed.
+Give `mvm` a natural-language prompt (as a string or from a file), and **one unified Dual-Manifold `LapeFlowTransformer` checkpoint** (`mvm-theta3b-v0.4`, backward-compatible with [`ninachaubal/mvm-theta3b-v0.3`](https://huggingface.co/ninachaubal/mvm-theta3b-v0.3)) synthesizes functional model weights across **11 model slots, 26 registered blueprints (`18` stocked in the unified `812`-model checkpoint + `multimodal_fusion` + additional LoRA shells), and two parameter tiers** — **`micro` (`< 1M` params, `≤ 2,048` native Theta tokens)** and **`mini` (`1.09M – 5.63M` params, `4,272 – 21,980` stretched Theta tokens)** — spanning **`26.4B – 35B` open-weights LLM PEFT LoRA cartridges** (`Qwen4-35B-A3B`, `Gemma-4-31B-it`, `Inkling-2-Mini`, and `Qwen3-1.7B`), classifiers (`K=2..N`), 2..5-tower multimodal fusion cartridges, closed-loop RL policies, cross-modal MiniCLIP embedding models, `32×32` & `64×64` RGB diffusion/flow image generators, and 2-layer & 4-layer causal Character-GPT micro-LMs directly in Theta's 128-d continuous latent space with **zero target-data gradient steps ($K=0$)**. Every output folder automatically includes a static **50,000-model Theta latent-space map (`theta_atlas.png`)** marking where the synthesized model landed.
 
 > **Scale Ladder:** `--size` and blueprint names are calibrated onto an open-weights roadmap toward `1B–30B` small LLMs:  
 > **`micro` (`< 1M`, native `≤ 2K` tok)** $\to$ **`mini` (`1M – 25M`, single stretched `8K–24K` tok)** $\to$ *roadmap:* `small` (`25M – 300M`, block-aligned multi-window) $\to$ `base` (`300M – 3B`, `Inkling-Mini` / `Gemma-2B` class) $\to$ `large` (`3B – 30B`, `Gemma` class).
@@ -38,24 +38,29 @@ See [JOURNAL.md](JOURNAL.md) for chronological experiments, diagnostic findings,
 ## CLI Usage
 
 ```bash
-# 0. Inspect the full Dual-Tier (micro <1M + mini 2.18M–5.46M) blueprint menu:
+# 0. Inspect the full Dual-Tier (micro <1M + mini 1.09M–5.63M) blueprint menu:
 .venv/bin/mvm --list-menu
 
-# 1. Multi-Million Mini-Tier Cartridges (--size mini, 8.5K–16.3K stretched Theta tokens):
+# 1. 26.4B–35B Open-Weights LLM PEFT LoRA Cartridges (Qwen4-35B-A3B, Gemma-4-31B-it, 48-pass Inkling-2-Mini):
+.venv/bin/mvm --prompt "Qwen4-35B-A3B PEFT LoRA adapter cartridge emitting XML packet tags in warm island aloha style" --out ./runs/m-qwen4-35b-lora
+.venv/bin/mvm --prompt "Gemma-4-31B PEFT LoRA adapter cartridge emitting strict JSON card objects in pirate high-seas ahoy style" --out ./runs/m-gemma4-31b-lora
+.venv/bin/mvm --prompt "Inkling-2-Mini PEFT LoRA adapter cartridge emitting key-value badge lines in concise academic scholar style" --out ./runs/m-inkling2-lora
+
+# 2. Multi-Million Mini-Tier Cartridges (--size mini, 8.5K–16.3K stretched Theta tokens):
 .venv/bin/mvm --size mini --prompt "Full-module Qwen3-1.7B PEFT LoRA adapter cartridge emitting XML packet tags in warm island aloha style" --out ./runs/m-lora-mini
 .venv/bin/mvm --size mini --prompt "Binary 6-layer ViT 64x64 vision classifier: distinguish sneaker from dress" --out ./runs/m-vit6l
 .venv/bin/mvm --size mini --prompt "64x64 RGB image diffusion generator for royal purple bag" --out ./runs/m-diffusion64
 .venv/bin/mvm --size mini --prompt "4-layer Char-GPT language model generating SQL SELECT query statements for island crew roster records" --out ./runs/m-chargpt4l
 .venv/bin/mvm --size mini --prompt "Multimodal 6-layer ViT 64x64 vision, 16kHz audio, and text NLP classifier: cat, dog, helicopter" --out ./runs/m-fusion-mini
 
-# 2. Micro-Tier Generative, Embedding, LoRA & Multimodal Fusion Cartridges (<= 2,048 native Theta tokens):
+# 3. Micro-Tier Generative, Embedding, LoRA & Multimodal Fusion Cartridges (<= 2,048 native Theta tokens):
 .venv/bin/mvm --prompt "Cross-modal 64-d MiniCLIP image-text embedding model for marine vessels and botanical flora" --out ./runs/m-embed
 .venv/bin/mvm --prompt "32x32 RGB image diffusion generator for ivory white t-shirt" --out ./runs/m-diffusion32
 .venv/bin/mvm --prompt "Tiny Char-GPT language model generating SQL SELECT query statements for island crew roster records" --out ./runs/m-chargpt2l
 .venv/bin/mvm --prompt "Qwen3-1.7B PEFT LoRA adapter cartridge emitting strict JSON card objects in pirate high-seas ahoy style" --out ./runs/m-lora
 .venv/bin/mvm --prompt "Multimodal 32x32 vision, 16kHz audio, and text NLP classifier: cat, dog, helicopter" --out ./runs/m-fusion
 
-# 3. Classifiers & Closed-Loop RL Control (Vision ConvNeXt-Pico / Mini-ViT, Audio, Text, Time-Series, Tabular, LunarLander):
+# 4. Classifiers & Closed-Loop RL Control (Vision ConvNeXt-Pico / Mini-ViT, Audio, Text, Time-Series, Tabular, LunarLander):
 .venv/bin/mvm --prompt "5-class 32x32 vision classifier: rocket, tiger, sunflower, whale, skyscraper" --out ./runs/m-vision-5way
 .venv/bin/mvm --prompt "Binary 16kHz audio classifier: distinguish spoken digit three from spoken digit eight" --out ./runs/m-audio
 .venv/bin/mvm --prompt "4-class text NLP classifier: joy, anger, sadness, fear" --out ./runs/m-text
@@ -73,9 +78,21 @@ Each output directory contains:
 - `verification.json` — Theta-3B latent verification report (`on_theta_manifold`, `roundtrip_global_r2`, `roundtrip_matrix_r2`, 128-d `pooled_embedding`, 50k Hugging Face atlas neighborhood, and blueprint-lineage cosine similarity)
 - Companion family artifacts: `samples_preview.png` (`32×32` or `64×64` for `diffusion`), `adapter_config.json` + `adapter_model.safetensors` (for `lora`), and `sample_generation` (for `tiny_lm`)
 
+## v0.4 `26.4B – 35B` Open-Weights LLM Zero-Shot PEFT LoRA Cartridges ($K=0$ Gradient Steps)
+
+Because a PEFT LoRA cartridge stores only low-rank residual factors $(A, B)$, a single stretched `Theta-3B` context window (`4,272 – 11,280` tokens) holds complete all-layer adapters for **`26.4B – 35B` open-weights LLMs**. Trained **one unified 18-blueprint / 812-model `LapeFlowTransformer`** (`570` `micro` + `182` `mini` + `60` SVD-aligned `26.4B–35B` LoRA specialists, `9,000` batch-64 steps in `654s`, final flow loss `0.167`) and evaluated **12 held-out compositional `(format, persona)` cartridges** strictly zero-shot ($K=0$) via live forward hooks on the three frozen `26.4B – 35B` base models:
+
+| Frozen Base LLM (`26.4B – 35B`) | Architecture & Adapted Modules | Blueprint (`mini`) | LoRA Params / Theta Tok | Unadapted Base NLL (`fmt`) | **`mvm` Zero-Shot ($K=0$) NLL** | **Strict Format Hit ($K=0$)** | Stretched Manifold $R^2$ |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **`google/gemma-4-31B-it`** (`31B` dense) | 60L sliding (`q/v`) + `attention_k_eq_v` global (`q/k`) | `lora_gemma4_31b` | `2.89M` / `11,280` | `13.16` (`0.0%`) | **`1.06 NLL` (`12.40×` better, down to `0.73`)** | **`91.7%`** *(`100%` JSON & KV, `83.3%` XML & YAML)* | **0.937** |
+| **`thinkingmachines/Inkling-2-Mini`** (`26.4B` / `5.4B` act) | 24L × 2-loop (`48` passes) MoE + gated attn (`wq,wk,wv,wo,gate`) | `lora_inkling2_mini` | `1.09M` / `4,272` | `4.53` (`0.0%`) | **`0.55 NLL` (`8.18×` better, down to `0.25`)** | **`33.3%`** *(`66.7%` XML & YAML)* | **0.934** |
+| **`Qwen/Qwen4-35B-A3B`** (`35B` / `3B` act) | 40L hybrid Gated-DeltaNet (`30L`) + QSA (`10L`) + `shared_expert` + PLE | `lora_qwen4_35b_a3b` | `2.40M` / `9,360` | `4.23` (`0.0%`) | **`0.79 NLL` (`5.36×` better, down to `0.51`)** | **`50.0%`** *(`100%` strict XML & JSON)* | **0.924** |
+
+**12/12 held-out `26.4B – 35B` LoRA cartridges** passed `ThetaVerifier` manifold checks (`R² = 0.905 – 0.949`). Full per-pair metrics and greedy generations are in [zero_shot_report_v4_26b_35b_loras.json](benchmarks/zero_shot_report_v4_26b_35b_loras.json).
+
 ## v0.4 Multi-Million `mini` Tier Results (Stretched `8.5K – 16.3K` Theta Windows, $K=0$ Gradient Steps)
 
-Trained **one unified 15-blueprint Dual-Manifold `LapeFlowTransformer`** (`752` Theta-3B-encoded specialists: `570` `micro` + `182` gauge-locked `mini` models, `7,200` batch-64 steps in `522s`, final loss `0.191`) and evaluated strictly zero-shot ($K=0$) on frozen stretched-window `Theta-3B`:
+Evaluated strictly zero-shot ($K=0$) across `182` gauge-locked multi-million `mini` specialists stocked alongside `570` `micro` and `60` `26.4B–35B` LoRA models in `mvm-theta3b-v0.4` on frozen stretched-window `Theta-3B`:
 
 | Family | `mini` Blueprint (`2.18M – 4.08M`) | Theta Tokens | Held-Out Zero-Shot Metric ($K=0$) | `micro` (`< 402K`) | **`mini` (`2.18M – 4.08M`)** | Stretched Manifold $R^2$ |
 | --- | --- | ---: | --- | ---: | ---: | ---: |
@@ -109,11 +126,11 @@ Full 52-task breakdown is in [zero_shot_report_v3.json](benchmarks/zero_shot_rep
 1. **Native & Stretched-Window Weight-Space Autoencoder (`Theta-3B`):**
    - `Theta-3B` is a bidirectional Set Transformer with **zero 1D sequence-index position tables** — every 256-weight token is positioned solely by its intrinsic matrix `(row, col)` sinusoids + `LAPE(tensor_name, shape)` + `QK-RMSNorm(128)`.
    - Applying zero-training **Log-$N$ QK softmax compensation** ($\sqrt{\ln T / \ln 2048}$ in `ThetaBridge`) stretches frozen `Theta-3B` from its native `2,048` window up to `32,768+` tokens (`54,565` tokens / `11.58M` params probed at `94.7%` functional retention).
-   - Packed `width <= 2` flattening fits rank-2 LoRA adapters across all 28–36 layers of `Qwen3-1.7B` (`2.18M` full `Attn+SwiGLU MLP` params in `8,512` tokens) and `Qwen3-8B` (`5.46M` full params in `21,312` tokens) with 0% row-padding waste.
+   - Packed `width <= 2` flattening fits rank-2 LoRA adapters across all layers of `Qwen3-1.7B` (`2.18M` full `Attn+SwiGLU MLP` params in `8,512` tokens), `Inkling-2-Mini` (`26.4B` / `48` passes, `1.09M` params in `4,272` tokens), `Qwen4-35B-A3B` (`35B` hybrid DeltaNet+QSA+MoE, `2.40M` params in `9,360` tokens), and `Gemma-4-31B-it` (`31B` 60-layer dense, `2.89M` params in `11,280` tokens; `5.63M` full-attn shell in `21,980` tokens) with 0% row-padding waste.
 2. **Dual-Manifold Latent Generator (`LapeFlowTransformer` v0.4):**
-   - **Orthonormal Blueprint Eigen-Subspace Flow (`SubspaceModeFlowNet`):** Projects fixed-topology body tokens onto each blueprint's gauge-locked SVD eigen-weight basis ($R_b \le 48$, compressed lossless-equivalent in symmetric per-row `int8` + `fp32` row scale at `> 0.9999` cosine), keeping 32-step flow ODE synthesis $O(1)$ (`< 50 ms`) regardless of whether the target net has `139` tokens or `21,312` tokens.
+   - **Orthonormal Blueprint Eigen-Subspace Flow (`SubspaceModeFlowNet`):** Projects fixed-topology body tokens onto each blueprint's gauge-locked SVD eigen-weight basis ($R_b \le 48$, compressed lossless-equivalent in symmetric per-row `int8` + `fp32` row scale at `> 0.9999` cosine), keeping 32-step flow ODE synthesis $O(1)$ (`< 50 ms`) regardless of whether the target net has `139` tokens or `21,980` tokens.
    - **Arbitrary-$K$ Per-Row Semantic Head DiT (`DiTFlowBlock`):** Generates variable-arity `classifier.{weight,bias}` rows conditioned on `BAAI/bge-small-en-v1.5` label and prompt tokens, enabling zero-shot synthesis at unseen output arities (`K=5+`) with symmetric polarity.
-3. **16 Stateless-LayerNorm Blueprints across 11 Slots (`micro` + `mini` + `multimodal_fusion`):** Zero BatchNorm running-statistic buffers (avoiding Theta §5.2 zero-shot activation collapse), plus `MultiModalFusionCartridge` decoding 2..5 modality towers in isolated clean Theta windows to avoid cross-tower self-attention crosstalk.
+3. **26 Stateless-LayerNorm Blueprints across 11 Slots (`18` Stocked + `multimodal_fusion` + Extended LoRA Shells):** Zero BatchNorm running-statistic buffers (avoiding Theta §5.2 zero-shot activation collapse), heterogeneous LoRA hook resolution (`k_eq_v_fallback` for `Gemma-4-31B`, `skip_missing_layer_projs` + dotted `mlp.shared_expert` paths for `Qwen4-35B-A3B`), plus `MultiModalFusionCartridge` decoding 2..5 modality towers in isolated clean Theta windows to avoid cross-tower self-attention crosstalk.
 4. **Calibrated Theta Latent Verifier & Static 50k Atlas Map (`theta_atlas.png`):** Re-encodes vended weights through Theta-3B to check 2D matrix round-trip $R^2$ and latent norms, queries the 50,000-model Hugging Face `theta-embeddings` population, and renders a static 2D cosine t-SNE atlas PNG marking the synthesized model's exact neighborhood.
 
 ## Verification
@@ -123,7 +140,7 @@ Full 52-task breakdown is in [zero_shot_report_v3.json](benchmarks/zero_shot_rep
 1. **Built-in CLI Verification (`verification.json` + `theta_atlas.png`, data-free):**
    - **Strict Load & Generative Smoke Run:** Every decoded `model.safetensors` is checked for finite parameters (`NaN`/`Inf`-free) and loaded with `strict=True` into a fresh `nn.Module`. Self-contained generative slots execute live during vending (`diffusion` runs a 24-step ODE sampler at `32×32` or `64×64` to write `samples_preview.png`; `tiny_lm` runs autoregressive decoding to write `sample_generation` in `config.json`).
    - **Theta-3B Manifold Round-Trip (`ŵ → z' → w̃`):** `ThetaVerifier` re-encodes $\hat{w} \to z'$ (using stretched Log-$N$ QK scaling for `mini` blueprints), decodes a second time $z' \to \tilde{w}$, and requires `roundtrip_global_r2 ≥ 0.50`, 2D weight `roundtrip_matrix_r2 ≥ 0.65` (random init scores `~0.37`; off-manifold noise scores `< 0`), `roundtrip_weight_cosine ≥ 0.75`, and `latent_token_norm_mean ≥ 7.5` (near Theta's prior shell $\sqrt{128} \approx 11.31$).
-   - **50k Atlas & Blueprint Lineage Lookup:** Pools `z'` into a 128-d model fingerprint, queries cosine nearest neighbors across Weight Space Labs' 50,000-model `theta-embeddings` collection and `mvm`'s 15 blueprint centroids, and plots the model's exact neighborhood in `theta_atlas.png`.
+   - **50k Atlas & Blueprint Lineage Lookup:** Pools `z'` into a 128-d model fingerprint, queries cosine nearest neighbors across Weight Space Labs' 50,000-model `theta-embeddings` collection and `mvm`'s 18 stocked blueprint centroids, and plots the model's exact neighborhood in `theta_atlas.png`.
 
-2. **Live Functional Evaluation (`scripts/train_v3_mvm.py` & `scripts/train_v4_mini_mvm.py`, $K=0$ target gradient steps):**
-   - Every benchmark metric above is measured by loading the vended `model.safetensors` via `load_vended_model()` with zero fine-tuning and executing it live on held-out test data or simulators: held-out test splits (`32×32` & `64×64`) for classifiers and 20-way `MiniCLIP` retrieval, 256 closed-loop physics episodes for `LunarLander`, independent `ConvNeXt-Pico` shape and color referees over sampled images for `ImageFlowUNet32` & `ImageFlowUNet64`, held-out next-character BPC for `TinyCharGPT` & `CharGPT4L`, and live forward-hook attachment onto frozen `Qwen/Qwen3-1.7B` (`self_attn` + SwiGLU `mlp`) for PEFT LoRA target NLL and greedy generation.
+2. **Live Functional Evaluation (`scripts/train_v3_mvm.py`, `scripts/train_v4_mini_mvm.py`, & `scripts/train_v4_26b_35b_loras.py`, $K=0$ target gradient steps):**
+   - Every benchmark metric above is measured by loading the vended `model.safetensors` via `load_vended_model()` with zero fine-tuning and executing it live on held-out test data or simulators: held-out test splits (`32×32` & `64×64`) for classifiers and 20-way `MiniCLIP` retrieval, 256 closed-loop physics episodes for `LunarLander`, independent `ConvNeXt-Pico` shape and color referees over sampled images for `ImageFlowUNet32` & `ImageFlowUNet64`, held-out next-character BPC for `TinyCharGPT` & `CharGPT4L`, and live forward-hook attachment onto frozen `Qwen/Qwen3-1.7B`, `thinkingmachines/Inkling-2-Mini` (`26.4B`), `google/gemma-4-31B-it` (`31B`), and `Qwen/Qwen4-35B-A3B` (`35B`) for PEFT LoRA target NLL and greedy generation.

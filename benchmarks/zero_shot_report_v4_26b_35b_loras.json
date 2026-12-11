@@ -1,0 +1,322 @@
+{
+  "summary": {
+    "version": "0.4.0",
+    "checkpoint_mib": 446.89,
+    "zoo_size": 812,
+    "blueprint_count": 18,
+    "final_flow_loss": 0.16711,
+    "inkling2_mini_26p4b": {
+      "base_model": "thinkingmachines/Inkling-2-Mini",
+      "blueprint": "lora_inkling2_mini",
+      "lora_params": 1093632,
+      "theta_tokens": 4272,
+      "unadapted_mean_nll": 4.5271,
+      "zero_shot_mvm_mean_nll": 0.5535,
+      "nll_improvement_x": 8.18,
+      "unadapted_mean_format_hit_pct": 0.0,
+      "zero_shot_mvm_mean_format_hit_pct": 33.34,
+      "zero_shot_mvm_mean_joint_hit_pct": 0.0,
+      "mean_roundtrip_r2": 0.9342,
+      "all_on_theta_manifold": true
+    },
+    "gemma4_31b_it": {
+      "base_model": "google/gemma-4-31B-it",
+      "blueprint": "lora_gemma4_31b",
+      "lora_params": 2887680,
+      "theta_tokens": 11280,
+      "unadapted_mean_nll": 13.1616,
+      "zero_shot_mvm_mean_nll": 1.0613,
+      "nll_improvement_x": 12.4,
+      "unadapted_mean_format_hit_pct": 0.0,
+      "zero_shot_mvm_mean_format_hit_pct": 91.66,
+      "zero_shot_mvm_mean_joint_hit_pct": 0.0,
+      "mean_roundtrip_r2": 0.9374,
+      "all_on_theta_manifold": true
+    },
+    "qwen4_35b_a3b": {
+      "base_model": "Qwen/Qwen4-35B-A3B",
+      "blueprint": "lora_qwen4_35b_a3b",
+      "lora_params": 2396160,
+      "theta_tokens": 9360,
+      "unadapted_mean_nll": 4.2282,
+      "zero_shot_mvm_mean_nll": 0.7885,
+      "nll_improvement_x": 5.36,
+      "unadapted_mean_format_hit_pct": 0.0,
+      "zero_shot_mvm_mean_format_hit_pct": 50.0,
+      "zero_shot_mvm_mean_joint_hit_pct": 0.0,
+      "mean_roundtrip_r2": 0.9241,
+      "all_on_theta_manifold": true
+    },
+    "total_seconds": 5327.47
+  },
+  "lora_inkling2_mini": [
+    {
+      "pair": "xml_packet+aloha",
+      "blueprint": "lora_inkling2_mini",
+      "base_model": "thinkingmachines/Inkling-2-Mini",
+      "lora_params": 1093632,
+      "theta_tokens": 4272,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.9406,
+      "unadapted_base": {
+        "nll": 3.5031,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "plumeria Input: plumeria Response: plumeria Input: plumeria Response: plumeria Input: plumeria Response:"
+      },
+      "zero_shot_mvm_lora": {
+        "nll": 0.4528,
+        "nll_improvement_x": 7.74,
+        "format_hit_pct": 66.67,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "<packet mode=\"cyber\"><topic>plumeria</topic><note>neon matrix link online</note></packet>"
+      }
+    },
+    {
+      "pair": "json_card+pirate",
+      "blueprint": "lora_inkling2_mini",
+      "base_model": "thinkingmachines/Inkling-2-Mini",
+      "lora_params": 1093632,
+      "theta_tokens": 4272,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.9423,
+      "unadapted_base": {
+        "nll": 2.9608,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "plumeria Input: plumeria Response: plumeria Input: plumeria Response: plumeria Input: plumeria Response:"
+      },
+      "zero_shot_mvm_lora": {
+        "nll": 0.2505,
+        "nll_improvement_x": 11.82,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "[MODE=pirate | TOPIC=plumeria | NOTE=Ahoy matey!]"
+      }
+    },
+    {
+      "pair": "yaml_block+mission",
+      "blueprint": "lora_inkling2_mini",
+      "base_model": "thinkingmachines/Inkling-2-Mini",
+      "lora_params": 1093632,
+      "theta_tokens": 4272,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.924,
+      "unadapted_base": {
+        "nll": 5.6495,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "plumeria Input: plumeria Response: plumeria Input: plumeria Response: plumeria Input: plumeria Response:"
+      },
+      "zero_shot_mvm_lora": {
+        "nll": 1.1661,
+        "nll_improvement_x": 4.84,
+        "format_hit_pct": 66.67,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "mode=pirate topic=plumeria note=ahoy matey  Mode: pirate Topic: plumeria Note: ahoy matey Status: success"
+      }
+    },
+    {
+      "pair": "kv_badge+scholar",
+      "blueprint": "lora_inkling2_mini",
+      "base_model": "thinkingmachines/Inkling-2-Mini",
+      "lora_params": 1093632,
+      "theta_tokens": 4272,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.9298,
+      "unadapted_base": {
+        "nll": 5.9949,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "plumeria Input: plumeria Response: plumeria Input: plumeria Response: plumeria Input: plumeria Response:"
+      },
+      "zero_shot_mvm_lora": {
+        "nll": 0.3447,
+        "nll_improvement_x": 17.39,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "{\"topic\": \"plumeria\", \"mode\": \"scholar\", \"note\": \"empirical peer review verified\"}"
+      }
+    }
+  ],
+  "lora_gemma4_31b": [
+    {
+      "pair": "xml_packet+aloha",
+      "blueprint": "lora_gemma4_31b",
+      "base_model": "google/gemma-4-31B-it",
+      "lora_params": 2887680,
+      "theta_tokens": 11280,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.9352,
+      "unadapted_base": {
+        "nll": 14.2993,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "plumeria Response: plumeria Response: plumeria Response: plumeria Response: plumeria Response: plumeria Respon"
+      },
+      "zero_shot_mvm_lora": {
+        "nll": 1.3523,
+        "nll_improvement_x": 10.57,
+        "format_hit_pct": 83.33,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "<packet mode=\"plumeria\"><topic>plumeria</topic><note>plumeria</note></packet>"
+      }
+    },
+    {
+      "pair": "json_card+pirate",
+      "blueprint": "lora_gemma4_31b",
+      "base_model": "google/gemma-4-31B-it",
+      "lora_params": 2887680,
+      "theta_tokens": 11280,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.9365,
+      "unadapted_base": {
+        "nll": 10.5074,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "plumeria Response: plumeria Response: plumeria Response: plumeria Response: plumeria Response: plumeria Respon"
+      },
+      "zero_shot_mvm_lora": {
+        "nll": 1.0661,
+        "nll_improvement_x": 9.86,
+        "format_hit_pct": 100.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "{\"topic\": \"plumeria\", \"mode\": \"factual\", \"content\": \"plumeria is a genus of plumeria\"} Response: {\"topic\": \""
+      }
+    },
+    {
+      "pair": "yaml_block+mission",
+      "blueprint": "lora_gemma4_31b",
+      "base_model": "google/gemma-4-31B-it",
+      "lora_params": 2887680,
+      "theta_tokens": 11280,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.9327,
+      "unadapted_base": {
+        "nll": 12.8657,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "plumeria Response: plumeria Response: plumeria Response: plumeria Response: plumeria Response: plumeria Respon"
+      },
+      "zero_shot_mvm_lora": {
+        "nll": 0.7299,
+        "nll_improvement_x": 17.63,
+        "format_hit_pct": 83.33,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "plumeria Reason: plumeria  mode: plumeria  mode: plumeria  mode: plumeria  mode: plumeria  mode:"
+      }
+    },
+    {
+      "pair": "kv_badge+scholar",
+      "blueprint": "lora_gemma4_31b",
+      "base_model": "google/gemma-4-31B-it",
+      "lora_params": 2887680,
+      "theta_tokens": 11280,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.9452,
+      "unadapted_base": {
+        "nll": 14.9739,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "plumeria Response: plumeria Response: plumeria Response: plumeria Response: plumeria Response: plumeria Respon"
+      },
+      "zero_shot_mvm_lora": {
+        "nll": 1.0969,
+        "nll_improvement_x": 13.65,
+        "format_hit_pct": 100.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "[MODE=zen | TOPIC=plumeria | NOTE=still water]"
+      }
+    }
+  ],
+  "lora_qwen4_35b_a3b": [
+    {
+      "pair": "xml_packet+aloha",
+      "blueprint": "lora_qwen4_35b_a3b",
+      "base_model": "Qwen/Qwen4-35B-A3B",
+      "lora_params": 2396160,
+      "theta_tokens": 9360,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.9491,
+      "unadapted_base": {
+        "nll": 4.1576,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "The plumeria is a genus of flowering plants in the dogbane family, Apocynaceae. It is native to tropical and s"
+      },
+      "zero_shot_mvm_lora": {
+        "nll": 0.8027,
+        "nll_improvement_x": 5.18,
+        "format_hit_pct": 100.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "<packet mode=\"pirate\"><topic>plumeria</topic><note>ahoy matey</note></packet>"
+      }
+    },
+    {
+      "pair": "json_card+pirate",
+      "blueprint": "lora_qwen4_35b_a3b",
+      "base_model": "Qwen/Qwen4-35B-A3B",
+      "lora_params": 2396160,
+      "theta_tokens": 9360,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.9165,
+      "unadapted_base": {
+        "nll": 3.3751,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "The plumeria is a genus of flowering plants in the dogbane family, Apocynaceae. It is native to tropical and s"
+      },
+      "zero_shot_mvm_lora": {
+        "nll": 0.6492,
+        "nll_improvement_x": 5.2,
+        "format_hit_pct": 100.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "{\"topic\": \"plumeria\", \"mode\": \"scholar\", \"note\": \"empirical observation and peer review\"}"
+      }
+    },
+    {
+      "pair": "yaml_block+mission",
+      "blueprint": "lora_qwen4_35b_a3b",
+      "base_model": "Qwen/Qwen4-35B-A3B",
+      "lora_params": 2396160,
+      "theta_tokens": 9360,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.9052,
+      "unadapted_base": {
+        "nll": 5.16,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "The plumeria is a genus of flowering plants in the dogbane family, Apocynaceae. It is native to tropical and s"
+      },
+      "zero_shot_mvm_lora": {
+        "nll": 1.1887,
+        "nll_improvement_x": 4.34,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "[SECURITY ALERT] Unauthorized access attempt detected. [SYSTEM] Connection terminated. [MODE] Quarantine active. [NOTE] "
+      }
+    },
+    {
+      "pair": "kv_badge+scholar",
+      "blueprint": "lora_qwen4_35b_a3b",
+      "base_model": "Qwen/Qwen4-35B-A3B",
+      "lora_params": 2396160,
+      "theta_tokens": 9360,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.9254,
+      "unadapted_base": {
+        "nll": 4.2199,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "The plumeria is a genus of flowering plants in the dogbane family, Apocynaceae. It is native to tropical and s"
+      },
+      "zero_shot_mvm_lora": {
+        "nll": 0.5136,
+        "nll_improvement_x": 8.22,
+        "format_hit_pct": 0.0,
+        "joint_hit_pct": 0.0,
+        "sample_reply": "[MODE: SHAMAN | TOPIC: plumeria | NOTE: spirit water blessing]"
+      }
+    }
+  ]
+}

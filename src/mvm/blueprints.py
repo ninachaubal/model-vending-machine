@@ -10,7 +10,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .lora_utils import COMPACT_LORA_MODULES, FULL_LORA_MODULES, QwenLoRACartridge
+from .lora_utils import (
+    ATTN_ALL_LORA_MODULES,
+    COMPACT_LORA_MODULES,
+    FULL_LORA_MODULES,
+    INKLING2_ATTN_LORA_MODULES,
+    INKLING2_QV_LORA_MODULES,
+    QWEN4_ATTN_LORA_MODULES,
+    QWEN4_HYBRID_LORA_MODULES,
+    QwenLoRACartridge,
+)
 
 
 class ChannelLayerNorm2d(nn.Module):
@@ -1245,6 +1254,116 @@ BLUEPRINT_CLASSES: dict[str, tuple[str, type[nn.Module], dict[str, Any]]] = {
             "tier": "mini",
         },
     ),
+    "lora_gemma4_31b": (
+        "lora",
+        lambda num_outputs=1, **kw: QwenLoRABlueprint(
+            num_outputs=num_outputs,
+            base_model_id="google/gemma-4-31B-it",
+            target_modules=COMPACT_LORA_MODULES,
+            layer_stride=1,
+            **kw,
+        ),
+        {
+            "type": "peft_lora_adapter",
+            "base_model": "google/gemma-4-31B-it",
+            "rank": 2,
+            "target_modules": ["q_proj", "v_proj", "k_proj"],
+            "layer_stride": 1,
+            "tier": "mini",
+        },
+    ),
+    "lora_gemma4_31b_attn": (
+        "lora",
+        lambda num_outputs=1, **kw: QwenLoRABlueprint(
+            num_outputs=num_outputs,
+            base_model_id="google/gemma-4-31B-it",
+            target_modules=ATTN_ALL_LORA_MODULES,
+            layer_stride=1,
+            **kw,
+        ),
+        {
+            "type": "peft_lora_adapter",
+            "base_model": "google/gemma-4-31B-it",
+            "rank": 2,
+            "target_modules": list(ATTN_ALL_LORA_MODULES),
+            "layer_stride": 1,
+            "tier": "mini",
+        },
+    ),
+    "lora_inkling2_mini": (
+        "lora",
+        lambda num_outputs=1, **kw: QwenLoRABlueprint(
+            num_outputs=num_outputs,
+            base_model_id="thinkingmachines/Inkling-2-Mini",
+            target_modules=INKLING2_ATTN_LORA_MODULES,
+            layer_stride=1,
+            **kw,
+        ),
+        {
+            "type": "peft_lora_adapter",
+            "base_model": "thinkingmachines/Inkling-2-Mini",
+            "rank": 2,
+            "target_modules": list(INKLING2_ATTN_LORA_MODULES),
+            "layer_stride": 1,
+            "loop_passes": 3,
+            "tier": "mini",
+        },
+    ),
+    "lora_inkling2_mini_qv": (
+        "lora",
+        lambda num_outputs=1, **kw: QwenLoRABlueprint(
+            num_outputs=num_outputs,
+            base_model_id="thinkingmachines/Inkling-2-Mini",
+            target_modules=INKLING2_QV_LORA_MODULES,
+            layer_stride=1,
+            **kw,
+        ),
+        {
+            "type": "peft_lora_adapter",
+            "base_model": "thinkingmachines/Inkling-2-Mini",
+            "rank": 2,
+            "target_modules": list(INKLING2_QV_LORA_MODULES),
+            "layer_stride": 1,
+            "loop_passes": 3,
+            "tier": "micro",
+        },
+    ),
+    "lora_qwen4_35b_a3b": (
+        "lora",
+        lambda num_outputs=1, **kw: QwenLoRABlueprint(
+            num_outputs=num_outputs,
+            base_model_id="Qwen/Qwen4-35B-A3B",
+            target_modules=QWEN4_HYBRID_LORA_MODULES,
+            layer_stride=1,
+            **kw,
+        ),
+        {
+            "type": "peft_lora_adapter",
+            "base_model": "Qwen/Qwen4-35B-A3B",
+            "rank": 2,
+            "target_modules": list(QWEN4_HYBRID_LORA_MODULES),
+            "layer_stride": 1,
+            "tier": "mini",
+        },
+    ),
+    "lora_qwen4_35b_a3b_attn": (
+        "lora",
+        lambda num_outputs=1, **kw: QwenLoRABlueprint(
+            num_outputs=num_outputs,
+            base_model_id="Qwen/Qwen4-35B-A3B",
+            target_modules=QWEN4_ATTN_LORA_MODULES,
+            layer_stride=1,
+            **kw,
+        ),
+        {
+            "type": "peft_lora_adapter",
+            "base_model": "Qwen/Qwen4-35B-A3B",
+            "rank": 2,
+            "target_modules": list(QWEN4_ATTN_LORA_MODULES),
+            "layer_stride": 1,
+            "tier": "mini",
+        },
+    ),
     "multimodal_fusion": (
         "fusion",
         MultiModalFusionCartridge,
@@ -1335,7 +1454,7 @@ def detect_fusion_modalities(prompt: str) -> list[str]:
 
 def _infer_slot_from_prompt(prompt: str) -> str:
     p = prompt.lower()
-    if any(w in p for w in ("lora", "peft", "adapter", "cartridge", "qwen")):
+    if any(w in p for w in ("lora", "peft", "adapter", "cartridge", "qwen", "gemma", "inkling")):
         if not any(w in p for w in ("fusion cartridge", "multimodal cartridge", "multi-modal cartridge")):
             return "lora"
     if any(
@@ -1504,12 +1623,11 @@ MINI_SLOT_BLUEPRINT: dict[str, str] = {
 
 def _prompt_requests_mini(prompt: str) -> bool:
     p = prompt.lower()
-    if "miniclip" in p or "mini-vit" in p or "mini vit" in p or "minivit" in p:
-        return False
+    p_clean = re.sub(r"\b(?:miniclip|mini[- ]vit|minivit|inkling[- ]?2?[- ]?mini)\b", "", p)
     return bool(
         re.search(
             r"\b(?:mini[- ]tier|multi[- ]million|million[- ]param|high[- ]capacity|high[- ]res|64x64|128x128|4[- ]layer|6[- ]layer|vit[- ]6l|chargpt[- ]4l|full[- ]module|all[- ]module|attn\+mlp|mlp lora|2m|3m|4m|5m)\b",
-            p,
+            p_clean,
         )
     )
 
@@ -1539,6 +1657,18 @@ def _infer_blueprint_override_from_prompt(
         if want_mini or "4-layer" in p or "chargpt_4l" in p or "chargpt-4l" in p:
             return "chargpt_4l"
     if slot == "lora":
+        if "qwen4" in p or "qwen-4" in p or "35b" in p or "a3b" in p:
+            if any(w in p for w in ("attn-only", "attn_only", "attention-only")):
+                return "lora_qwen4_35b_a3b_attn"
+            return "lora_qwen4_35b_a3b"
+        if "gemma" in p or "31b" in p:
+            if any(w in p for w in ("q,k,v,o", "qkvo", "all-attn", "4-proj", "attn_all")):
+                return "lora_gemma4_31b_attn"
+            return "lora_gemma4_31b"
+        if "inkling" in p:
+            if norm_size == "micro" or "wq+wv" in p or "qv-only" in p:
+                return "lora_inkling2_mini_qv"
+            return "lora_inkling2_mini"
         if "0.6b" in p or "0p6b" in p:
             return "lora_qwen3_0p6b"
         if "8b" in p:

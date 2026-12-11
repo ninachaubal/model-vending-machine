@@ -163,6 +163,25 @@ def test_prompt_routing_modalities_and_labels() -> None:
     assert s22.slot == "fusion"
     assert s22.arch_kwargs["tower_blueprints"]["vision"] == "vision_vit_6l"
 
+    # 26.4B-35B open-weights LLM LoRA routing (Gemma-4-31B, Inkling-2-Mini, Qwen4-35B-A3B)
+    s23 = route_prompt("Gemma-4-31B PEFT LoRA adapter cartridge emitting strict JSON cards")
+    assert s23.slot == "lora" and s23.name == "lora_gemma4_31b"
+
+    s24 = route_prompt("Gemma-4-31B q,k,v,o all-attn LoRA adapter cartridge")
+    assert s24.slot == "lora" and s24.name == "lora_gemma4_31b_attn"
+
+    s25 = route_prompt("Inkling-2-Mini PEFT LoRA adapter cartridge for XML packet responses")
+    assert s25.slot == "lora" and s25.name == "lora_inkling2_mini"
+
+    s26 = route_prompt("Inkling-2-Mini PEFT LoRA cartridge for concise JSON", size="micro")
+    assert s26.slot == "lora" and s26.name == "lora_inkling2_mini_qv"
+
+    s27 = route_prompt("Qwen4-35B-A3B PEFT LoRA adapter cartridge emitting strict JSON cards")
+    assert s27.slot == "lora" and s27.name == "lora_qwen4_35b_a3b"
+
+    s28 = route_prompt("Qwen4-35B attn-only LoRA adapter cartridge")
+    assert s28.slot == "lora" and s28.name == "lora_qwen4_35b_a3b_attn"
+
 
 def test_cli_prompt_and_prompt_file(tmp_path: Path) -> None:
     parser = build_parser()
@@ -490,11 +509,14 @@ def test_dual_tier_menu_catalog_and_mini_param_counts() -> None:
         "chargpt_4l",
         "lora_qwen3_1p7b_full",
         "lora_qwen3_8b_full",
+        "lora_gemma4_31b",
+        "lora_inkling2_mini",
+        "lora_qwen4_35b_a3b",
     ):
         assert mini_bp in by_bp
         assert by_bp[mini_bp]["tier"] == "mini"
-        assert by_bp[mini_bp]["n_params"] >= 2_000_000
-        assert by_bp[mini_bp]["n_theta_tokens"] > 8_000
+        assert by_bp[mini_bp]["n_params"] >= 1_000_000
+        assert by_bp[mini_bp]["n_theta_tokens"] > 4_000
 
     menu_txt = format_menu_table()
     assert "MICRO" in menu_txt and "MINI" in menu_txt
@@ -576,3 +598,105 @@ def test_end_to_end_multimodal_fusion_vend_and_verify(tmp_path: Path) -> None:
         text=["loud rotor blades chopping air", "fluffy tabby purring"],
     )
     assert logits.shape == (2, 3) and torch.isfinite(logits).all()
+
+
+def test_26b_35b_gemma4_inkling2_qwen4_lora_cartridges() -> None:
+    from theta.tokenizer import ThetaTokenizer
+    from mvm.lora_utils import canonicalize_lora_svd
+
+    tok = ThetaTokenizer()
+
+    # 1. Gemma-4-31B-it: 60 layers (50 sliding q+v, 10 attention_k_eq_v global q+k)
+    gem = build_blueprint_model("lora_gemma4_31b", num_outputs=1)
+    gem_sd = gem.state_dict()
+    assert sum(v.numel() for v in gem_sd.values()) == 2_887_680
+    w_gem, _, _ = tok.tokenize(gem_sd)
+    assert w_gem.shape[0] == 11_280
+
+    pfx_g = "base_model.model.model.language_model.layers"
+    assert gem_sd[f"{pfx_g}.0.self_attn.q_proj.lora_B.weight"].shape == (8192, 2)
+    assert gem_sd[f"{pfx_g}.0.self_attn.v_proj.lora_B.weight"].shape == (4096, 2)
+    assert f"{pfx_g}.5.self_attn.v_proj.lora_B.weight" not in gem_sd
+    assert gem_sd[f"{pfx_g}.5.self_attn.q_proj.lora_B.weight"].shape == (16384, 2)
+    assert gem_sd[f"{pfx_g}.5.self_attn.k_proj.lora_B.weight"].shape == (2048, 2)
+    gem_cfg = gem.peft_adapter_config()
+    assert gem_cfg["base_model_name_or_path"] == "google/gemma-4-31B-it"
+    assert gem_cfg["target_modules"] == ["q_proj", "v_proj", "k_proj"]
+
+    # 2. Inkling-2-Mini: 24 physical layers (48 looped passes) x 5 gated-attention projections
+    ink = build_blueprint_model("lora_inkling2_mini", num_outputs=1)
+    ink_sd = ink.state_dict()
+    assert sum(v.numel() for v in ink_sd.values()) == 1_093_632
+    w_ink, _, _ = tok.tokenize(ink_sd)
+    assert w_ink.shape[0] == 4_272
+
+    pfx_i = "base_model.model.model.llm.layers"
+    assert ink_sd[f"{pfx_i}.6.attn.wq_du.lora_B.weight"].shape == (3072, 2)
+    assert ink_sd[f"{pfx_i}.6.attn.gate_attn.lora_B.weight"].shape == (3072, 2)
+    assert ink_sd[f"{pfx_i}.6.attn.wo_ud.lora_A.weight"].shape == (2, 3072)
+    assert ink_sd[f"{pfx_i}.6.attn.wo_ud.lora_B.weight"].shape == (2304, 2)
+
+    ka = f"{pfx_i}.6.attn.gate_attn.lora_A.weight"
+    kb = f"{pfx_i}.6.attn.gate_attn.lora_B.weight"
+    ink_sd[ka] = torch.randn_like(ink_sd[ka]) * 0.2
+    ink_sd[kb] = torch.randn_like(ink_sd[kb]) * 0.05
+    orig_prod = ink_sd[kb].float() @ ink_sd[ka].float()
+    canon_ink = canonicalize_lora_svd(ink_sd)
+    assert torch.allclose(orig_prod, canon_ink[kb].float() @ canon_ink[ka].float(), atol=1e-4)
+
+    # 3. Qwen4-35B-A3B: 40 hybrid layers (30 Gated-DeltaNet linear_attn + 10 QSA self_attn + 40 shared_expert MLPs)
+    q4 = build_blueprint_model("lora_qwen4_35b_a3b", num_outputs=1)
+    q4_sd = q4.state_dict()
+    assert sum(v.numel() for v in q4_sd.values()) == 2_396_160
+    w_q4, _, _ = tok.tokenize(q4_sd)
+    assert w_q4.shape[0] == 9_360
+
+    pfx_q4 = "base_model.model.model.language_model.layers"
+    assert q4_sd[f"{pfx_q4}.0.linear_attn.in_proj_qkv.lora_B.weight"].shape == (8192, 2)
+    assert q4_sd[f"{pfx_q4}.0.mlp.shared_expert.down_proj.lora_B.weight"].shape == (2048, 2)
+    assert f"{pfx_q4}.0.self_attn.q_proj.lora_B.weight" not in q4_sd
+    assert q4_sd[f"{pfx_q4}.3.self_attn.q_proj.lora_B.weight"].shape == (8192, 2)
+    assert q4_sd[f"{pfx_q4}.3.self_attn.k_proj.lora_B.weight"].shape == (512, 2)
+    assert q4_sd[f"{pfx_q4}.3.mlp.shared_expert.gate_proj.lora_B.weight"].shape == (512, 2)
+    assert f"{pfx_q4}.3.linear_attn.in_proj_qkv.lora_B.weight" not in q4_sd
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires ROCm/CUDA GPU for fast Theta-3B test")
+def test_end_to_end_26b_35b_lora_vend(tmp_path: Path) -> None:
+    from mvm.cli import main
+    from mvm.engine import load_vended_model
+
+    for bp_expected, prompt_txt, min_params, slug in (
+        (
+            "lora_inkling2_mini",
+            "Inkling-2-Mini PEFT LoRA adapter cartridge emitting XML packet tags in warm Hawaiian aloha island style",
+            1_000_000,
+            "vended_inkling2_lora",
+        ),
+        (
+            "lora_gemma4_31b",
+            "Gemma-4-31B PEFT LoRA adapter cartridge emitting strict JSON card objects in pirate high-seas ahoy style",
+            2_800_000,
+            "vended_gemma4_31b_lora",
+        ),
+        (
+            "lora_qwen4_35b_a3b",
+            "Qwen4-35B-A3B PEFT LoRA adapter cartridge emitting YAML key-value blocks in crisp NASA mission control style",
+            2_300_000,
+            "vended_qwen4_35b_lora",
+        ),
+    ):
+        out_dir = tmp_path / slug
+        rc = main(["--prompt", prompt_txt, "--out", str(out_dir), "--steps", "16"])
+        assert rc == 0
+        assert (out_dir / "model.safetensors").is_file()
+        assert (out_dir / "adapter_config.json").is_file()
+        assert (out_dir / "adapter_model.safetensors").is_file()
+        assert (out_dir / "theta_atlas.png").is_file()
+
+        _, cfg = load_vended_model(out_dir)
+        assert cfg["blueprint"] == bp_expected
+        assert cfg["n_params"] >= min_params
+        ver = json.loads((out_dir / "verification.json").read_text(encoding="utf-8"))
+        assert ver["passed_structural"] is True
+        assert ver["on_theta_manifold"] is True
