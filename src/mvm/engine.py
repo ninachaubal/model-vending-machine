@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 
+from . import __version__
 from .blueprints import (
     BlueprintSpec,
     MultiModalFusionCartridge,
@@ -27,13 +28,42 @@ from .theta_bridge import get_theta_bridge, resolve_device
 from .verifier import ThetaVerifier
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CHECKPOINT_NAME = "mvm-theta3b-v0.4"
+DEFAULT_CHECKPOINT_NAME = "mvm-theta3b"
+VERSIONED_CHECKPOINT_NAME = "mvm-theta3b-v0.4"
 LEGACY_CHECKPOINT_NAME = "mvm-theta3b-v0.3"
-DEFAULT_HF_CHECKPOINT_REPO = "ninachaubal/mvm-theta3b-v0.4"
+DEFAULT_HF_CHECKPOINT_REPO = "ninachaubal/mvm-theta3b"
 FALLBACK_HF_CHECKPOINT_REPO = "ninachaubal/mvm-theta3b-v0.3"
 DEFAULT_GENERATOR_PATH = PROJECT_ROOT / "checkpoints" / DEFAULT_CHECKPOINT_NAME
+VERSIONED_GENERATOR_PATH = PROJECT_ROOT / "checkpoints" / VERSIONED_CHECKPOINT_NAME
 PREV_GENERATOR_PATH = PROJECT_ROOT / "checkpoints" / LEGACY_CHECKPOINT_NAME
 LEGACY_GENERATOR_PATH = PROJECT_ROOT / "runs" / "generator" / "best.pt"
+
+
+def parse_semver_tuple(ver_str: str | None) -> tuple[int, int, int] | None:
+    if not ver_str:
+        return None
+    parts = str(ver_str).strip().lstrip("vV").split("-")[0].split(".")
+    nums: list[int] = []
+    for p in parts[:3]:
+        if p.isdigit():
+            nums.append(int(p))
+        else:
+            return None
+    while len(nums) < 3:
+        nums.append(0)
+    return (nums[0], nums[1], nums[2])
+
+
+def _read_ckpt_dir_version(path: Path) -> str | None:
+    cfg_file = path / "config.json"
+    if not cfg_file.is_file():
+        return None
+    try:
+        meta = json.loads(cfg_file.read_text(encoding="utf-8")).get("metadata") or {}
+        v = meta.get("version")
+        return str(v) if v else None
+    except Exception:
+        return None
 
 
 def _is_checkpoint_dir(path: Path) -> bool:
@@ -44,6 +74,11 @@ def _download_hf_checkpoint(spec: str) -> Path:
     from huggingface_hub import hf_hub_download, snapshot_download
 
     cleaned = spec.removeprefix("hf://").strip()
+    revision: str | None = None
+    if "@" in cleaned:
+        cleaned, revision = cleaned.rsplit("@", 1)
+        revision = revision.strip() or None
+
     explicit_file: str | None = None
     if ":" in cleaned:
         repo_id, explicit_file = cleaned.split(":", 1)
@@ -57,25 +92,52 @@ def _download_hf_checkpoint(spec: str) -> Path:
 
     if explicit_file is not None:
         try:
-            local = hf_hub_download(repo_id=repo_id, filename=explicit_file, local_files_only=True)
+            local = hf_hub_download(
+                repo_id=repo_id, filename=explicit_file, revision=revision, local_files_only=True
+            )
         except Exception:
-            local = hf_hub_download(repo_id=repo_id, filename=explicit_file, local_files_only=False)
+            local = hf_hub_download(
+                repo_id=repo_id, filename=explicit_file, revision=revision, local_files_only=False
+            )
         return Path(local)
 
     allow = ["config.json", "*.safetensors", "checkpoints/**"]
+    snap: Path | None = None
     try:
-        snap = Path(snapshot_download(repo_id=repo_id, allow_patterns=allow, local_files_only=True))
+        snap = Path(
+            snapshot_download(
+                repo_id=repo_id, revision=revision, allow_patterns=allow, local_files_only=True
+            )
+        )
+        # If unpinned and cached snapshot is older than installed mvm, auto-refresh once from HF Hub!
+        if revision is None and _is_checkpoint_dir(snap):
+            cached_v = parse_semver_tuple(_read_ckpt_dir_version(snap))
+            code_v = parse_semver_tuple(__version__)
+            if cached_v is not None and code_v is not None and cached_v < code_v:
+                try:
+                    snap = Path(
+                        snapshot_download(
+                            repo_id=repo_id, revision=None, allow_patterns=allow, local_files_only=False
+                        )
+                    )
+                except Exception:
+                    pass
     except Exception:
-        snap = Path(snapshot_download(repo_id=repo_id, allow_patterns=allow, local_files_only=False))
+        snap = Path(
+            snapshot_download(
+                repo_id=repo_id, revision=revision, allow_patterns=allow, local_files_only=False
+            )
+        )
     if _is_checkpoint_dir(snap):
         return snap
-    nested = snap / "checkpoints" / DEFAULT_CHECKPOINT_NAME
-    if _is_checkpoint_dir(nested):
-        return nested
+    for sub_name in (DEFAULT_CHECKPOINT_NAME, VERSIONED_CHECKPOINT_NAME):
+        nested = snap / "checkpoints" / sub_name
+        if _is_checkpoint_dir(nested):
+            return nested
     try:
-        local = hf_hub_download(repo_id=repo_id, filename="best.pt", local_files_only=True)
+        local = hf_hub_download(repo_id=repo_id, filename="best.pt", revision=revision, local_files_only=True)
     except Exception:
-        local = hf_hub_download(repo_id=repo_id, filename="best.pt", local_files_only=False)
+        local = hf_hub_download(repo_id=repo_id, filename="best.pt", revision=revision, local_files_only=False)
     return Path(local)
 
 
@@ -97,6 +159,8 @@ def resolve_checkpoint_path(
         raise FileNotFoundError(f"Generator checkpoint not found: {raw_s}")
     if _is_checkpoint_dir(DEFAULT_GENERATOR_PATH) or DEFAULT_GENERATOR_PATH.is_file():
         return DEFAULT_GENERATOR_PATH
+    if _is_checkpoint_dir(VERSIONED_GENERATOR_PATH) or VERSIONED_GENERATOR_PATH.is_file():
+        return VERSIONED_GENERATOR_PATH
     if _is_checkpoint_dir(PREV_GENERATOR_PATH) or PREV_GENERATOR_PATH.is_file():
         return PREV_GENERATOR_PATH
     if LEGACY_GENERATOR_PATH.is_file():
@@ -233,6 +297,15 @@ def vend_model(
         generator, ckpt_meta = LapeFlowTransformer.load_checkpoint(
             resolved_ckpt, device=exec_device
         )
+        ckpt_ver_str = ckpt_meta.get("version")
+        ckpt_ver_tup = parse_semver_tuple(ckpt_ver_str)
+        code_ver_tup = parse_semver_tuple(__version__)
+        if ckpt_ver_tup is not None and code_ver_tup is not None and ckpt_ver_tup > code_ver_tup:
+            print(
+                f"[mvm] Note: loaded checkpoint (v{ckpt_ver_str}) is newer than installed mvm (v{__version__}); "
+                "run 'git pull' to get the latest blueprints.",
+                file=sys.stderr,
+            )
 
     spec: BlueprintSpec = route_prompt(
         prompt=prompt,
@@ -244,6 +317,18 @@ def vend_model(
         preferred_slot_blueprints=ckpt_meta.get("slot_blueprints"),
         size=size,
     )
+    if (
+        generator is not None
+        and spec.name != "multimodal_fusion"
+        and generator.prior_bank
+        and spec.name not in generator.prior_bank
+    ):
+        ckpt_ver_str = ckpt_meta.get("version", "legacy")
+        print(
+            f"[mvm] Warning: blueprint '{spec.name}' is not stocked in loaded checkpoint (v{ckpt_ver_str}); "
+            f"pass '--checkpoint {DEFAULT_HF_CHECKPOINT_REPO}' to pull the latest checkpoint.",
+            file=sys.stderr,
+        )
     skeleton = spec.instantiate()
 
     prompt_enc: PromptEncoder | None = None

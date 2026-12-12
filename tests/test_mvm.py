@@ -411,7 +411,7 @@ def test_checkpoint_resolver_and_bundled_atlas_assets(tmp_path: Path, monkeypatc
 
     assert DEFAULT_ATLAS_2D_PATH.is_file()
     assert DEFAULT_ATLAS_BASE_PNG.is_file()
-    assert DEFAULT_HF_CHECKPOINT_REPO.startswith("ninachaubal/mvm-theta3b-v0.")
+    assert DEFAULT_HF_CHECKPOINT_REPO == "ninachaubal/mvm-theta3b"
 
     atlas_data = load_atlas_2d_file(DEFAULT_ATLAS_2D_PATH)
     assert atlas_data["coords_01"].shape == (50000, 2)
@@ -433,12 +433,48 @@ def test_checkpoint_resolver_and_bundled_atlas_assets(tmp_path: Path, monkeypatc
     # When no local checkpoint exists and auto_download_hf is disabled, returns None cleanly
     monkeypatch.delenv("MVM_CHECKPOINT", raising=False)
     monkeypatch.setattr(eng, "DEFAULT_GENERATOR_PATH", tmp_path / "no-local-dir")
+    monkeypatch.setattr(eng, "VERSIONED_GENERATOR_PATH", tmp_path / "no-ver-dir")
     monkeypatch.setattr(eng, "PREV_GENERATOR_PATH", tmp_path / "no-prev-dir")
     monkeypatch.setattr(eng, "LEGACY_GENERATOR_PATH", tmp_path / "no-legacy.pt")
     assert resolve_checkpoint_path(None, auto_download_hf=False) is None
 
     with pytest.raises(FileNotFoundError):
         resolve_checkpoint_path("./nonexistent_local_ckpt")
+
+
+def test_checkpoint_version_mismatch_handling(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from mvm.engine import parse_semver_tuple
+    from mvm.flow_generator import FlowGeneratorConfig, LapeFlowTransformer
+
+    assert parse_semver_tuple("0.4.0") == (0, 4, 0)
+    assert parse_semver_tuple("v0.5.1") > parse_semver_tuple("0.4.0")
+
+    # 1. Newer checkpoint with extra future FlowGeneratorConfig fields loads cleanly with a helpful note
+    ckpt_dir = tmp_path / "future_v05"
+    m = LapeFlowTransformer(FlowGeneratorConfig(d_model=64, num_layers=1, num_heads=2, subspace_layers=1))
+    m.save_checkpoint(ckpt_dir, metadata={"version": "0.5.0"})
+    cfg_json = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
+    cfg_json["config"]["future_tool_cond_dim"] = 128
+    (ckpt_dir / "config.json").write_text(json.dumps(cfg_json), encoding="utf-8")
+
+    loaded, meta = LapeFlowTransformer.load_checkpoint(ckpt_dir)
+    assert meta["version"] == "0.5.0"
+    assert loaded.config.d_model == 64
+    err_out = capsys.readouterr().err
+    assert "future_tool_cond_dim" in err_out
+
+    # 2. Incompatible future major checkpoint format raises an actionable upgrade message
+    cfg_json["format"] = "mvm-incompatible-v99"
+    (ckpt_dir / "config.json").write_text(json.dumps(cfg_json), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="git pull"):
+        LapeFlowTransformer.load_checkpoint(ckpt_dir)
+
+    # 3. Newer checkpoint metadata naming an unknown future blueprint falls back cleanly
+    spec = route_prompt(
+        "11m conversational text llm assistant",
+        preferred_slot_blueprints={"chat_lm": "future_chat_lm_25m"},
+    )
+    assert spec.name == "chat_lm_11m"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires ROCm/CUDA GPU for fast Theta-3B test")

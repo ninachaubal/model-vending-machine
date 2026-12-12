@@ -297,7 +297,7 @@ def main() -> None:
     )
 
     f_sub2 = load_font(11.5, bold=True, mono=True)
-    draw.text((s(c2_x0 + 18), s(cy0 + 56)), "ONE UNIFIED CHECKPOINT (ninachaubal/mvm-theta3b-v0.4)", fill=C_BLUE, font=f_sub2)
+    draw.text((s(c2_x0 + 18), s(cy0 + 56)), "ONE UNIFIED CHECKPOINT (ninachaubal/mvm-theta3b)", fill=C_BLUE, font=f_sub2)
     f_desc2 = load_font(12, bold=False)
     draw.text(
         (s(c2_x0 + 18), s(cy0 + 75)),

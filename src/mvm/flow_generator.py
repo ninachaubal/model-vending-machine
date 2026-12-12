@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass
+import sys
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -1040,12 +1041,36 @@ class LapeFlowTransformer(nn.Module):
 
         if ckpt_path.is_dir():
             manifest_payload = json.loads((ckpt_path / "config.json").read_text(encoding="utf-8"))
-            cfg = FlowGeneratorConfig(**manifest_payload["config"])
+            fmt = str(manifest_payload.get("format", "mvm-lape-flow-v3-safetensors"))
+            if not fmt.startswith("mvm-lape-flow-"):
+                ckpt_ver = (manifest_payload.get("metadata") or {}).get("version", "unknown")
+                raise RuntimeError(
+                    f"Unsupported checkpoint format {fmt!r} (checkpoint v{ckpt_ver}). "
+                    "Please update mvm via 'git pull && pip install -e .'."
+                )
+            raw_cfg = dict(manifest_payload.get("config") or {})
+            valid_cfg_keys = {f.name for f in fields(FlowGeneratorConfig)}
+            unknown_keys = sorted(set(raw_cfg) - valid_cfg_keys)
+            if unknown_keys:
+                print(
+                    f"[mvm] Note: ignoring newer checkpoint config fields {unknown_keys}; "
+                    "run 'git pull' to update mvm.",
+                    file=sys.stderr,
+                )
+            cfg = FlowGeneratorConfig(**{k: v for k, v in raw_cfg.items() if k in valid_cfg_keys})
             model = cls(cfg)
             flow_sd: dict[str, torch.Tensor] = {}
             for shard_name in manifest_payload.get("flow_shards", []):
                 flow_sd.update(load_file(ckpt_path / shard_name, device="cpu"))
-            model.load_state_dict(flow_sd, strict=False)
+            try:
+                model.load_state_dict(flow_sd, strict=False)
+            except RuntimeError as exc:
+                ckpt_ver = (manifest_payload.get("metadata") or {}).get("version", "unknown")
+                raise RuntimeError(
+                    f"Checkpoint tensor shape mismatch (checkpoint v{ckpt_ver}). "
+                    "Update your mvm code via 'git pull && pip install -e .', or pin an older "
+                    "checkpoint revision with '--checkpoint ninachaubal/mvm-theta3b@v0.3'."
+                ) from exc
 
             prior_tensors: dict[str, torch.Tensor] = {}
             for shard_name in manifest_payload.get("prior_bank_shards", []):
@@ -1057,7 +1082,9 @@ class LapeFlowTransformer(nn.Module):
             return model, manifest_payload.get("metadata", {})
 
         payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        cfg = FlowGeneratorConfig(**payload["config"])
+        raw_cfg = dict(payload.get("config") or {})
+        valid_cfg_keys = {f.name for f in fields(FlowGeneratorConfig)}
+        cfg = FlowGeneratorConfig(**{k: v for k, v in raw_cfg.items() if k in valid_cfg_keys})
         model = cls(cfg)
         model.load_state_dict(payload["state_dict"], strict=False)
         model.prior_bank = payload.get("prior_bank", {})

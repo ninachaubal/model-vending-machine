@@ -2091,7 +2091,11 @@ def resolve_fusion_tower_blueprints(
         override = _infer_blueprint_override_from_prompt(prompt, mod, size=size)
         if override is not None:
             tower_bps[mod] = override
-        elif preferred_slot_blueprints and mod in preferred_slot_blueprints:
+        elif (
+            preferred_slot_blueprints
+            and mod in preferred_slot_blueprints
+            and preferred_slot_blueprints[mod] in BLUEPRINT_CLASSES
+        ):
             tower_bps[mod] = preferred_slot_blueprints[mod]
         else:
             tower_bps[mod] = DEFAULT_SLOT_BLUEPRINT[mod]
@@ -2123,7 +2127,11 @@ def route_prompt(
         override = _infer_blueprint_override_from_prompt(prompt, resolved_slot, size=size)
         if override is not None:
             blueprint_name = override
-        elif preferred_slot_blueprints and resolved_slot in preferred_slot_blueprints:
+        elif (
+            preferred_slot_blueprints
+            and resolved_slot in preferred_slot_blueprints
+            and preferred_slot_blueprints[resolved_slot] in BLUEPRINT_CLASSES
+        ):
             blueprint_name = preferred_slot_blueprints[resolved_slot]
         else:
             blueprint_name = DEFAULT_SLOT_BLUEPRINT[resolved_slot]
