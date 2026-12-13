@@ -798,3 +798,323 @@ def test_end_to_end_11m_chat_lm_vend(tmp_path: Path) -> None:
     assert ver["passed_structural"] is True
     assert ver["on_theta_manifold"] is True
     assert ver["roundtrip_global_r2"] >= 0.90
+
+
+def test_autoconfig_planner_param_solver_and_hf_reload(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+    from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTokenizer, LlamaForCausalLM
+    from mvm.autoconfig_planner import (
+        build_anchor_hf_config,
+        convert_minillama11m_sd_to_hf_llama,
+        estimate_config_params,
+        instantiate_hf_model,
+        load_hf_auto_dir,
+        parse_param_budget,
+        plan_autoconfig,
+        save_hf_companion_artifacts,
+    )
+    from mvm.blueprints import MiniLlamaChat11M
+
+    assert parse_param_budget("600K") == 600_000
+    assert parse_param_budget("2.5M") == 2_500_000
+    assert parse_param_budget(1_250_000) == 1_250_000
+
+    bn_types = (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm)
+    for fam in ("vit", "convnextv2", "bert", "whisper", "llama"):
+        cfg = build_anchor_hf_config(fam, num_outputs=4, labels=["a", "b", "c", "d"])
+        m = instantiate_hf_model(cfg).eval()
+        for mod_name, mod in m.named_modules():
+            assert not isinstance(mod, bn_types), f"hf_{fam}.{mod_name} uses BatchNorm"
+        param_keys = set(dict(m.named_parameters()).keys())
+        persistent_bufs = [k for k in m.state_dict() if k not in param_keys]
+        assert persistent_bufs == [], f"hf_{fam} has unexpected persistent buffers: {persistent_bufs}"
+
+    # Anchor topology requires zero morphing; custom --params / --layers triggers Theseus morphing
+    p_anchor = plan_autoconfig("4-class text sentiment classifier: joy, anger, sadness, fear", arch="bert")
+    assert p_anchor.family == "bert"
+    assert p_anchor.needs_morph is False
+    assert p_anchor.num_outputs == 4
+
+    p_custom = plan_autoconfig(
+        "5-class vision classifier: rocket, tiger, sunflower, whale, skyscraper",
+        arch="vit",
+        params="600K",
+        layers=3,
+    )
+    assert p_custom.needs_morph is True
+    assert p_custom.target_config.num_hidden_layers == 3
+    solved_p = estimate_config_params(p_custom.target_config)
+    assert 400_000 <= solved_p <= 900_000
+
+    # Bit-identical RoPE permutation from MiniLlamaChat11M -> HF LlamaForCausalLM
+    m_minillama = MiniLlamaChat11M(dim=512, depth=4, num_heads=8, intermediate_size=768).eval()
+    hf_llama_cfg = build_anchor_hf_config("llama")
+    m_hf_llama = LlamaForCausalLM(hf_llama_cfg).eval()
+    m_hf_llama.load_state_dict(convert_minillama11m_sd_to_hf_llama(m_minillama.state_dict(), num_heads=8), strict=True)
+    tok_ids = torch.randint(0, 2048, (2, 20))
+    assert torch.allclose(m_minillama(tok_ids), m_hf_llama(tok_ids).logits, atol=1e-5)
+
+    # Pure Hugging Face save & reload with trust_remote_code=False
+    bert_dir = tmp_path / "hf_bert_native"
+    bert_dir.mkdir()
+    p_anchor.target_config.save_pretrained(bert_dir)
+    bert_m = instantiate_hf_model(p_anchor.target_config).eval()
+    save_file(bert_m.state_dict(), bert_dir / "model.safetensors")
+    save_hf_companion_artifacts(bert_dir, "bert")
+
+    reloaded_cfg = AutoConfig.from_pretrained(bert_dir, trust_remote_code=False)
+    reloaded_tok = AutoTokenizer.from_pretrained(bert_dir, trust_remote_code=False)
+    reloaded_m = AutoModelForSequenceClassification.from_pretrained(
+        bert_dir, config=reloaded_cfg, trust_remote_code=False
+    ).eval()
+    enc = reloaded_tok(["Aloha! Synthetic weights on Theta manifold."], return_tensors="pt")
+    out = reloaded_m(**enc)
+    assert out.logits.shape == (1, 4) and torch.isfinite(out.logits).all()
+    m2, _ = load_hf_auto_dir(bert_dir)
+    assert torch.allclose(out.logits, m2(**enc).logits, atol=1e-5)
+
+
+def test_theseus_zero_data_cka_morphing_cpu() -> None:
+    from mvm.autoconfig_planner import instantiate_hf_model, plan_autoconfig
+    from mvm.theseus import linear_cka, theseus_morph
+
+    torch.manual_seed(7)
+    x = torch.randn(64, 32)
+    q, _ = torch.linalg.qr(torch.randn(32, 32))
+    assert float(linear_cka(x, x).item()) == pytest.approx(1.0, abs=1e-5)
+    assert float(linear_cka(x, 2.7 * (x @ q)).item()) == pytest.approx(1.0, abs=1e-4)
+
+    plan = plan_autoconfig(
+        "Binary vision classifier: rocket vs tiger",
+        arch="vit",
+        params="350K",
+        layers=2,
+    )
+    guide = instantiate_hf_model(plan.guide_config).eval()
+    target = instantiate_hf_model(plan.target_config).eval()
+    morphed, rep = theseus_morph(
+        guide,
+        target,
+        family="vit",
+        guide_family="vit",
+        steps_per_stage=6,
+        polish_steps=8,
+        num_probes=32,
+        device="cpu",
+    )
+    assert rep.data_free is True
+    assert rep.real_task_gradient_steps == 0
+    assert rep.param_ratio < 0.35
+    assert rep.mean_cka_after >= 0.85
+    logits = morphed(pixel_values=torch.randn(2, 3, 32, 32)).logits
+    assert logits.shape == (2, 2) and torch.isfinite(logits).all()
+
+
+def test_sliding_block_flow_net_arbitrary_depth_scaling(tmp_path: Path) -> None:
+    from theta.tokenizer import ThetaTokenizer
+    from transformers import ViTConfig, ViTForImageClassification
+    from mvm.autoconfig_planner import estimate_config_params, plan_autoconfig
+    from mvm.flow_generator import (
+        FlowGeneratorConfig,
+        LapeFlowTransformer,
+        partition_sliding_block_masks,
+    )
+
+    # Verify tierless continuous planning & direct depth sliding (zero --size flags needed across 50K -> 133M!)
+    p_small = plan_autoconfig("50M conversational Llama text LLM", arch="llama", layers=8)
+    assert p_small.tier == "small"
+    assert p_small.anchor_blueprint == "hf_llama_small"
+    assert p_small.sliding_window_blocks is True
+    assert p_small.needs_morph is False
+    assert estimate_config_params(p_small.target_config) >= 49_000_000
+
+    p_mid_vit = plan_autoconfig("5-class vision classifier: rocket, tiger, sunflower, whale, skyscraper", params="19M")
+    assert p_mid_vit.anchor_blueprint == "hf_vit_small"
+    assert p_mid_vit.sliding_window_blocks is True
+    assert p_mid_vit.needs_morph is False
+    assert 17_000_000 <= estimate_config_params(p_mid_vit.target_config) <= 21_000_000
+
+    p_98m = plan_autoconfig("Conversational Llama text LLM", params="98M")
+    assert p_98m.anchor_blueprint == "hf_llama_small"
+    assert p_98m.needs_morph is False
+    assert p_98m.target_config.num_hidden_layers == 16
+    assert estimate_config_params(p_98m.target_config) >= 95_000_000
+
+    assert route_prompt("RGB image diffusion generator for royal purple bag", target_params=4_000_000).name == "diffusion_unet_64"
+    assert route_prompt("RGB image diffusion generator for royal purple bag", target_params=450_000).name == "diffusion_unet_32"
+
+    tok = ThetaTokenizer()
+    m_2l = ViTForImageClassification(
+        ViTConfig(image_size=32, patch_size=4, hidden_size=64, num_hidden_layers=2, num_attention_heads=4, intermediate_size=128, num_labels=3)
+    ).eval()
+    _, _, pos_2l = tok.tokenize(m_2l.state_dict())
+    nb_m, blk_ms, hd_m = partition_sliding_block_masks(pos_2l, m_2l.state_dict(), "vit.layers.")
+    assert len(blk_ms) == 2 and int(blk_ms[0].sum()) == int(blk_ms[1].sum())
+    t_nb = int(nb_m.sum())
+    t_blk = int(blk_ms[0].sum())
+
+    cfg = FlowGeneratorConfig(d_model=64, num_layers=1, num_heads=2, subspace_layers=1, sliding_block_rank=8, sliding_block_layers=2)
+    gen = LapeFlowTransformer(cfg)
+    gen.train()
+    loss_sb = gen.compute_sliding_block_flow_loss(
+        c_seq_target=torch.randn(2, 3, 8),
+        bp_ids=torch.tensor([0, 0]),
+        window_valid_mask=torch.ones(2, 3, dtype=torch.bool),
+        mode_mask=torch.ones(2, 3, 8, dtype=torch.bool),
+        num_blocks_vec=torch.tensor([2, 2]),
+        prompt_emb=torch.randn(2, 384),
+        prompt_tokens=torch.randn(2, 16, 384),
+        prompt_mask=torch.ones(2, 16, dtype=torch.bool),
+    )
+    assert torch.isfinite(loss_sb) and loss_sb.item() > 0.0
+    loss_sb.backward()
+
+    gen.eval()
+    gen.prior_bank = {
+        "hf_vit_small": {
+            "global_mean": torch.zeros(128),
+            "global_std": torch.ones(128),
+            "layers": {},
+            "sliding_blocks": {
+                "bp_id": 0,
+                "r_nb": 4,
+                "r_blk": 4,
+                "anchor_num_layers": 2,
+                "layer_prefix": "vit.layers.",
+                "nb_mean": torch.zeros(t_nb, 128),
+                "nb_basis_vh": torch.randn(4, t_nb * 128) * 0.01,
+                "nb_scales": torch.ones(4),
+                "depth_means": torch.full((2, t_blk, 128), 0.2),
+                "blk_basis_vh": torch.randn(4, t_blk * 128) * 0.01,
+                "blk_scales": torch.ones(4),
+                "mode_weights": torch.ones(8),
+            },
+        }
+    }
+    ckpt_d = tmp_path / "sb_ckpt"
+    gen.save_checkpoint(ckpt_d, metadata={"version": "0.5.0"})
+    loaded, _ = LapeFlowTransformer.load_checkpoint(ckpt_d)
+
+    # Slide from 2 anchor layers out to an unseen 4-layer ViT skeleton directly in latent space!
+    m_4l = ViTForImageClassification(
+        ViTConfig(image_size=32, patch_size=4, hidden_size=64, num_hidden_layers=4, num_attention_heads=4, intermediate_size=128, num_labels=3)
+    ).eval()
+    _, _, pos_4l = tok.tokenize(m_4l.state_dict())
+    lape_4l = torch.nn.functional.normalize(torch.randn(pos_4l.shape[0], 512), dim=-1)
+    z_4l = loaded.sample(
+        pos=pos_4l,
+        lape=lape_4l,
+        prompt_emb=torch.randn(384),
+        steps=4,
+        blueprint_name="hf_vit_small",
+        reference_state_dict=m_4l.state_dict(),
+    )
+    assert z_4l.shape == (pos_4l.shape[0], 128) and torch.isfinite(z_4l).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires ROCm/CUDA GPU for fast Theta-3B test")
+def test_end_to_end_hf_autoconfig_and_theseus_vend(tmp_path: Path) -> None:
+    from transformers import (
+        AutoConfig,
+        AutoModelForImageClassification,
+        AutoModelForSequenceClassification,
+        AutoTokenizer,
+    )
+    from mvm.cli import main
+    from mvm.engine import load_vended_model
+
+    # 1. Native HF AutoConfig BERT dispense (trust_remote_code=False)
+    bert_out = tmp_path / "vended_hf_bert"
+    rc1 = main(
+        [
+            "--hf-auto",
+            "--arch",
+            "bert",
+            "--prompt",
+            "Binary Hugging Face BERT text NLP classifier: distinguish sports from science and technology",
+            "--out",
+            str(bert_out),
+            "--steps",
+            "16",
+        ]
+    )
+    assert rc1 == 0
+    assert (bert_out / "config.json").is_file()
+    assert (bert_out / "model.safetensors").is_file()
+    assert (bert_out / "tokenizer.json").is_file()
+    assert (bert_out / "mvm_metadata.json").is_file()
+    assert (bert_out / "theta_atlas.png").is_file()
+
+    b_cfg = AutoConfig.from_pretrained(bert_out, trust_remote_code=False)
+    b_tok = AutoTokenizer.from_pretrained(bert_out, trust_remote_code=False)
+    b_mod = AutoModelForSequenceClassification.from_pretrained(
+        bert_out, config=b_cfg, trust_remote_code=False
+    ).eval()
+    enc = b_tok(["Championship finals overtime victory", "Quantum semiconductor transistor fabrication"], padding=True, return_tensors="pt")
+    b_logits = b_mod(**enc).logits
+    assert b_logits.shape == (2, 2) and torch.isfinite(b_logits).all()
+    ver1 = json.loads((bert_out / "verification.json").read_text(encoding="utf-8"))
+    assert ver1["on_theta_manifold"] is True
+
+    # 2. Custom --params / --layers unseen topology via Zero-Data Network-of-Theseus CKA morphing
+    vit_out = tmp_path / "vended_theseus_vit_3l"
+    rc2 = main(
+        [
+            "--hf-auto",
+            "--arch",
+            "vit",
+            "--params",
+            "600K",
+            "--layers",
+            "3",
+            "--morph-steps",
+            "16",
+            "--prompt",
+            "5-class Hugging Face ViT vision classifier: rocket, tiger, sunflower, whale, skyscraper",
+            "--out",
+            str(vit_out),
+            "--steps",
+            "16",
+        ]
+    )
+    assert rc2 == 0
+    v_cfg = AutoConfig.from_pretrained(vit_out, trust_remote_code=False)
+    assert v_cfg.model_type == "vit" and v_cfg.num_hidden_layers == 3 and v_cfg.num_labels == 5
+    v_mod = AutoModelForImageClassification.from_pretrained(
+        vit_out, config=v_cfg, trust_remote_code=False
+    ).eval()
+    v_logits = v_mod(pixel_values=torch.randn(2, 3, 32, 32)).logits
+    assert v_logits.shape == (2, 5) and torch.isfinite(v_logits).all()
+
+    m_via_mvm, meta2 = load_vended_model(vit_out)
+    assert meta2["hf_native"] is True and meta2["trust_remote_code"] is False
+    ver2 = json.loads((vit_out / "verification.json").read_text(encoding="utf-8"))
+    assert ver2["on_theta_manifold"] is True
+    assert ver2["theseus_morph"]["mean_cka_after"] >= 0.85
+
+    # 3. Tierless continuous 32M dispense (zero --size and zero --hf-auto flags!) -> auto-routes to 10L ViT (~31.59M, 123,789 tok)
+    small_out = tmp_path / "vended_tierless_vit_32m"
+    rc3 = main(
+        [
+            "--params",
+            "32M",
+            "--prompt",
+            "Binary vision classifier: distinguish rocket from tiger",
+            "--out",
+            str(small_out),
+            "--steps",
+            "12",
+        ]
+    )
+    assert rc3 == 0
+    s_cfg = AutoConfig.from_pretrained(small_out, trust_remote_code=False)
+    assert s_cfg.model_type == "vit" and s_cfg.num_hidden_layers == 10 and s_cfg.hidden_size == 512
+    s_mod = AutoModelForImageClassification.from_pretrained(
+        small_out, config=s_cfg, trust_remote_code=False
+    ).eval()
+    s_logits = s_mod(pixel_values=torch.randn(1, 3, 32, 32)).logits
+    assert s_logits.shape == (1, 2) and torch.isfinite(s_logits).all()
+    ver3 = json.loads((small_out / "verification.json").read_text(encoding="utf-8"))
+    assert ver3["on_theta_manifold"] is True
+    assert ver3["n_params"] > 30_000_000
+    assert ver3["n_theta_tokens"] > 120_000

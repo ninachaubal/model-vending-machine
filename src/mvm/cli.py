@@ -40,14 +40,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--list-menu",
         action="store_true",
-        help="Print the full Micro (<1M) + Mini (2M-5.5M) blueprint menu and exit.",
+        help="Print the unified continuous model menu (50K -> 133M+ params across 11 slots and HF AutoConfig families) and exit.",
     )
     parser.add_argument(
         "--size",
         type=str,
         default="auto",
-        choices=["auto", "micro", "mini", "compact"],
-        help="Capacity tier on the micro (<1M) -> mini (1M-25M) [-> small -> base -> large] scale ladder (default: auto).",
+        choices=["auto", "micro", "mini", "small", "compact"],
+        help="Optional legacy scale-band preset; default 'auto' routes continuously from prompt / --params / --layers across 50K -> 133M+.",
     )
     parser.add_argument(
         "--slot",
@@ -92,6 +92,49 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Comma-separated output class/action labels (optional).",
+    )
+    parser.add_argument(
+        "--hf-auto",
+        "--no-blueprint",
+        dest="hf_auto",
+        action="store_true",
+        help="Dispense a blueprint-free native Hugging Face AutoConfig/AutoModel directory (trust_remote_code=False).",
+    )
+    parser.add_argument(
+        "--arch",
+        type=str,
+        default=None,
+        help="Native Hugging Face AutoConfig family: auto, vit, convnextv2, bert, whisper, or llama (implies --hf-auto).",
+    )
+    parser.add_argument(
+        "--params",
+        type=str,
+        default=None,
+        help="Continuous target parameter budget from 50K to 133M+ (e.g. '600K', '4M', '19M', '50M'); auto-picks nearest anchor, slides blocks, or morphs via Network of Theseus.",
+    )
+    parser.add_argument(
+        "--layers",
+        type=int,
+        default=None,
+        help="Target layer/block count (e.g. 3, 8, 12, 16); slides repeater blocks directly in Theta latent space or morphs via Network of Theseus.",
+    )
+    parser.add_argument(
+        "--hidden-size",
+        type=int,
+        default=None,
+        help="Target hidden size / d_model for AutoConfig synthesis (implies --hf-auto).",
+    )
+    parser.add_argument(
+        "--morph-from",
+        type=str,
+        default=None,
+        help="Optional guide family for cross-operator Network-of-Theseus morphing (e.g. --arch convnextv2 --morph-from vit).",
+    )
+    parser.add_argument(
+        "--morph-steps",
+        type=int,
+        default=32,
+        help="Network-of-Theseus stage-wise CKA steps per stage when morphing to a custom topology (default: 32).",
     )
     parser.add_argument(
         "--checkpoint",
@@ -203,6 +246,13 @@ def main(argv: list[str] | None = None) -> int:
         num_outputs=args.num_outputs,
         labels=labels,
         modalities=modalities,
+        hf_auto=args.hf_auto,
+        arch=args.arch,
+        params=args.params,
+        layers=args.layers,
+        hidden_size=args.hidden_size,
+        morph_from=args.morph_from,
+        morph_steps=args.morph_steps,
         checkpoint_path=args.checkpoint,
         theta_model=args.theta_model,
         steps=args.steps,

@@ -209,6 +209,7 @@ class ThetaVerifier:
 
         zoo_report = None
         if reference_zoo_embeddings:
+            from .autoconfig_planner import ANCHOR_BLUEPRINT_TO_HF_FAMILY, HF_FAMILY_SLOT
             from .blueprints import BLUEPRINT_CLASSES
 
             q_norm = F.normalize(pooled_128.view(1, -1), dim=-1)
@@ -220,11 +221,12 @@ class ThetaVerifier:
                 for name, vec in reference_zoo_embeddings.items()
             }
             best_key = max(sims, key=sims.get)
-            best_slot = (
-                BLUEPRINT_CLASSES[best_key][0]
-                if best_key in BLUEPRINT_CLASSES
-                else best_key
-            )
+            if best_key in BLUEPRINT_CLASSES:
+                best_slot = BLUEPRINT_CLASSES[best_key][0]
+            elif best_key in ANCHOR_BLUEPRINT_TO_HF_FAMILY:
+                best_slot = HF_FAMILY_SLOT[ANCHOR_BLUEPRINT_TO_HF_FAMILY[best_key]]
+            else:
+                best_slot = best_key
             zoo_report = {
                 "nearest_group": best_slot,
                 "nearest_blueprint_or_slot": best_key,

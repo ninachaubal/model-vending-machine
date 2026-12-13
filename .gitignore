@@ -11,4 +11,5 @@ checkpoints/
 *.pt
 *.pth
 *.safetensors
+.notes/
 .DS_Store

@@ -69,11 +69,25 @@ def _stretched_window_qk_scale(
 
 
 class ThetaBridge:
-    """Single-window, stretched-window (up to 32K tokens), and batched-window (up to 64K tokens / ~16M params) bridge around WeightSpacePipeline."""
+    """Unified multi-window & stretched-window bridge around WeightSpacePipeline (W=1 native <=2K tok up to W=256 / 524K tok / ~134M params)."""
 
     NATIVE_WINDOW_TOKENS = 2048
     MAX_SINGLE_WINDOW_TOKENS = 32768
-    MAX_WINDOW_TOKENS = 65536
+    MAX_WINDOW_TOKENS = 524288
+
+    def iter_theta_windows(self, seq_len: int) -> list[tuple[int, int]]:
+        """Partition `seq_len` weight tokens into 1..W windows, merging trailing <1,024-token tails unpadded."""
+        if seq_len <= self.MAX_SINGLE_WINDOW_TOKENS:
+            return [(0, seq_len)]
+        wsize = self.NATIVE_WINDOW_TOKENS
+        spans: list[tuple[int, int]] = []
+        for start in range(0, seq_len, wsize):
+            end = min(start + wsize, seq_len)
+            if spans and (end - start) < (wsize // 2):
+                spans[-1] = (spans[-1][0], end)
+            else:
+                spans.append((start, end))
+        return spans
 
     def __init__(
         self,
@@ -133,10 +147,13 @@ class ThetaBridge:
         )
         lape_report = self.lape_fallback.resolve_state_dict(state_dict)
         native_wsize = int(self.pipeline.config["window_config"]["window_size"])
+        raw_toks: torch.Tensor | None = None
+        raw_mask: torch.Tensor | None = None
+        raw_pos: torch.Tensor | None = None
         if window_size is not None:
             eff_wsize = int(window_size)
         else:
-            raw_toks, _, _ = self.pipeline.tokenizer.tokenize(state_dict)
+            raw_toks, raw_mask, raw_pos = self.pipeline.tokenizer.tokenize(state_dict)
             n_toks = int(raw_toks.shape[0])
             if n_toks <= native_wsize:
                 eff_wsize = native_wsize
@@ -145,10 +162,47 @@ class ThetaBridge:
             else:
                 eff_wsize = self.MAX_WINDOW_TOKENS
 
-        if eff_wsize == native_wsize:
+        if not pad_to_window:
+            # Unified O(1) vectorized token + LAPE preparation from 139 tokens (W=1) up to 524K+ tokens (W=256, ~134M params)
+            if raw_toks is None or raw_mask is None or raw_pos is None:
+                raw_toks, raw_mask, raw_pos = self.pipeline.tokenizer.tokenize(state_dict)
+            n_valid = int(raw_toks.shape[0])
+            if n_valid > eff_wsize:
+                raise ValueError(
+                    f"Model exceeds Theta window cap ({n_valid} tokens > {eff_wsize})."
+                )
+            lape_dict = self.pipeline.lape_resolver.resolve(state_dict, lape_report.vectors)
+            f_keys = [
+                k
+                for k, v in state_dict.items()
+                if torch.is_tensor(v) and v.is_floating_point() and v.numel() > 0
+            ]
+            lape_table = torch.stack([lape_dict[k] for k in f_keys], dim=0)
+            lape_per_tok = lape_table[raw_pos[:, 0].long()]
+            desc_dim = int(self.pipeline.config["signal_dims"]["description"])
+            if description is None:
+                desc_per_tok = torch.zeros((n_valid, desc_dim), dtype=torch.float32)
+            else:
+                from theta.prompt import prepare_description
+
+                desc_per_tok = prepare_description(description, desc_dim).expand(n_valid, -1).contiguous()
+            win = Window(
+                tokens=raw_toks,
+                mask=raw_mask,
+                pos=raw_pos,
+                signals={"description": desc_per_tok, "lape": lape_per_tok},
+            )
+        elif eff_wsize == native_wsize:
             windows = self.pipeline.prepare_state(
                 state_dict, lape=lape_report.vectors, description=description
             )
+            if len(windows) != 1:
+                total_toks = sum(int(w.mask.any(dim=-1).sum()) for w in windows)
+                raise ValueError(
+                    f"Blueprint exceeds Theta window ({total_toks} tokens > {eff_wsize})."
+                )
+            win = windows[0]
+            n_valid = int(win.mask.any(dim=-1).sum())
         else:
             signals = {
                 "description": (
@@ -168,20 +222,14 @@ class ThetaBridge:
                 self.pipeline.tokenizer,
                 self.pipeline.config["signal_dims"],
             )
-        if len(windows) != 1:
-            total_toks = sum(int(w.mask.any(dim=-1).sum()) for w in windows)
-            raise ValueError(
-                f"Blueprint exceeds Theta window ({total_toks} tokens > {eff_wsize})."
-            )
-        win = windows[0]
-        n_valid = int(win.mask.any(dim=-1).sum())
-        if not pad_to_window:
-            win = Window(
-                tokens=win.tokens[:n_valid],
-                mask=win.mask[:n_valid],
-                pos=win.pos[:n_valid],
-                signals={k: v[:n_valid] for k, v in win.signals.items()},
-            )
+            if len(windows) != 1:
+                total_toks = sum(int(w.mask.any(dim=-1).sum()) for w in windows)
+                raise ValueError(
+                    f"Blueprint exceeds Theta window ({total_toks} tokens > {eff_wsize})."
+                )
+            win = windows[0]
+            n_valid = int(win.mask.any(dim=-1).sum())
+
         return PreparedSingleWindow(
             tokens=win.tokens,
             mask=win.mask,
@@ -204,17 +252,9 @@ class ThetaBridge:
             model_or_state_dict, pad_to_window=pad_to_window, window_size=window_size
         )
         seq_len = int(prep.tokens.shape[0])
-        if seq_len > self.MAX_SINGLE_WINDOW_TOKENS:
+        spans = self.iter_theta_windows(seq_len)
+        if len(spans) > 1:
             wsize = self.NATIVE_WINDOW_TOKENS
-            spans: list[tuple[int, int]] = []
-            for start in range(0, seq_len, wsize):
-                end = min(start + wsize, seq_len)
-                if spans and (end - start) < (wsize // 2):
-                    # Merge small trailing tail into the final window unpadded (avoids zero-pad attention corruption!)
-                    spans[-1] = (spans[-1][0], end)
-                else:
-                    spans.append((start, end))
-
             full_spans = [sp for sp in spans if (sp[1] - sp[0]) == wsize]
             tail_spans = [sp for sp in spans if (sp[1] - sp[0]) != wsize]
             z_chunks: dict[int, torch.Tensor] = {}
@@ -278,16 +318,9 @@ class ThetaBridge:
             signals["description"] = desc_norm.expand(prep.pos.shape[0], -1)
 
         seq_len = int(latents.shape[0])
-        if seq_len > self.MAX_SINGLE_WINDOW_TOKENS:
+        spans = self.iter_theta_windows(seq_len)
+        if len(spans) > 1:
             wsize = self.NATIVE_WINDOW_TOKENS
-            spans: list[tuple[int, int]] = []
-            for start in range(0, seq_len, wsize):
-                end = min(start + wsize, seq_len)
-                if spans and (end - start) < (wsize // 2):
-                    spans[-1] = (spans[-1][0], end)
-                else:
-                    spans.append((start, end))
-
             full_spans = [sp for sp in spans if (sp[1] - sp[0]) == wsize]
             tail_spans = [sp for sp in spans if (sp[1] - sp[0]) != wsize]
             dec_chunks: dict[int, torch.Tensor] = {}

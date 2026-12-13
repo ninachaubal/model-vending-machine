@@ -1,0 +1,99 @@
+# Changelog
+
+Release history and full benchmark tables across `mvm` versions. Chronological lab notes and diagnostic investigations live in [JOURNAL.md](JOURNAL.md).
+
+---
+
+## `v0.5.0` — Continuous Multi-Window Synthesis, Native Hugging Face `AutoConfig` & `Network of Theseus`
+
+- **Unified Continuous Pipeline (`50K → 133M+`, `W = 1..256` Theta Windows):** Consolidated single-window, Log-$N$ QK stretched-window (`≤ 32,768` tokens), and batched `2,048`-token multi-window streaming (`up to 524,288` tokens / `~134M` params) into one tierless continuous pipeline (`--params` / `--layers` or prompt sizing cues, with `--size` kept as an optional legacy alias).
+- **Native Hugging Face `AutoModel` Dispensing (`--hf-auto` / automatic on `ViT`, `ConvNeXtV2`, `BERT`, `Whisper`, `Llama`):** Outputs standard `transformers` directories (`config.json`, `model.safetensors`, `tokenizer.json` or `preprocessor_config.json`, `mvm_metadata.json`, `verification.json`, `theta_atlas.png`) loadable directly via `AutoModel*.from_pretrained(out_dir, trust_remote_code=False)` without `mvm` installed.
+- **Depth-Parameterized Block-Stream Flow (`SlidingBlockFlowNet`):** Shares one orthonormal block basis $\Phi_{\text{blk}}$ ($R_{\text{blk}} \le 32$) across repeater layers $l \in \{0 \dots L-1\}$ with continuous depth queries $\tau_l = l / (L - 1)$ and $\sqrt{L_{\text{anchor}} / L_{\text{target}}}$ residual write calibration, synthesizing `25.28M – 50.35M` `ViT` and `Llama` models and sliding directly to unseen layer counts (`0` morph steps).
+- **Zero-Data `Network of Theseus` Stage-Wise CKA Morphing (`src/mvm/theseus.py`):** Morphs synthesized anchor guides into arbitrary intermediate `--params`, `--layers`, `--hidden-size`, or cross-operator (`ViT → ConvNeXtV2`) topologies using SVD semi-orthogonal warm-start + stage-wise Linear CKA + output KL on internal procedural synthetic probes ($K = 0$ real target-task data).
+- **Unified Checkpoint (`checkpoints/mvm-theta3b-v0.5`):** `1,072` encoded specialist models across `26` stocked families (`19` custom blueprints + `7` native Hugging Face `AutoConfig` anchors), trained for `11,200` batch-64 steps (`final_flow_loss = 0.16945`).
+
+### `v0.5.0` Native `AutoModel` & Multi-Window Benchmark ($K=0$, `trust_remote_code=False`)
+
+| Family | Stock `transformers` AutoClass | Params / Theta Tokens | Held-Out Zero-Shot Evaluation ($K=0$) | Chance / Baseline | **`mvm v0.5` Zero-Shot ($K=0$)** | Manifold $R^2$ |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| **`hf_llama_small` (6L `d=768`)** | `AutoModelForCausalLM` (`LlamaForCausalLM`) | **`38.55M` / `150,567`** (`74` win) | 4 unseen `(domain, voice)` multi-turn NLL / BPC $\downarrow$ | `7.62 NLL` (`3.83` `v0.4` 11M) | **`3.22 NLL` / `1.40 BPC`** *(down to **`3.06 NLL`**)* | **0.990** |
+| **`hf_llama_small` (slid 8L `d=768`)** | `AutoModelForCausalLM` (`LlamaForCausalLM`) | **`50.35M` / `196,659`** (`96` win) | Unseen 8-layer depth slid in latent space (0 morph steps) | `7.62 NLL` (`3.83` `v0.4` 11M) | **`3.51 NLL` / `1.55 BPC`** *(beats `11.01M` anchor)* | **0.986** |
+| **`hf_vit_small` (8L $\to$ slid 10L/12L)** | `AutoModelForImageClassification` (`ViT`) | **`25.28M – 37.89M` / `99.2K – 148.4K`** | Binary + unseen `K=5` & `K=8` + slid `10L`/`12L` | `12.5% – 50.0%` | **`58.0%` mean** *(`8L` bin **`83.5%`**, slid `12L` `37.9M` **`97.2%`**, `K=5` **`50.4%`**)* | **0.979** |
+| **`hf_llama` (4L `d=512`)** | `AutoModelForCausalLM` (`LlamaForCausalLM`) | `11.01M` / `43,026` (`21` win) | 4 unseen `(domain, voice)` multi-turn NLL / BPC $\downarrow$ | `7.62 NLL` (`3.83` `v0.4` 11M) | **`3.75 NLL` / `1.64 BPC`** *(beats custom `chat_lm_11m`)* | **0.991** |
+| **`hf_vit` (4L `d=192`)** | `AutoModelForImageClassification` (`ViT`) | `1.80M` / `8,744 – 8,750` | 8 unseen tasks (`6` binary + `K=5` + `K=8`) | `12.5% – 50.0%` | **`75.8%` mean** *(pairs up to **`99.2%`**, `K=5` **`71.8%`**, `K=8` **`34.7%`**)* | **0.980** |
+| **`hf_bert` (4L `d=256`)** | `AutoModelForSequenceClassification` (`BERT`) | `3.82M` / `14,908 – 14,912` | 5 unseen AG News + Emotion tasks (`K=2, 4, 6`) | `16.7% – 50.0%` | **`68.8%` mean** *(`joy/sadness` **`85.6%`**, `K=4` **`85.1%`**, `K=6` **`56.7%`**)* | **0.985** |
+| **`hf_whisper` (4L `d=256`)** | `AutoModelForAudioClassification` (`Whisper`) | `3.46M` / `13,656 – 13,662` | 4 unseen Spoken Digits + ESC-50 tasks (`K=2, 4, 8`) | `12.5% – 50.0%` | **`66.1%` mean** *(digits **`98.3%`**, `K=4` **`50.0%`**, `K=8` **`39.2%`**)* | **0.981** |
+| **`hf_convnextv2` (8-blk `GRN`)** | `AutoModelForImageClassification` (`ConvNeXtV2`) | `2.68M` / `12,592 – 12,598` | 8 unseen tasks (`6` binary + `K=5` + `K=8`) | `12.5% – 50.0%` | **`64.2%` mean** *(pairs up to **`91.5%`**, `K=5` **`36.8%`**, `K=8` **`20.3%`**)* | **0.988** |
+
+### `v0.5.0` Unseen Topologies via Zero-Data `Network of Theseus` CKA Morphing ($K=0$)
+
+| Unseen Target Topology | Guide $\to$ Target Params (Ratio) | Theta Tokens | Stage CKA (Before $\to$ After) | Held-Out Zero-Shot Metric ($K=0$) | Manifold $R^2$ |
+| --- | ---: | ---: | ---: | --- | ---: |
+| **Expanded 6L `d=384` Llama LLM** | `11.01M` $\to$ **`15.73M`** (`1.43×`) | `77,338` | `0.930` $\to$ **`0.978`** | **`4.17 NLL` / `1.82 BPC`** *(vs `7.62 NLL` uniform)* | **0.888** |
+| **Compressed 3L `d=320` Llama LLM** | `11.01M` $\to$ **`6.23M`** (`0.57×`) | `36,046` | `0.916` $\to$ **`0.975`** | **`4.74 NLL` / `1.90 BPC`** *(vs `7.62 NLL` uniform)* | **0.883** |
+| **Compressed 3L `d=128` ViT (`K=5`)** | `1.80M` $\to$ **`610K`** (`0.34×`) | `4,044` | `0.567` $\to$ **`0.943`** | **`57.6%`** *(vs `20.0%` chance)* | **0.941** |
+| **Compressed 2L `d=224` BERT (`K=4`)** | `3.82M` $\to$ **`1.58M`** (`0.41×`) | `7,042` | `0.522` $\to$ **`0.665`** | **`57.0%`** *(vs `25.0%` chance)* | **0.912** |
+| **Compressed 2L `d=224` Whisper (`K=4`)** | `3.46M` $\to$ **`1.25M`** (`0.36×`) | `5,696` | `0.234` $\to$ **`0.647`** | **`37.5%`** *(vs `25.0%` chance)* | **0.894** |
+| **Expanded 6L ViT / 6L BERT / Cross-Op `ViT → ConvNeXtV2`** | `0.61× – 2.21×` (`1.10M – 6.74M`) | `5,831 – 41,625` | `0.364–0.904` $\to$ **`0.530–0.955`** | `50.0%` *(on 2-class morphs, procedural probe logit offsets can bias binary thresholds; up to `69.0%` across seeds)* | **0.902 – 0.929** |
+
+Full `v0.5.0` report: [zero_shot_report_v5_path_b.json](benchmarks/zero_shot_report_v5_path_b.json).
+
+---
+
+## `v0.4.0` — `11.01M` Conversational LLM, `26.4B – 35B` PEFT LoRAs & Stretched-Window Multi-Million Models
+
+- **Stretched-Window `Theta-3B` Scaling (`4.3K – 43.0K` tokens):** Added zero-training Log-$N$ QK softmax temperature scaling ($\sqrt{\ln T / \ln 2048}$) and unpadded tail window merging in `ThetaBridge`, plus symmetric per-row `int8` eigen-basis shard compression.
+- **`26.4B – 35B` Open-Weights LLM PEFT LoRA Cartridges:** Added all-layer rank-2 PEFT LoRA synthesis for `google/gemma-4-31B-it` (`31B` dense, `2.89M` LoRA params), `thinkingmachines/Inkling-2-Mini` (`26.4B` / `48` looped passes, `1.09M` LoRA params), and `Qwen/Qwen4-35B-A3B` (`35B` hybrid Gated-DeltaNet + QSA + MoE, `2.40M` LoRA params).
+- **`11.01M` Conversational Causal Text LLM (`chat_lm_11m`) & Multi-Million Generative Models:** Added `MiniLlamaChat11M` (`43,026` Theta tokens, `2,048`-token BPE), `vision_vit_6l` (`3.98M`), `diffusion_unet_64` (`3.99M`), `chargpt_4l` (`3.22M`), `lora_qwen3_1p7b_full` (`2.18M`), and `MultiModalFusionCartridge` (`2..5` isolated modality windows).
+
+### `v0.4.0` `26.4B – 35B` Open-Weights LLM PEFT LoRA Benchmark ($K=0$)
+
+| Frozen Base LLM (`26.4B – 35B`) | Architecture & Adapted Modules | Blueprint | LoRA Params / Theta Tok | Unadapted Base NLL (`fmt`) | **`mvm` Zero-Shot ($K=0$) NLL** | **Strict Format Hit ($K=0$)** | Manifold $R^2$ |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **`google/gemma-4-31B-it`** (`31B` dense) | 60L sliding (`q/v`) + `attention_k_eq_v` global (`q/k`) | `lora_gemma4_31b` | `2.89M` / `11,280` | `13.16` (`0.0%`) | **`1.06 NLL` (`12.40×` better, down to `0.73`)** | **`91.7%`** *(`100%` JSON & KV, `83.3%` XML & YAML)* | **0.937** |
+| **`thinkingmachines/Inkling-2-Mini`** (`26.4B` / `5.4B` act) | 24L × 2-loop (`48` passes) MoE + gated attn (`wq,wk,wv,wo,gate`) | `lora_inkling2_mini` | `1.09M` / `4,272` | `4.53` (`0.0%`) | **`0.55 NLL` (`8.18×` better, down to `0.25`)** | **`33.3%`** *(`66.7%` XML & YAML)* | **0.934** |
+| **`Qwen/Qwen4-35B-A3B`** (`35B` / `3B` act) | 40L hybrid Gated-DeltaNet (`30L`) + QSA (`10L`) + `shared_expert` + PLE | `lora_qwen4_35b_a3b` | `2.40M` / `9,360` | `4.23` (`0.0%`) | **`0.79 NLL` (`5.36×` better, down to `0.51`)** | **`50.0%`** *(`100%` strict XML & JSON)* | **0.924** |
+
+### `v0.4.0` Multi-Million Model Results (`2.18M – 11.01M` Params, $K=0$)
+
+| Family | Blueprint (`2.18M – 11.01M`) | Theta Tokens | Held-Out Zero-Shot Metric ($K=0$) | Baseline / Copy | **`mvm v0.4` Zero-Shot ($K=0$)** | Manifold $R^2$ |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| **11M Conversational LLM** | `chat_lm_11m` (`11.01M`, 4L `d=512` Llama + 2K BPE) | `43,026` | 4 unseen `(domain, voice)` multi-turn BPC / NLL $\downarrow$ | `1.82 BPC` (`3.89 NLL` copy) | **`1.79 BPC` (`3.83 NLL` < copy on 3/4 pairs)** | **0.991** |
+| **Full-Module PEFT LoRA** | `lora_qwen3_1p7b_full` (`2.18M`, 28L × 7 Attn+MLP) | `8,512` | Frozen `Qwen3-1.7B` target NLL $\downarrow$ / strict fmt hit $\uparrow$ | `3.51 NLL` (`0%` fmt) | **`1.27 NLL` (`2.76×` better · `50.0%` fmt, `100%` XML & KV)** | **0.949** |
+| **Vision Transformer** | `vision_vit_6l` (`3.98M`, 6-layer `d=256`, `K=2..5`) | `15,760` | 7 held-out pairs + unseen `K=5` (`32×32` / `64×64`) | `96.6%` (`117K` CNX) | **`89.1%` / `88.4%`** *(pairs **`89.2–96.5%`**, `K=5` **`69.4%`**)* | **0.989** |
+| **64×64 RGB Diffusion** | `diffusion_unet_64` (`3.99M`, 4-scale + 8h ViT) | `16,241` | 6 unseen `(color, garment)` pairs (`64×64` vs `32×32`) | `53.8%` col / `14.9%` shp | **`43.8%` col / `14.9%` shp / `2.8%` joint** *(up to **`16.7%`**)* | **0.950** |
+| **4-Layer Micro-LM** | `chargpt_4l` (`3.22M`, 4-layer `d=256` causal GPT) | `12,566` | 4 unseen `(syntax, schema)` held-out BPC $\downarrow$ | `3.26 BPC` | **`3.76 BPC`** *(SQL **`3.49`**, KV **`4.23`**)* | **0.980** |
+| **Trimodal Fusion** | `multimodal_fusion` (`4.08M`: `ViT-6L` + Audio + Text) | `16,317` | 3 isolated clean windows + inverse-entropy log-prob fusion | `79.8%` (`+4.8%` over 1 tower) | **`100%` on-manifold across 3 clean windows** | **0.989** |
+
+Full `v0.4.0` reports: [zero_shot_report_v4_26b_35b_loras.json](benchmarks/zero_shot_report_v4_26b_35b_loras.json), [zero_shot_report_v4_chat_lm_11m.json](benchmarks/zero_shot_report_v4_chat_lm_11m.json), [synthetic_11m_conversation.md](benchmarks/synthetic_11m_conversation.md), [zero_shot_report_v4_mini.json](benchmarks/zero_shot_report_v4_mini.json), and [context_scaling_v3.json](benchmarks/context_scaling_v3.json). Historical checkpoint tag: `ninachaubal/mvm-theta3b@v0.4`.
+
+---
+
+## `v0.3.0` — Dual-Manifold Eigen-Subspace Flow, 10 Model Slots & Static 50k Theta Atlas
+
+- **Dual-Manifold Flow (`SubspaceModeFlowNet` + Per-Row Semantic Head DiT):** Solved unordered hidden-neuron permutation collapse on generative and LoRA latents via orthonormal SVD eigen-weight bases + arbitrary-$K$ semantic head generation.
+- **Expanded to 10 Model Slots (`570` models, `≤ 2,048` native Theta tokens):** Added `embed_miniclip`, `diffusion_unet_32`, `tiny_chargpt_2l`, and `lora_qwen3_1p7b` alongside Vision, Audio, Text, Time-Series, Tabular, and LunarLander RL, plus automatic `theta_atlas.png` 50,000-model t-SNE rendering.
+
+### `v0.3.0` Full 10-Slot Benchmark (`≤ 2,048` Tokens, 52 Held-Out Prompts, $K=0$)
+
+| Slot / Family | Blueprint(s) (`<= 2,048` tok) | Evaluation Metric (52 Held-Out Tasks) | Baseline / Chance | Nearest-Train Copy | **`mvm` Zero-Shot ($K=0$)** | Theta-3B Ceiling | Manifold $R^2$ |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **Time-Series** | `timeseries_conv1d_ln` (206 tok) | 4-ch fault classification acc | 50.0% | 54.6% | **98.6%** | 100.0% | 0.987 |
+| **Tabular** | `tabular_mlp_ln` (396 tok) | UCI Wine / Digits / 6-factor acc | 50.0% | 83.1% | **94.1%** *(Wine **100%**)* | 94.7% | 0.987 |
+| **Vision** | `vision_convnext_pico` (1,388) + `vision_mini_vit` (1,454) | 120-concept CIFAR/Fashion (`K=2..5`) | 47.7% | 76.0% | **94.1%** *(`K=5` **92.2%**, ViT **91.8%**)* | 96.4% | 0.983 |
+| **Audio** | `audio_conv1d_ln` (222 tok) | Spoken Digits + ESC-50 (`K=2..5`) | 45.0% | 58.3% | **87.0%** *(Digits **95.0%**)* | 94.9% | 0.981 |
+| **Text / NLP** | `text_conv1d_ln` (334 tok) | Raw-string AG News + Emotion (`K=2..4`) | 45.0% | 47.9% | **82.4%** | 87.8% | 0.984 |
+| **RL Control** | `rl_policy_mlp` (139 tok) | Closed-loop LunarLander safe landings | 0.0% | 71.5% | **74.5%** *(2/3 tasks **100%**)* | — | 0.957 |
+| **Cross-Modal Embed** | `embed_miniclip` (1,153 tok) | **20-way** Image-to-Text Recall@1 | 5.0% | 43.1% | **42.4%** *(up to **67.7%**, 1-NN **70.2%**)* | 50.5% | 0.988 |
+| **Image Diffusion** | `diffusion_unet_32` (1,988 tok) | Unseen Color / Shape / Joint `32×32` hit | 16.7% / 12.5% / 2.1% | 1.0% joint | **71.4% color / 28.1% shape / 3.6% joint** *(up to **20.3%**)* | 80.7% joint | 0.982 |
+| **Tiny LLM** | `tiny_chargpt_2l` (1,956 tok) | Held-out Bits-Per-Character (lower = better) | 6.59 BPC | 2.68 BPC | **2.87 BPC** *(SQL **2.36**, JSON **2.60** < copy)* | 0.82 BPC | 0.977 |
+| **Qwen3-1.7B LoRA** | `lora_qwen3_1p7b` (1,568 tok) | Frozen `Qwen/Qwen3-1.7B` target NLL (lower = better) | 5.91 NLL (0% fmt) | 1.42 NLL | **3.36 NLL** *(down to **2.01**, **16.7%** strict JSON)* | — | 0.921 |
+
+Full `v0.3.0` reports: [zero_shot_report_v3.json](benchmarks/zero_shot_report_v3.json) and [nonclassifier_probe_v3.json](benchmarks/nonclassifier_probe_v3.json). Historical checkpoint tag: `ninachaubal/mvm-theta3b@v0.3`.
+
+---
+
+## `v0.2.1` & `v0.1.0` — Initial Weight-Space Classifiers, RL & Verifier Calibration
+
+- **`v0.2.1`:** Expanded from 4 to 6 modalities (`472` models across CIFAR-100, Fashion-MNIST, Spoken Digits, ESC-50, AG News, Emotion, UCI Tabular, and DAgger LunarLander RL) with symmetric class-permutation mirroring (`100%` Time-Series, `82.4%` Vision, `76.8%` Audio, `75.0%` LunarLander safe landings).
+- **`v0.1.0`:** Initial 4-modality `LapeFlowTransformer` (`167` specialists) and `ThetaVerifier` round-trip $R^2$ calibration separating on-manifold weights (`R² ≈ 0.85–0.99`) from Kaiming random init (`R² ≈ 0.37`) and prior-shell noise (`R² < 0`).

@@ -1922,11 +1922,24 @@ def _infer_blueprint_override_from_prompt(
     prompt: str,
     slot: str,
     size: str = "auto",
+    target_params: int | None = None,
 ) -> str | None:
     p = prompt.lower()
     norm_size = "micro" if size == "compact" else size
-    want_mini = (norm_size == "mini") or (norm_size == "auto" and _prompt_requests_mini(prompt))
-    if norm_size == "micro":
+    if target_params is None and norm_size == "auto":
+        m_p = re.search(
+            r"\b([0-9]+(?:\.[0-9]+)?)\s*([km])\s*(?:[- ]?(?:param|parameter|parameters|net|model|diffusion|unet|lora|adapter|cartridge|fusion))\b",
+            re.sub(r"\b(?:qwen\d*[- ]?\d+(?:\.\d+)?b(?:-a\d+b)?|gemma[- ]?\d*[- ]?\d+b|theta[- ]?\d+b|inkling[- ]?\d*(?:[- ]?mini)?)\b", "", p),
+        )
+        if m_p:
+            target_params = int(round(float(m_p.group(1)) * (1_000_000.0 if m_p.group(2) == "m" else 1_000.0)))
+
+    want_mini = (
+        (norm_size == "mini")
+        or (target_params is not None and target_params >= 1_400_000)
+        or (norm_size == "auto" and target_params is None and _prompt_requests_mini(prompt))
+    )
+    if norm_size == "micro" or (target_params is not None and target_params < 1_400_000 and norm_size == "auto"):
         want_mini = False
 
     if slot == "vision":
@@ -1940,12 +1953,18 @@ def _infer_blueprint_override_from_prompt(
         if want_mini or "64x64" in p:
             return "diffusion_unet_64"
     if slot == "tiny_lm":
-        if norm_size != "micro" and (
-            re.search(
-                r"\b(?:10m|11m|12m|chat_lm_11m|chat[-_ ]lm|chat[-_ ]llm|text[-_ ]llm|conversational|chatbot|dialogue|assistant|q&a|mini[-_ ]llama|llamachat)\b",
-                p,
+        if target_params is not None and target_params >= 6_500_000:
+            return "chat_lm_11m"
+        if (
+            norm_size != "micro"
+            and (target_params is None or target_params >= 6_500_000)
+            and (
+                re.search(
+                    r"\b(?:10m|11m|12m|chat_lm_11m|chat[-_ ]lm|chat[-_ ]llm|text[-_ ]llm|conversational|chatbot|dialogue|assistant|q&a|mini[-_ ]llama|llamachat)\b",
+                    p,
+                )
+                is not None
             )
-            is not None
         ):
             return "chat_lm_11m"
         if want_mini or "4-layer" in p or "chargpt_4l" in p or "chargpt-4l" in p:
@@ -2071,6 +2090,7 @@ def resolve_fusion_tower_blueprints(
     modalities: list[str] | None = None,
     preferred_slot_blueprints: dict[str, str] | None = None,
     size: str = "auto",
+    target_params: int | None = None,
 ) -> dict[str, str]:
     mods = [m.strip().lower() for m in (modalities or []) if m.strip()]
     if not mods:
@@ -2082,13 +2102,16 @@ def resolve_fusion_tower_blueprints(
             if len(mods) >= 2:
                 break
 
+    per_tower_budget = (target_params // max(len(mods), 1)) if target_params is not None else None
     tower_bps: dict[str, str] = {}
     for mod in mods:
         if mod not in FUSION_SUPPORTED_SLOTS:
             raise ValueError(
                 f"Unsupported fusion tower modality {mod!r}. Supported: {FUSION_SUPPORTED_SLOTS}"
             )
-        override = _infer_blueprint_override_from_prompt(prompt, mod, size=size)
+        override = _infer_blueprint_override_from_prompt(
+            prompt, mod, size=size, target_params=per_tower_budget
+        )
         if override is not None:
             tower_bps[mod] = override
         elif (
@@ -2111,6 +2134,7 @@ def route_prompt(
     modalities: list[str] | None = None,
     preferred_slot_blueprints: dict[str, str] | None = None,
     size: str = "auto",
+    target_params: int | None = None,
 ) -> BlueprintSpec:
     if modalities and len(modalities) >= 2 and slot == "auto" and blueprint_name is None:
         resolved_slot = "fusion"
@@ -2124,7 +2148,9 @@ def route_prompt(
             )
         resolved_slot = BLUEPRINT_CLASSES[blueprint_name][0]
     else:
-        override = _infer_blueprint_override_from_prompt(prompt, resolved_slot, size=size)
+        override = _infer_blueprint_override_from_prompt(
+            prompt, resolved_slot, size=size, target_params=target_params
+        )
         if override is not None:
             blueprint_name = override
         elif (
@@ -2155,6 +2181,7 @@ def route_prompt(
             modalities=modalities,
             preferred_slot_blueprints=preferred_slot_blueprints,
             size=size,
+            target_params=target_params,
         )
         arch_kwargs = {"tower_blueprints": tower_bps}
         input_spec = {
@@ -2214,17 +2241,38 @@ def get_menu_catalog() -> list[dict[str, Any]]:
 def format_menu_table() -> str:
     rows = get_menu_catalog()
     lines = [
-        "Model Vending Machine (mvm) Blueprint Menu",
-        "Scale ladder: micro (<1M) -> mini (1M-25M) -> [roadmap: small 25M-300M | base 300M-3B | large 3B-30B]",
-        "=" * 98,
-        f"{'Tier':8s}  {'Slot':11s}  {'Blueprint':23s}  {'Params':>11s}  {'Theta Tok':>10s}  {'Input / Family'}",
-        "-" * 98,
+        "Model Vending Machine (mvm) Unified Continuous Menu (50K -> 133M+ Params, W=1..256 Theta Windows)",
+        "Unified pipeline: prompt + optional --params / --layers -> nearest anchor -> latent block slide + Theseus CKA",
+        "=" * 102,
+        f"{'Band':8s}  {'Slot':11s}  {'Blueprint':23s}  {'Params':>11s}  {'Theta Tok':>10s}  {'Input / Family'}",
+        "-" * 102,
     ]
     for r in rows:
         lines.append(
             f"{r['tier'].upper():8s}  {r['slot']:11s}  {r['blueprint']:23s}  "
             f"{r['n_params']:11,d}  {r['n_theta_tokens']:10,d}  {r['input_type']}"
         )
-    lines.append("-" * 98)
-    lines.append("Tip: pass --size mini (or mention '64x64', '4-layer', '6-layer', 'full-module') for multi-million-param nets.")
+    lines.append("-" * 102)
+    lines.append(
+        "Continuous Blueprint-Free Hugging Face AutoConfig Families (50K -> 133M+ via SlidingBlock + Theseus)"
+    )
+    lines.append(
+        f"{'Family':11s}  {'Slot':10s}  {'Internal Anchors':25s}  {'AutoModel Class':34s}  {'Continuous Range'}"
+    )
+    lines.append("-" * 102)
+    for fam, sl, anc, acls, cdesc in (
+        ("vit", "vision", "hf_vit (1.8M) + hf_vit_small (25.3M)", "AutoModelForImageClassification", "100K - 60M+ (--params / --layers)"),
+        ("convnextv2", "vision", "hf_convnextv2 (2.68M)", "AutoModelForImageClassification", "200K - 15M+ (--params / --morph-from vit)"),
+        ("bert", "text", "hf_bert (3.82M)", "AutoModelForSequenceClassification", "400K - 20M+ (--params / --layers)"),
+        ("whisper", "audio", "hf_whisper (3.46M)", "AutoModelForAudioClassification", "400K - 20M+ (--params / --layers)"),
+        ("llama", "tiny_lm", "hf_llama (11M) + hf_llama_small (38.5M)", "AutoModelForCausalLM", "2M - 133M+ (--params / --layers)"),
+    ):
+        lines.append(f"{fam:11s}  {sl:10s}  {anc:25s}  {acls:34s}  {cdesc}")
+    lines.append("-" * 102)
+    lines.append(
+        "Tips: pass --params (e.g. '600K', '8M', '50M') or --layers to synthesize any size along one continuous pipeline;"
+    )
+    lines.append(
+        "      --hf-auto outputs pure transformers AutoModel directories (trust_remote_code=False) with zero mvm dependency."
+    )
     return "\n".join(lines)

@@ -15,7 +15,7 @@ def main() -> int:
     parser.add_argument(
         "--checkpoint-dir",
         type=Path,
-        default=ROOT / "checkpoints" / "mvm-theta3b-v0.4",
+        default=ROOT / "checkpoints" / "mvm-theta3b-v0.5",
         help="Local checkpoint directory containing config.json, *.safetensors, and README.md.",
     )
     parser.add_argument(
@@ -50,7 +50,7 @@ def main() -> int:
     parser.add_argument(
         "--commit-message",
         type=str,
-        default="Upload mvm-theta3b v0.4 (19 blueprints / 832 models: 11.01M Chat LLM + 26.4B-35B LoRAs + mini tier)",
+        default="Upload mvm-theta3b v0.5 (26 families / 1,072 models: AutoConfig + Network of Theseus + 25M-50.35M sliding-window)",
         help="Commit message on Hugging Face Hub.",
     )
     parser.add_argument(

@@ -27,6 +27,8 @@ class FlowGeneratorConfig:
     subspace_rank: int = 48
     subspace_layers: int = 4
     max_blueprints: int = 32
+    sliding_block_rank: int = 32
+    sliding_block_layers: int = 4
 
 
 class Sinusoidal1D(nn.Module):
@@ -233,6 +235,150 @@ class SubspaceModeFlowNet(nn.Module):
         if mode_mask is not None:
             v = v * mode_mask.to(v.dtype)
         return v
+
+
+class SlidingBlockFlowNet(nn.Module):
+    """Cross-Window Block-Stream Conditional Flow Matching Transformer for 25M-300M+ `small`-tier nets.
+
+    Represents an L-layer Transformer as a coupled sequence of `1 + L` window coordinate vectors
+    `[c_nonblock, c_block_0, ..., c_block_{L-1}]` in `[B, 1 + L, R_max]`, sharing one orthonormal
+    per-block basis `Phi_blk` across all repeater layers while conditioning each block window on
+    continuous normalized depth `tau_l = l / max(L - 1, 1)` and cross-attending to BGE prompt tokens.
+    Enables O(1) per-family basis memory and direct zero-shot synthesis across arbitrary layer counts `L`.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        num_layers: int = 4,
+        max_rank: int = 32,
+        max_blueprints: int = 32,
+        mlp_ratio: int = 4,
+    ) -> None:
+        super().__init__()
+        self.max_rank = max_rank
+        self.max_blueprints = max_blueprints
+        self.c_in = nn.Linear(max_rank, d_model)
+        self.role_emb = nn.Embedding(2, d_model)  # 0 = stem+top window, 1 = repeater block window
+        self.bp_role_emb = nn.Embedding(max_blueprints * 2, d_model)
+        self.bp_cond_emb = nn.Embedding(max_blueprints, d_model)
+        self.depth_sin = Sinusoidal1D(d_model)
+        self.depth_mlp = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        nn.init.normal_(self.role_emb.weight, std=0.02)
+        nn.init.normal_(self.bp_role_emb.weight, std=0.02)
+        nn.init.normal_(self.bp_cond_emb.weight, std=0.02)
+
+        self.blocks = nn.ModuleList(
+            [
+                DiTFlowBlock(d_model=d_model, num_heads=num_heads, mlp_ratio=mlp_ratio)
+                for _ in range(num_layers)
+            ]
+        )
+        self.final_norm = nn.LayerNorm(d_model, elementwise_affine=False, eps=1e-6)
+        self.final_adaln = nn.Sequential(nn.SiLU(), nn.Linear(d_model, 2 * d_model))
+        self.v_out = nn.Linear(d_model, max_rank)
+        nn.init.zeros_(self.final_adaln[-1].weight)
+        nn.init.zeros_(self.final_adaln[-1].bias)
+        nn.init.zeros_(self.v_out.weight)
+        nn.init.zeros_(self.v_out.bias)
+
+    def forward(
+        self,
+        c_seq: torch.Tensor,
+        bp_ids: torch.Tensor,
+        cond_base: torch.Tensor,
+        prompt_ctx: torch.Tensor,
+        prompt_mask: torch.Tensor | None = None,
+        window_valid_mask: torch.Tensor | None = None,
+        mode_mask: torch.Tensor | None = None,
+        num_blocks_vec: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b, w_len, _ = c_seq.shape
+        n_blk_max = max(w_len - 1, 1)
+        bp_clamped = bp_ids.long().clamp(0, self.max_blueprints - 1)
+
+        roles = torch.ones((b, w_len), dtype=torch.long, device=c_seq.device)
+        roles[:, 0] = 0
+        bp_role_idx = bp_clamped.unsqueeze(1) * 2 + roles
+
+        if num_blocks_vec is not None:
+            denom = (num_blocks_vec.float() - 1.0).clamp(min=1.0).view(b, 1)
+        else:
+            denom = torch.full((b, 1), float(max(n_blk_max - 1, 1)), device=c_seq.device)
+        blk_idx = torch.arange(n_blk_max, device=c_seq.device, dtype=torch.float32).unsqueeze(0)
+        taus_blk = (blk_idx / denom).clamp(0.0, 1.0)
+        taus = torch.cat([torch.zeros((b, 1), device=c_seq.device), taus_blk[:, : w_len - 1]], dim=1)
+        depth_e = self.depth_mlp(self.depth_sin(taus * 1000.0)).to(c_seq.dtype)
+        # Zero depth embedding on window 0 (stem+top)
+        depth_e[:, 0, :] = 0.0
+
+        x = (
+            self.c_in(c_seq)
+            + self.role_emb(roles).to(c_seq.dtype)
+            + self.bp_role_emb(bp_role_idx).to(c_seq.dtype)
+            + depth_e
+        )
+        cond = cond_base + self.bp_cond_emb(bp_clamped).to(c_seq.dtype)
+        for blk in self.blocks:
+            x = blk(
+                x,
+                cond,
+                prompt_ctx=prompt_ctx,
+                prompt_mask=prompt_mask,
+                valid_mask=window_valid_mask,
+            )
+        shift, scale = self.final_adaln(cond).chunk(2, dim=-1)
+        x = _modulate(self.final_norm(x), shift, scale)
+        v = self.v_out(x)
+        if mode_mask is not None:
+            v = v * mode_mask.to(v.dtype)
+        if window_valid_mask is not None:
+            v = v * window_valid_mask.unsqueeze(-1).to(v.dtype)
+        return v
+
+
+def partition_sliding_block_masks(
+    pos: torch.Tensor,
+    reference_state_dict: dict[str, torch.Tensor],
+    layer_prefix: str,
+) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]:
+    """Partition `[N_tok]` into `(nonblock_body_mask, [block_0_mask .. block_{L-1}_mask], head_mask)`."""
+    body_mask, head_mask = split_body_and_head_masks(pos, reference_state_dict)
+    floating_keys = [
+        k
+        for k, v in reference_state_dict.items()
+        if torch.is_tensor(v) and v.is_floating_point() and v.numel() > 0
+    ]
+    layer_col = pos[:, 0].long()
+    by_block: dict[int, list[int]] = {}
+    for layer_idx, key_name in enumerate(floating_keys):
+        if key_name.startswith(layer_prefix):
+            rest = key_name[len(layer_prefix) :]
+            head_seg = rest.split(".", 1)[0]
+            if head_seg.isdigit():
+                by_block.setdefault(int(head_seg), []).append(layer_idx)
+
+    if not by_block:
+        return body_mask, [], head_mask
+
+    n_blocks = max(by_block.keys()) + 1
+    block_masks: list[torch.Tensor] = []
+    any_block = torch.zeros_like(body_mask)
+    for b_idx in range(n_blocks):
+        m_b = torch.zeros_like(body_mask)
+        for lid in by_block.get(b_idx, []):
+            m_b |= layer_col == lid
+        m_b &= body_mask
+        block_masks.append(m_b)
+        any_block |= m_b
+
+    nonblock_body = body_mask & (~any_block)
+    return nonblock_body, block_masks, head_mask
 
 
 def split_body_and_head_masks(
@@ -447,6 +593,14 @@ class LapeFlowTransformer(nn.Module):
             num_heads=config.num_heads,
             num_layers=config.subspace_layers,
             max_rank=config.subspace_rank,
+            max_blueprints=config.max_blueprints,
+            mlp_ratio=config.mlp_ratio,
+        )
+        self.sliding_block_net = SlidingBlockFlowNet(
+            d_model=d,
+            num_heads=config.num_heads,
+            num_layers=config.sliding_block_layers,
+            max_rank=config.sliding_block_rank,
             max_blueprints=config.max_blueprints,
             mlp_ratio=config.mlp_ratio,
         )
@@ -684,6 +838,82 @@ class LapeFlowTransformer(nn.Module):
         per_sample = (sq * w).sum(dim=-1) / w.sum(dim=-1).clamp(min=1.0)
         return per_sample.mean()
 
+    def forward_sliding_blocks(
+        self,
+        c_seq_t: torch.Tensor,
+        t: torch.Tensor,
+        bp_ids: torch.Tensor,
+        prompt_emb: torch.Tensor | None,
+        prompt_tokens: torch.Tensor | None = None,
+        prompt_mask: torch.Tensor | None = None,
+        window_valid_mask: torch.Tensor | None = None,
+        mode_mask: torch.Tensor | None = None,
+        num_blocks_vec: torch.Tensor | None = None,
+        force_unconditional: bool = False,
+    ) -> torch.Tensor:
+        b = c_seq_t.shape[0]
+        p_pool, p_ctx, p_mask, _ = self._prepare_prompt_context(
+            b=b,
+            l=1,
+            dtype=c_seq_t.dtype,
+            device=c_seq_t.device,
+            prompt_emb=prompt_emb,
+            prompt_tokens=prompt_tokens,
+            prompt_mask=prompt_mask,
+            token_sem=None,
+            force_unconditional=force_unconditional,
+        )
+        t_cond = self.time_mlp(self.time_sin(t * 1000.0)).to(c_seq_t.dtype)
+        p_cond = self.prompt_mlp(p_pool)
+        cond_base = t_cond + p_cond
+        return self.sliding_block_net(
+            c_seq=c_seq_t,
+            bp_ids=bp_ids,
+            cond_base=cond_base,
+            prompt_ctx=p_ctx,
+            prompt_mask=p_mask,
+            window_valid_mask=window_valid_mask,
+            mode_mask=mode_mask,
+            num_blocks_vec=num_blocks_vec,
+        )
+
+    def compute_sliding_block_flow_loss(
+        self,
+        c_seq_target: torch.Tensor,
+        bp_ids: torch.Tensor,
+        window_valid_mask: torch.Tensor,
+        mode_mask: torch.Tensor,
+        num_blocks_vec: torch.Tensor,
+        prompt_emb: torch.Tensor,
+        prompt_tokens: torch.Tensor | None = None,
+        prompt_mask: torch.Tensor | None = None,
+        mode_weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b = c_seq_target.shape[0]
+        c_0 = torch.randn_like(c_seq_target)
+        u = torch.randn(b, device=c_seq_target.device)
+        t = torch.sigmoid(u).clamp(1e-4, 1.0 - 1e-4)
+        tv = t.view(b, 1, 1)
+        c_t = (1.0 - tv) * c_0 + tv * c_seq_target
+        v_target = c_seq_target - c_0
+
+        v_pred = self.forward_sliding_blocks(
+            c_seq_t=c_t,
+            t=t,
+            bp_ids=bp_ids,
+            prompt_emb=prompt_emb,
+            prompt_tokens=prompt_tokens,
+            prompt_mask=prompt_mask,
+            window_valid_mask=window_valid_mask,
+            mode_mask=mode_mask,
+            num_blocks_vec=num_blocks_vec,
+        )
+        sq = (v_pred - v_target).pow(2)
+        active = mode_mask.float() * window_valid_mask.unsqueeze(-1).float()
+        w = active if mode_weights is None else (mode_weights * active)
+        per_sample = (sq * w).sum(dim=(1, 2)) / w.sum(dim=(1, 2)).clamp(min=1.0)
+        return per_sample.mean()
+
     def compute_flow_loss(
         self,
         z_target_raw: torch.Tensor,
@@ -880,6 +1110,229 @@ class LapeFlowTransformer(nn.Module):
         delta_flat = (c_act * scales) @ basis_vh
         return mean_body + delta_flat.reshape_as(mean_body)
 
+    @staticmethod
+    def _dequantize_basis(sub_dict: dict[str, Any], vh_key: str, scale_key: str, r_eff: int) -> torch.Tensor:
+        raw_vh = sub_dict[vh_key]
+        if raw_vh.dtype == torch.int8 and scale_key in sub_dict:
+            row_sc = sub_dict[scale_key].float().cpu()[:r_eff].unsqueeze(1)
+            return raw_vh[:r_eff].float().cpu() * row_sc
+        return raw_vh.float().cpu()[:r_eff]
+
+    @torch.inference_mode()
+    def _sample_sliding_blocks_body(
+        self,
+        sb_spec: dict[str, Any],
+        nonblock_mask: torch.Tensor,
+        block_masks: list[torch.Tensor],
+        total_tokens: int,
+        prompt_emb: torch.Tensor,
+        prompt_tokens: torch.Tensor | None,
+        prompt_mask: torch.Tensor | None,
+        steps: int,
+        cfg_scale: float,
+        seed: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Synthesize arbitrary-depth `small`-tier body latents via SlidingBlockFlowNet."""
+        device = next(self.parameters()).device
+        dtype = next(self.parameters()).dtype
+        r_max = self.config.sliding_block_rank
+        bp_id = int(sb_spec["bp_id"])
+        r_nb = int(sb_spec["r_nb"])
+        r_blk = int(sb_spec["r_blk"])
+        n_blocks = len(block_masks)
+        w_len = 1 + n_blocks
+
+        p_emb = (prompt_emb.unsqueeze(0) if prompt_emb.ndim == 1 else prompt_emb).to(device=device, dtype=dtype)
+        p_tok = (
+            (prompt_tokens.unsqueeze(0) if prompt_tokens.ndim == 2 else prompt_tokens).to(device=device, dtype=dtype)
+            if prompt_tokens is not None
+            else None
+        )
+        p_mask = (
+            (prompt_mask.unsqueeze(0) if prompt_mask.ndim == 1 else prompt_mask).to(device=device)
+            if prompt_mask is not None
+            else None
+        )
+
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        c = torch.randn((1, w_len, r_max), generator=gen, dtype=torch.float32).to(device=device, dtype=dtype)
+        mode_mask = torch.zeros((1, w_len, r_max), dtype=torch.bool, device=device)
+        mode_mask[:, 0, :r_nb] = True
+        if n_blocks > 0:
+            mode_mask[:, 1:, :r_blk] = True
+        win_valid = torch.ones((1, w_len), dtype=torch.bool, device=device)
+        n_blk_vec = torch.tensor([n_blocks], dtype=torch.long, device=device)
+        c = c * mode_mask.to(c.dtype)
+        bp_ids = torch.tensor([bp_id], dtype=torch.long, device=device)
+
+        dt = 1.0 / max(steps, 1)
+
+        def guided_vs(c_cur: torch.Tensor, t_scalar: float) -> torch.Tensor:
+            t_vec = torch.full((1,), t_scalar, device=device, dtype=torch.float32)
+            v_cond = self.forward_sliding_blocks(
+                c_cur,
+                t_vec,
+                bp_ids,
+                p_emb,
+                prompt_tokens=p_tok,
+                prompt_mask=p_mask,
+                window_valid_mask=win_valid,
+                mode_mask=mode_mask,
+                num_blocks_vec=n_blk_vec,
+                force_unconditional=False,
+            )
+            if abs(cfg_scale - 1.0) < 1e-5:
+                return v_cond
+            v_uncond = self.forward_sliding_blocks(
+                c_cur,
+                t_vec,
+                bp_ids,
+                None,
+                window_valid_mask=win_valid,
+                mode_mask=mode_mask,
+                num_blocks_vec=n_blk_vec,
+                force_unconditional=True,
+            )
+            return v_uncond + cfg_scale * (v_cond - v_uncond)
+
+        for step_idx in range(max(steps, 1)):
+            t0 = step_idx * dt
+            v0 = guided_vs(c, t0)
+            c_mid = c + 0.5 * dt * v0
+            v_mid = guided_vs(c_mid, min(t0 + 0.5 * dt, 1.0))
+            c = c + dt * v_mid
+
+        c_cpu = c[0].float().cpu()
+        out = torch.zeros((total_tokens, self.config.latent_dim), dtype=torch.float32)
+        filled_mask = torch.zeros(total_tokens, dtype=torch.bool)
+
+        # 1. Reconstruct non-block stem + top norm/lm_head latents
+        nb_mean = sb_spec["nb_mean"].float().cpu()
+        nb_scales = sb_spec["nb_scales"].float().cpu()[:r_nb]
+        nb_vh = self._dequantize_basis(sb_spec, "nb_basis_vh", "nb_basis_vh_row_scale", r_nb)
+        nb_delta = (c_cpu[0, :r_nb] * nb_scales) @ nb_vh
+        out[nonblock_mask] = nb_mean + nb_delta.reshape_as(nb_mean)
+        filled_mask |= nonblock_mask
+
+        # 2. Reconstruct each repeater block l in 0 .. n_blocks - 1 with norm-preserving depth interpolation
+        depth_means = sb_spec["depth_means"].float().cpu()  # [L_anchor, T_blk, 128]
+        l_anchor = int(depth_means.shape[0])
+        blk_scales = sb_spec["blk_scales"].float().cpu()[:r_blk]
+        blk_vh = self._dequantize_basis(sb_spec, "blk_basis_vh", "blk_basis_vh_row_scale", r_blk)
+
+        for l_idx, b_mask in enumerate(block_masks):
+            tau = l_idx / float(max(n_blocks - 1, 1))
+            alpha = tau * float(max(l_anchor - 1, 0))
+            i0 = min(l_anchor - 1, max(0, int(math.floor(alpha))))
+            i1 = min(l_anchor - 1, i0 + 1)
+            w = alpha - float(i0)
+            if i0 == i1 or abs(w) < 1e-6:
+                mu_l = depth_means[i0]
+            else:
+                m0, m1 = depth_means[i0], depth_means[i1]
+                target_norm = (1.0 - w) * m0.norm(dim=-1, keepdim=True) + w * m1.norm(dim=-1, keepdim=True)
+                raw_interp = (1.0 - w) * m0 + w * m1
+                mu_l = raw_interp * (target_norm / raw_interp.norm(dim=-1, keepdim=True).clamp(min=1e-6))
+
+            blk_delta = (c_cpu[1 + l_idx, :r_blk] * blk_scales) @ blk_vh
+            out[b_mask] = mu_l + blk_delta.reshape_as(mu_l)
+            filled_mask |= b_mask
+
+        return out, filled_mask
+
+    @torch.inference_mode()
+    def _sample_unified_body_and_head(
+        self,
+        *,
+        blueprint_name: str,
+        pos_2d: torch.Tensor,
+        lape_2d: torch.Tensor,
+        reference_state_dict: dict[str, torch.Tensor],
+        prompt_emb: torch.Tensor,
+        prompt_tokens: torch.Tensor | None,
+        prompt_mask: torch.Tensor | None,
+        tsem_2d: torch.Tensor | None,
+        tmean_2d: torch.Tensor | None,
+        tstd_2d: torch.Tensor | None,
+        steps: int,
+        cfg_scale: float,
+        seed: int,
+    ) -> torch.Tensor | None:
+        """Unified block-stream body + per-row semantic head synthesis across L>=1 repeater blocks and L=0 trunks."""
+        entry = self.prior_bank.get(blueprint_name) if self.prior_bank else None
+        if not entry:
+            return None
+
+        out: torch.Tensor | None = None
+        head_mask: torch.Tensor | None = None
+
+        if "sliding_blocks" in entry:
+            sb_spec = entry["sliding_blocks"]
+            nb_mask, blk_masks, h_mask = partition_sliding_block_masks(
+                pos_2d, reference_state_dict, str(sb_spec["layer_prefix"])
+            )
+            t_nb_expected = int(sb_spec["nb_mean"].shape[0])
+            t_blk_expected = int(sb_spec["depth_means"].shape[1])
+            if (
+                len(blk_masks) >= 1
+                and int(nb_mask.sum().item()) == t_nb_expected
+                and all(int(bm.sum().item()) == t_blk_expected for bm in blk_masks)
+            ):
+                out, _ = self._sample_sliding_blocks_body(
+                    sb_spec=sb_spec,
+                    nonblock_mask=nb_mask,
+                    block_masks=blk_masks,
+                    total_tokens=pos_2d.shape[0],
+                    prompt_emb=prompt_emb,
+                    prompt_tokens=prompt_tokens,
+                    prompt_mask=prompt_mask,
+                    steps=steps,
+                    cfg_scale=cfg_scale,
+                    seed=seed,
+                )
+                head_mask = h_mask
+
+        if out is None and "subspace" in entry:
+            # L=0 single-trunk boundary case of block-subspace synthesis
+            sub_spec = entry["subspace"]
+            body_mask, h_mask = split_body_and_head_masks(pos_2d, reference_state_dict)
+            n_body = int(body_mask.sum().item())
+            if n_body == int(sub_spec["mean_body"].shape[0]):
+                out = torch.empty((pos_2d.shape[0], self.config.latent_dim), dtype=torch.float32)
+                if n_body > 0:
+                    out[body_mask] = self._sample_subspace_body(
+                        sub_spec=sub_spec,
+                        prompt_emb=prompt_emb,
+                        prompt_tokens=prompt_tokens,
+                        prompt_mask=prompt_mask,
+                        steps=steps,
+                        cfg_scale=cfg_scale,
+                        seed=seed,
+                    )
+                head_mask = h_mask
+
+        if out is None:
+            return None
+
+        if head_mask is not None and bool(head_mask.any()):
+            pos_head = pos_2d[head_mask].clone()
+            # Clamp unseen high-arity classifier row indices into trained sinusoidal support while keeping per-row BGE token_sem distinct
+            pos_head[:, 1] = pos_head[:, 1].clamp(max=9)
+            out[head_mask] = self._sample_token_subset(
+                pos=pos_head,
+                lape=lape_2d[head_mask],
+                prompt_emb=prompt_emb,
+                prompt_tokens=prompt_tokens,
+                prompt_mask=prompt_mask,
+                token_sem=tsem_2d[head_mask] if tsem_2d is not None else None,
+                tok_mean=tmean_2d[head_mask] if tmean_2d is not None else None,
+                tok_std=tstd_2d[head_mask] if tstd_2d is not None else None,
+                steps=steps,
+                cfg_scale=cfg_scale,
+                seed=seed + 17,
+            )
+        return out
+
     @torch.inference_mode()
     def sample(
         self,
@@ -897,50 +1350,31 @@ class LapeFlowTransformer(nn.Module):
         blueprint_name: str | None = None,
         reference_state_dict: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Synthesize full single-window Theta latents `[L, 128]` via Dual-Manifold Rectified Flow."""
+        """Synthesize Theta latents `[T, 128]` across 1..W windows via unified block-stream + semantic head flow."""
         pos_2d = pos.squeeze(0) if pos.ndim == 3 else pos
         lape_2d = lape.squeeze(0) if lape.ndim == 3 else lape
         tsem_2d = token_sem.squeeze(0) if (token_sem is not None and token_sem.ndim == 3) else token_sem
         tmean_2d = tok_mean.squeeze(0) if (tok_mean is not None and tok_mean.ndim == 3) else tok_mean
         tstd_2d = tok_std.squeeze(0) if (tok_std is not None and tok_std.ndim == 3) else tok_std
 
-        if (
-            blueprint_name is not None
-            and reference_state_dict is not None
-            and self.prior_bank
-            and blueprint_name in self.prior_bank
-            and "subspace" in self.prior_bank[blueprint_name]
-        ):
-            sub_spec = self.prior_bank[blueprint_name]["subspace"]
-            body_mask, head_mask = split_body_and_head_masks(pos_2d, reference_state_dict)
-            n_body = int(body_mask.sum().item())
-            if n_body == int(sub_spec["mean_body"].shape[0]):
-                out = torch.empty((pos_2d.shape[0], self.config.latent_dim), dtype=torch.float32)
-                if n_body > 0:
-                    out[body_mask] = self._sample_subspace_body(
-                        sub_spec=sub_spec,
-                        prompt_emb=prompt_emb,
-                        prompt_tokens=prompt_tokens,
-                        prompt_mask=prompt_mask,
-                        steps=steps,
-                        cfg_scale=cfg_scale,
-                        seed=seed,
-                    )
-                if bool(head_mask.any()):
-                    out[head_mask] = self._sample_token_subset(
-                        pos=pos_2d[head_mask],
-                        lape=lape_2d[head_mask],
-                        prompt_emb=prompt_emb,
-                        prompt_tokens=prompt_tokens,
-                        prompt_mask=prompt_mask,
-                        token_sem=tsem_2d[head_mask] if tsem_2d is not None else None,
-                        tok_mean=tmean_2d[head_mask] if tmean_2d is not None else None,
-                        tok_std=tstd_2d[head_mask] if tstd_2d is not None else None,
-                        steps=steps,
-                        cfg_scale=cfg_scale,
-                        seed=seed + 17,
-                    )
-                return out
+        if blueprint_name is not None and reference_state_dict is not None:
+            unified = self._sample_unified_body_and_head(
+                blueprint_name=blueprint_name,
+                pos_2d=pos_2d,
+                lape_2d=lape_2d,
+                reference_state_dict=reference_state_dict,
+                prompt_emb=prompt_emb,
+                prompt_tokens=prompt_tokens,
+                prompt_mask=prompt_mask,
+                tsem_2d=tsem_2d,
+                tmean_2d=tmean_2d,
+                tstd_2d=tstd_2d,
+                steps=steps,
+                cfg_scale=cfg_scale,
+                seed=seed,
+            )
+            if unified is not None:
+                return unified
 
         return self._sample_token_subset(
             pos=pos_2d,
@@ -1183,6 +1617,47 @@ def _flatten_prior_bank(
                     s_man[sk] = tkey
             bp_man["subspace"] = s_man
 
+        sb = entry.get("sliding_blocks")
+        if isinstance(sb, dict):
+            sb_man: dict[str, Any] = {
+                "bp_id": int(sb["bp_id"]),
+                "r_nb": int(sb["r_nb"]),
+                "r_blk": int(sb["r_blk"]),
+                "anchor_num_layers": int(sb["anchor_num_layers"]),
+                "layer_prefix": str(sb["layer_prefix"]),
+            }
+            for sbk in (
+                "nb_mean",
+                "nb_basis_vh",
+                "nb_basis_vh_row_scale",
+                "nb_scales",
+                "depth_means",
+                "blk_basis_vh",
+                "blk_basis_vh_row_scale",
+                "blk_scales",
+                "mode_weights",
+            ):
+                if sbk in sb and torch.is_tensor(sb[sbk]):
+                    t_val = sb[sbk].detach().cpu().contiguous()
+                    if sbk in ("nb_basis_vh", "blk_basis_vh") and t_val.is_floating_point() and t_val.numel() >= 4_000_000 and f"{sbk}_row_scale" not in sb:
+                        vf = t_val.float()
+                        row_max = vf.abs().amax(dim=1, keepdim=True).clamp(min=1e-12)
+                        row_sc = (row_max / 127.0).squeeze(1).contiguous()
+                        q_vh = torch.round(vf / row_max * 127.0).clamp(-127, 127).to(torch.int8).contiguous()
+                        tkey_q = f"{bp_name}::sliding_blocks::{sbk}"
+                        tkey_s = f"{bp_name}::sliding_blocks::{sbk}_row_scale"
+                        tensors[tkey_q] = q_vh
+                        tensors[tkey_s] = row_sc
+                        sb_man[sbk] = tkey_q
+                        sb_man[f"{sbk}_row_scale"] = tkey_s
+                        continue
+                    if sbk in ("nb_mean", "depth_means") and t_val.dtype == torch.float32 and t_val.numel() > 65536:
+                        t_val = t_val.to(torch.bfloat16)
+                    tkey = f"{bp_name}::sliding_blocks::{sbk}"
+                    tensors[tkey] = t_val
+                    sb_man[sbk] = tkey
+            bp_man["sliding_blocks"] = sb_man
+
         manifest[bp_name] = bp_man
     return manifest, tensors
 
@@ -1217,6 +1692,30 @@ def _unflatten_prior_bank(
                 if sk in s_man and s_man[sk] in tensors:
                     sub[sk] = tensors[s_man[sk]]
             entry["subspace"] = sub
+
+        if "sliding_blocks" in bp_man:
+            sb_man = bp_man["sliding_blocks"]
+            sb_out: dict[str, Any] = {
+                "bp_id": int(sb_man["bp_id"]),
+                "r_nb": int(sb_man["r_nb"]),
+                "r_blk": int(sb_man["r_blk"]),
+                "anchor_num_layers": int(sb_man["anchor_num_layers"]),
+                "layer_prefix": str(sb_man["layer_prefix"]),
+            }
+            for sbk in (
+                "nb_mean",
+                "nb_basis_vh",
+                "nb_basis_vh_row_scale",
+                "nb_scales",
+                "depth_means",
+                "blk_basis_vh",
+                "blk_basis_vh_row_scale",
+                "blk_scales",
+                "mode_weights",
+            ):
+                if sbk in sb_man and sb_man[sbk] in tensors:
+                    sb_out[sbk] = tensors[sb_man[sbk]]
+            entry["sliding_blocks"] = sb_out
 
         prior_bank[bp_name] = entry
     return prior_bank

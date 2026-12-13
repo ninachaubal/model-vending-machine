@@ -187,7 +187,7 @@ def main() -> None:
         font=f_sub,
     )
 
-    badge_txt = "K = 0 GRADIENT STEPS  ·  MICRO (<1M) & MINI (1.1M–11.0M) TIERS  ·  11M LLM & 26B–35B LORAS"
+    badge_txt = "ZERO TRAINING DATA (K = 0)  ·  CONTINUOUS 50K → 133M+ PARAMS  ·  HF AUTOCONFIG + THESEUS CKA"
     bw = draw.textlength(badge_txt, font=f_badge) / SCALE + 28
     bx0 = 1562 - bw
     draw.rounded_rectangle((s(bx0), s(30), s(1562), s(58)), radius=s(7), fill=C_PANEL, outline=C_LINE, width=s(1.5))
@@ -202,16 +202,16 @@ def main() -> None:
     # STAGE 01: PROMPT & BLUEPRINT ROUTER (x: 38 -> 372)
     # =========================================================================
     c1_x0, c1_x1 = 38, 372
-    draw_stage_card(draw, c1_x0, cy0, c1_x1, cy1, "01", "Prompt & Blueprint Router", C_INK)
+    draw_stage_card(draw, c1_x0, cy0, c1_x1, cy1, "01", "Prompt & Topology Planner", C_INK)
 
     # Terminal box
     tx0, ty0, tx1, ty1 = c1_x0 + 16, cy0 + 60, c1_x1 - 16, cy0 + 150
     draw.rounded_rectangle((s(tx0), s(ty0), s(tx1), s(ty1)), radius=s(9), fill=C_TERM)
     f_term_cmd = load_font(11.5, bold=True, mono=True)
     f_term = load_font(11, bold=False, mono=True)
-    draw.text((s(tx0 + 13), s(ty0 + 12)), "$ mvm --prompt \\", fill=C_TERM_ACC, font=f_term_cmd)
-    draw.text((s(tx0 + 13), s(ty0 + 32)), '  "Gemma-4-31B LoRA cartridge', fill=C_TERM_TEXT, font=f_term)
-    draw.text((s(tx0 + 13), s(ty0 + 50)), '   for strict JSON cards" \\', fill=C_TERM_TEXT, font=f_term)
+    draw.text((s(tx0 + 13), s(ty0 + 12)), "$ mvm --params 50M \\", fill=C_TERM_ACC, font=f_term_cmd)
+    draw.text((s(tx0 + 13), s(ty0 + 32)), '  --prompt "8-layer Llama chat', fill=C_TERM_TEXT, font=f_term)
+    draw.text((s(tx0 + 13), s(ty0 + 50)), '   LLM for ocean ecology" \\', fill=C_TERM_TEXT, font=f_term)
     draw.text((s(tx0 + 13), s(ty0 + 68)), "  --out ./m1", fill=C_TERM_ACC, font=f_term_cmd)
 
     # BGE Prompt Encoder subbox
@@ -239,34 +239,34 @@ def main() -> None:
         cy0 + 282,
         c1_x1 - 16,
         cy0 + 388,
-        "Stateless Blueprint",
+        "Topology Router",
         [
-            "Routes prompt + --size → tier:",
-            "• micro (≤2K) & mini (4.3K–43K tok)",
-            "• LAPE [L, 512] + 3D pos (l, r, c)",
+            "Native HF AutoConfig or Specialty Slot:",
+            "• Continuous 50K → 133M+ (W = 1..256)",
+            "• LAPE [T, 512] + 3D pos (≤ 524K tok)",
         ],
         accent=C_INK2,
         bg=C_SUBCARD,
-        tag="LAPE ≤43K",
+        tag="AUTO / LAPE",
     )
 
-    # 10 Model Slots pill grid
+    # Supported Families pill grid
     gx0, gy0, gx1, gy1 = c1_x0 + 16, cy0 + 404, c1_x1 - 16, cy1 - 16
     draw.rounded_rectangle((s(gx0), s(gy0), s(gx1), s(gy1)), radius=s(9), fill=C_SUBCARD, outline=C_LINE, width=s(1.4))
-    f_sh = load_font(11.5, bold=True, mono=True)
-    draw.text((s(gx0 + 12), s(gy0 + 10)), "11 SLOTS · 19 BLUEPRINTS (832 MODELS)", fill=C_MUTED, font=f_sh)
+    f_sh = load_font(11.0, bold=True, mono=True)
+    draw.text((s(gx0 + 12), s(gy0 + 10)), "SUPPORTED ARCHITECTURES & MODALITIES", fill=C_MUTED, font=f_sh)
 
     slots_grid = [
-        ("vision (CNX/ViT6)", C_BLUE),
-        ("embed (MiniCLIP)", C_TEAL),
-        ("audio (16kHz)", C_PURPLE),
-        ("diffusion (32/64)", C_TERRA),
-        ("text (raw NLP)", C_SAGE),
-        ("tiny_lm (2L..11M)", C_SAGE),
-        ("timeseries (4-ch)", C_BLUE),
-        ("lora (26.4B–35B)", "#b54f7a"),
-        ("tabular & rl", "#a8822a"),
-        ("fusion (2..5-mod)", C_BEACON),
+        ("HF Llama LLM", C_TERRA),
+        ("HF ViT Vision", C_BLUE),
+        ("HF BERT & Whisper", C_SAGE),
+        ("HF ConvNeXtV2", C_TEAL),
+        ("Theseus CKA Morph", C_PURPLE),
+        ("PEFT LoRA (1.7–35B)", "#b54f7a"),
+        ("Image Diffusion", C_TERRA),
+        ("MiniCLIP Embed", C_TEAL),
+        ("Tabular, TS & RL", "#a8822a"),
+        ("Multimodal Fusion", C_BEACON),
     ]
     f_chip = load_font(11, bold=True, mono=True)
     col_w = (gx1 - gx0 - 30) / 2
@@ -290,7 +290,7 @@ def main() -> None:
         c2_x1,
         cy1,
         "02",
-        "Dual-Manifold Flow Generator",
+        "Unified Latent Flow Generator",
         C_BLUE,
         fill="#f0f3f7",
         border="#b8c7d9",
@@ -301,29 +301,29 @@ def main() -> None:
     f_desc2 = load_font(12, bold=False)
     draw.text(
         (s(c2_x0 + 18), s(cy0 + 75)),
-        "32-step Midpoint Rectified-Flow ODE + CFG in Theta latent space",
+        "32-step Midpoint Rectified-Flow ODE in Theta-3B Latent Space",
         fill=C_INK2,
         font=f_desc2,
     )
 
-    # Path A: Orthonormal Eigen-Subspace Body Flow
+    # Path A: Unified Block-Stream & Eigen-Subspace Flow
     draw_subbox(
         draw,
         c2_x0 + 18,
         cy0 + 104,
         c2_x1 - 18,
         cy0 + 266,
-        "Path A · Eigen-Subspace Flow",
+        "Unified Block-Stream Flow",
         [
-            "SubspaceModeFlowNet over SVD eigen-weights (R ≤ 48)",
-            "• Learned (blueprint, mode) queries cross-attend to BGE",
-            "• Eliminates unordered hidden-neuron spectral collapse",
-            "• Synthesizes full 11M Chat LLM, Diffusion, CharGPT,",
-            "  MiniCLIP, RL, Qwen4-35B / Gemma-4-31B / Inkling-2 LoRAs",
+            "Orthonormal block & trunk eigen-basis flow:",
+            "• Shared block basis Φ_blk slides across L layers",
+            "• Continuous depth τ_l = l/(L-1) + L=0 trunk base",
+            "• Synthesizes Llama, ViT, ConvNeXtV2, BERT,",
+            "  Whisper, Diffusion, Embeddings & 1.7B–35B LoRAs",
         ],
         accent=C_BLUE,
         bg="#fcfdff",
-        tag="BODY / FULL",
+        tag="BLOCKS / SVD",
     )
 
     # Path B: Arbitrary-K Per-Row Semantic Head DiT
@@ -333,19 +333,19 @@ def main() -> None:
         cy0 + 282,
         c2_x1 - 18,
         cy0 + 436,
-        "Path B · Arbitrary-K Head DiT",
+        "Arbitrary-K Semantic Head DiT",
         [
-            "6-layer AdaLN-Zero Token DiT on classifier.{weight,bias}",
-            "• Row r receives BGE(label_r) + 3D (layer, row, col) pos",
-            "• Supports unseen K-way arities (e.g. K=5) & exact",
-            "  class-order polarity without retraining",
+            "Per-row BGE label & prompt token DiT:",
+            "• Synthesizes variable-arity classifier.{weight,bias}",
+            "• Supports unseen K-way class combinations (K=2..32)",
+            "• Symmetric class-order equivariance without data",
         ],
         accent=C_SAGE,
         bg="#fbfdf9",
-        tag="HEAD (K-WAY)",
+        tag="K-WAY HEAD",
     )
 
-    # Merge box -> Synthesized Single-Window Theta Latents z
+    # Merge box -> Synthesized Theta Latents z
     mx0, my0, mx1, my1 = c2_x0 + 18, cy0 + 474, c2_x1 - 18, cy1 - 18
     draw.rounded_rectangle((s(mx0), s(my0), s(mx1), s(my1)), radius=s(10), fill="#ffffff", outline=C_BLUE, width=s(2.0))
     # Left bus line connecting Path A (y=185) around Path B into Merge box, plus vertical arrow from Path B
@@ -361,34 +361,34 @@ def main() -> None:
     f_mt = load_font(14.5, bold=True)
     f_mm = load_font(12, bold=True, mono=True)
     f_ms = load_font(12, bold=False)
-    draw.text((s(mx0 + 16), s(my0 + 14)), "Synthesized Theta Latents  z = [z_body ∥ z_head]", fill=C_INK, font=f_mt)
-    draw.text((s(mx0 + 16), s(my0 + 40)), "Shape: [L ≤ 43,026, 128]  ·  Norm ≈ √128 (11.3)", fill=C_BLUE, font=f_mm)
-    draw.text((s(mx0 + 16), s(my0 + 64)), "O(1) subspace flow (< 0.1s) + stretched Log-N QK window", fill=C_MUTED, font=f_ms)
+    draw.text((s(mx0 + 16), s(my0 + 14)), "Synthesized Latents  z = [z_blocks ∥ z_head]", fill=C_INK, font=f_mt)
+    draw.text((s(mx0 + 16), s(my0 + 40)), "Shape: [T ≤ 524,288, 128]  ·  Norm ≈ √128 (11.3)", fill=C_BLUE, font=f_mm)
+    draw.text((s(mx0 + 16), s(my0 + 64)), "O(1) flow (< 0.1s) across W = 1..256 Theta windows", fill=C_MUTED, font=f_ms)
 
     # =========================================================================
-    # STAGE 03: FROZEN THETA-3B AUTOENCODER (x: 890 -> 1210)
+    # STAGE 03: FROZEN THETA-3B AUTOENCODER + THESEUS MORPH (x: 890 -> 1210)
     # =========================================================================
     c3_x0, c3_x1 = 890, 1210
-    draw_stage_card(draw, c3_x0, cy0, c3_x1, cy1, "03", "Frozen Theta-3B Engine", C_TERRA)
+    draw_stage_card(draw, c3_x0, cy0, c3_x1, cy1, "03", "Theta-3B Decode & Morph", C_TERRA)
 
     f_sub3 = load_font(11.5, bold=True, mono=True)
     draw.text((s(c3_x0 + 16), s(cy0 + 56)), "weightspacelabs/theta-3B (50k MODELS)", fill=C_TERRA, font=f_sub3)
 
-    # Top: Theta-3B Decoder
+    # Top: Theta-3B Decoder + Theseus Morph
     draw_subbox(
         draw,
         c3_x0 + 16,
         cy0 + 84,
         c3_x1 - 16,
         cy0 + 258,
-        "Theta-3B Weight Decoder",
+        "Theta-3B Decoder",
         [
             "Conditioned on LAPE + (row, col) pos:",
-            "• Native ≤2K, stretched 4.3K–22K &",
-            "  batched 43K windows (11.01M Chat LLM)",
-            "• Packed width ≤ 2 fits Qwen4-35B-A3B,",
-            "  Gemma-4-31B & 48-pass Inkling-2 LoRAs",
-            "• Unpacks exact PyTorch state_dict ŵ",
+            "• Unified W = 1..256 window streaming",
+            "  (2,048 tok/win + Log-N QK stretched)",
+            "• Optional Theseus Zero-Data CKA morph",
+            "  to custom --params or ViT → ConvNeXt",
+            "• Unpacks HF AutoModel weights ŵ",
         ],
         accent=C_TERRA,
         bg=C_TERRA_BG,
@@ -415,11 +415,11 @@ def main() -> None:
         [
             "Label-free weight-space audit:",
             "• 2D matrix round-trip R² ≥ 0.65",
-            "  (micro & mini R²: 0.905 – 0.991)",
+            "  (benchmarked R²: 0.883 – 0.991)",
             "• Latent shell norm ≥ 7.5 (≈ √128)",
             "• Pooled 128-d model fingerprint:",
             "  – 50,000-model HF atlas k-NN",
-            "  – Within-zoo blueprint lineage cos",
+            "  – Architecture lineage cosine",
             "  – 2D cosine t-SNE projection",
         ],
         accent=C_TEAL,
@@ -435,10 +435,10 @@ def main() -> None:
 
     # Artifact file rows
     files = [
-        ("model.safetensors", "Runnable float32 weights", C_TERRA),
-        ("config.json", "Blueprint, I/O spec & provenance", C_INK2),
-        ("verification.json", "Manifold R² & 50k neighbor report", C_TEAL),
-        ("adapter_config.json", "PEFT LoRA / samples_preview.png", "#b54f7a"),
+        ("model.safetensors", "AutoModel weights (trust_remote_code=False)", C_TERRA),
+        ("config.json", "Native HF AutoConfig / id2label / spec", C_INK2),
+        ("verification.json", "Manifold R², CKA & 50k neighbor report", C_TEAL),
+        ("tokenizer.json", "AutoTokenizer / PEFT LoRA / previews", "#b54f7a"),
     ]
     fy = cy0 + 58
     f_fn = load_font(12.5, bold=True, mono=True)
@@ -505,8 +505,8 @@ def main() -> None:
     # Bottom caption strip
     f_foot = load_font(12, bold=False, mono=True)
     foot_txt = (
-        "89/89 held-out vended models on Theta-3B manifold (R² = 0.905–0.991)  ·  "
-        "11.01M Chat LLM + Qwen4-35B / Gemma-4-31B / Inkling-2 LoRAs  ·  ViT-6L 89.1%  ·  Time-Series 98.6%"
+        "Dispenses native Hugging Face AutoModel.from_pretrained (trust_remote_code=False) repos, "
+        "1.7B–35B PEFT LoRAs, and multimodal models with zero training data"
     )
     draw.text((s(38), s(734)), foot_txt, fill=C_MUTED, font=f_foot)
 

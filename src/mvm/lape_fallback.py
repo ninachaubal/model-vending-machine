@@ -92,6 +92,7 @@ class OfflineLAPEFallback:
         self.store = store
         self._by_name: dict[str, list[tuple[tuple[int, ...], int]]] | None = None
         self._by_role: dict[tuple[str, int], list[tuple[frozenset[str], tuple[int, ...], int]]] | None = None
+        self._memo: dict[tuple[str, tuple[int, ...]], tuple[torch.Tensor, str]] = {}
 
     def _ensure_indexed(self) -> None:
         if self._by_name is not None:
@@ -135,18 +136,32 @@ class OfflineLAPEFallback:
             for k, v in state_dict.items()
             if torch.is_tensor(v) and v.is_floating_point() and v.numel() > 0
         }
-        strings = {k: layer_string(k, shp) for k, shp in floating_items.items()}
-        exact_hits = self.store.lookup(list(set(strings.values())))
-
         vectors: dict[str, torch.Tensor] = {}
         sources: dict[str, str] = {}
+        unmemoized: dict[str, tuple[int, ...]] = {}
+        for k, shp in floating_items.items():
+            ck = (k, shp)
+            if ck in self._memo:
+                v_m, s_m = self._memo[ck]
+                vectors[k] = v_m
+                sources[k] = s_m
+            else:
+                unmemoized[k] = shp
+
+        if not unmemoized:
+            return LAPEResolutionReport(vectors=vectors, sources=sources)
+
+        strings = {k: layer_string(k, shp) for k, shp in unmemoized.items()}
+        exact_hits = self.store.lookup(list(set(strings.values())))
+
         missing_keys: list[str] = []
 
         for k, text in strings.items():
             if text in exact_hits:
-                vec = exact_hits[text].float()
-                vectors[k] = F.normalize(vec, dim=0)
+                vec = F.normalize(exact_hits[text].float(), dim=0)
+                vectors[k] = vec
                 sources[k] = "exact_store"
+                self._memo[(k, floating_items[k])] = (vec, "exact_store")
             else:
                 missing_keys.append(k)
 
@@ -168,6 +183,7 @@ class OfflineLAPEFallback:
                 vec = self._blend_rows(emb_matrix, scored)
                 vectors[k] = vec
                 sources[k] = "same_name_shape_interp"
+                self._memo[(k, target_shape)] = (vec, "same_name_shape_interp")
                 continue
 
             suffix, target_roles = _extract_role_signature(k)
@@ -182,6 +198,7 @@ class OfflineLAPEFallback:
                 vec = F.normalize(emb_matrix[0].float(), dim=0)
                 vectors[k] = vec
                 sources[k] = "global_fallback"
+                self._memo[(k, target_shape)] = (vec, "global_fallback")
                 continue
 
             scored_roles: list[tuple[float, int]] = []
@@ -195,6 +212,7 @@ class OfflineLAPEFallback:
             vec = self._blend_rows(emb_matrix, scored_roles[:4])
             vectors[k] = vec
             sources[k] = "role_shape_interp"
+            self._memo[(k, target_shape)] = (vec, "role_shape_interp")
 
         return LAPEResolutionReport(vectors=vectors, sources=sources)
 

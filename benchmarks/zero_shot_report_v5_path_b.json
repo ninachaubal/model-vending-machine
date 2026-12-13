@@ -1,0 +1,777 @@
+{
+  "summary": {
+    "version": "0.5.0",
+    "checkpoint_mib": 1204.18,
+    "zoo_size": 1072,
+    "stocked_family_count": 26,
+    "final_flow_loss": 0.16945,
+    "trust_remote_code": false,
+    "max_synthesized_params": 50344704,
+    "max_synthesized_theta_tokens": 196659,
+    "anchor_heldout_means": {
+      "hf_vit": 75.76,
+      "hf_convnextv2": 64.15,
+      "hf_bert": 68.75,
+      "hf_whisper": 66.06,
+      "hf_llama": 3.7459
+    },
+    "theseus_unseen_topologies_tested": 8,
+    "theseus_mean_stage_cka": 0.804,
+    "small_vit_25m_to_38m_mean_acc_pct": 58.0,
+    "small_llama_38p5m_mean_nll": 3.2207,
+    "small_llama_38p5m_mean_bpc": 1.404,
+    "small_llama_slid_50p3m_mean_nll": 3.5058,
+    "small_llama_slid_50p3m_mean_bpc": 1.553,
+    "all_vended_models_on_theta_manifold": true,
+    "total_seconds": 2772.58
+  },
+  "anchor_zero_shot": {
+    "hf_vit": [
+      {
+        "task": "2-way: rocket, tiger",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 88.0,
+        "n_params": 1802306,
+        "n_theta_tokens": 8744,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98171
+      },
+      {
+        "task": "2-way: tiger, rocket",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 88.0,
+        "n_params": 1802306,
+        "n_theta_tokens": 8744,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.9799
+      },
+      {
+        "task": "2-way: sunflower, oak tree",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 90.0,
+        "n_params": 1802306,
+        "n_theta_tokens": 8744,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98007
+      },
+      {
+        "task": "2-way: whale, skyscraper",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 64.5,
+        "n_params": 1802306,
+        "n_theta_tokens": 8744,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98
+      },
+      {
+        "task": "2-way: sneaker, dress",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 99.15,
+        "n_params": 1802306,
+        "n_theta_tokens": 8744,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.981
+      },
+      {
+        "task": "2-way: airplane, cat",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 69.95,
+        "n_params": 1802306,
+        "n_theta_tokens": 8744,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98017
+      },
+      {
+        "task": "5-way: rocket, tiger, sunflower, whale, skyscraper",
+        "num_outputs": 5,
+        "chance_pct": 20.0,
+        "zero_shot_acc_pct": 71.8,
+        "n_params": 1802885,
+        "n_theta_tokens": 8747,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98044
+      },
+      {
+        "task": "8-way: airplane, automobile, bird, cat, deer, dog, frog, ship",
+        "num_outputs": 8,
+        "chance_pct": 12.5,
+        "zero_shot_acc_pct": 34.66,
+        "n_params": 1803464,
+        "n_theta_tokens": 8750,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.97992
+      }
+    ],
+    "hf_convnextv2": [
+      {
+        "task": "2-way: rocket, tiger",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 87.0,
+        "n_params": 2682946,
+        "n_theta_tokens": 12592,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.9878
+      },
+      {
+        "task": "2-way: tiger, rocket",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 91.5,
+        "n_params": 2682946,
+        "n_theta_tokens": 12592,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98799
+      },
+      {
+        "task": "2-way: sunflower, oak tree",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 90.0,
+        "n_params": 2682946,
+        "n_theta_tokens": 12592,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98789
+      },
+      {
+        "task": "2-way: whale, skyscraper",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 58.5,
+        "n_params": 2682946,
+        "n_theta_tokens": 12592,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98774
+      },
+      {
+        "task": "2-way: sneaker, dress",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 50.0,
+        "n_params": 2682946,
+        "n_theta_tokens": 12592,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98806
+      },
+      {
+        "task": "2-way: airplane, cat",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 79.05,
+        "n_params": 2682946,
+        "n_theta_tokens": 12592,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98819
+      },
+      {
+        "task": "5-way: rocket, tiger, sunflower, whale, skyscraper",
+        "num_outputs": 5,
+        "chance_pct": 20.0,
+        "zero_shot_acc_pct": 36.8,
+        "n_params": 2683717,
+        "n_theta_tokens": 12595,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98782
+      },
+      {
+        "task": "8-way: airplane, automobile, bird, cat, deer, dog, frog, ship",
+        "num_outputs": 8,
+        "chance_pct": 12.5,
+        "zero_shot_acc_pct": 20.33,
+        "n_params": 2684488,
+        "n_theta_tokens": 12598,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98815
+      }
+    ],
+    "hf_bert": [
+      {
+        "task": "2-way: sports, science and technology",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 58.86,
+        "n_params": 3816194,
+        "n_theta_tokens": 14908,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98484
+      },
+      {
+        "task": "2-way: joy, sadness",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 85.57,
+        "n_params": 3816194,
+        "n_theta_tokens": 14908,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98477
+      },
+      {
+        "task": "2-way: anger, fear",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 57.52,
+        "n_params": 3816194,
+        "n_theta_tokens": 14908,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98507
+      },
+      {
+        "task": "4-way: world news, sports, joy, anger",
+        "num_outputs": 4,
+        "chance_pct": 25.0,
+        "zero_shot_acc_pct": 85.06,
+        "n_params": 3816708,
+        "n_theta_tokens": 14910,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98515
+      },
+      {
+        "task": "6-way: joy, anger, sadness, fear, love, surprise",
+        "num_outputs": 6,
+        "chance_pct": 16.67,
+        "zero_shot_acc_pct": 56.74,
+        "n_params": 3817222,
+        "n_theta_tokens": 14912,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98525
+      }
+    ],
+    "hf_whisper": [
+      {
+        "task": "2-way: spoken digit three, spoken digit eight",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 98.33,
+        "n_params": 3454722,
+        "n_theta_tokens": 13656,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98133
+      },
+      {
+        "task": "2-way: spoken digit one, spoken digit seven",
+        "num_outputs": 2,
+        "chance_pct": 50.0,
+        "zero_shot_acc_pct": 76.67,
+        "n_params": 3454722,
+        "n_theta_tokens": 13656,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98159
+      },
+      {
+        "task": "4-way: dog, rain, helicopter, clock tick",
+        "num_outputs": 4,
+        "chance_pct": 25.0,
+        "zero_shot_acc_pct": 50.0,
+        "n_params": 3455236,
+        "n_theta_tokens": 13658,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98124
+      },
+      {
+        "task": "8-way: spoken digit zero, spoken digit five, spoken digit nine, dog, rain, helicopter, rooster, sea waves",
+        "num_outputs": 8,
+        "chance_pct": 12.5,
+        "zero_shot_acc_pct": 39.23,
+        "n_params": 3456264,
+        "n_theta_tokens": 13662,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.98118
+      }
+    ],
+    "hf_llama": [
+      {
+        "pair": "weight_space_ai+reflective",
+        "nll": 3.7683,
+        "bpc": 1.5108,
+        "uniform_nll": 7.6246,
+        "n_params": 11014656,
+        "n_theta_tokens": 43026,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.99083,
+        "sample_reply": "I am an 11M-parameter synthetic conversational language models, vending Theta latent manifolds like a vast paramentions."
+      },
+      {
+        "pair": "ocean_ecology+island_warm",
+        "nll": 3.6697,
+        "bpc": 1.5966,
+        "uniform_nll": 7.6246,
+        "n_params": 11014656,
+        "n_theta_tokens": 43026,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.9908,
+        "sample_reply": "Aloha! Small daily habits, like the ocean currents tide above the shore sunset, helping themite gradient steps. It\u2019s like finding a warm guides, like the tradewinds guiding the shore."
+      },
+      {
+        "pair": "cosmos_astronomy+poetic_wonder",
+        "nll": 3.6866,
+        "bpc": 1.7948,
+        "uniform_nll": 7.6246,
+        "n_params": 11014656,
+        "n_theta_tokens": 43026,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.99067,
+        "sample_reply": "adding a massive view of those possibility\u2014clearing force too many adaptation. Synthesizing an first light from neural networks, flowing its own breate, electrical bodies gl By revealing realism over time."
+      },
+      {
+        "pair": "mind_philosophy+crisp_analytic",
+        "nll": 3.859,
+        "bpc": 1.6396,
+        "uniform_nll": 7.6246,
+        "n_params": 11014656,
+        "n_theta_tokens": 43026,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.99065,
+        "sample_reply": "A small, synthesizing the rhythm of your breath to slowly, like a tradewinding science and obscuring your mind."
+      }
+    ]
+  },
+  "theseus_unseen_topologies": [
+    {
+      "slug": "vit_compressed_610k_3l",
+      "description": "Compressed 3L d=128 ViT (~610K, 0.34x)",
+      "guide_family": "vit",
+      "target_family": "vit",
+      "cross_operator_morph": false,
+      "guide_topology": {
+        "model_type": "vit",
+        "layers": 4,
+        "hidden_size": 192,
+        "num_attention_heads": 6,
+        "intermediate_size": 768
+      },
+      "target_topology": {
+        "model_type": "vit",
+        "layers": 3,
+        "hidden_size": 128,
+        "num_attention_heads": 4,
+        "intermediate_size": 512
+      },
+      "guide_params": 1802885,
+      "target_params": 610437,
+      "param_ratio": 0.3386,
+      "n_theta_tokens": 4044,
+      "mean_cka_before": 0.56738,
+      "mean_cka_after": 0.94317,
+      "top1_probe_agreement_after": 0.89062,
+      "morph_seconds": 2.296,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.94093,
+      "heldout_zero_shot_eval": {
+        "acc_pct": 57.6,
+        "chance_pct": 20.0
+      }
+    },
+    {
+      "slug": "vit_expanded_4p2m_6l",
+      "description": "Expanded 6L d=240 ViT (~4.2M, 2.3x)",
+      "guide_family": "vit",
+      "target_family": "vit",
+      "cross_operator_morph": false,
+      "guide_topology": {
+        "model_type": "vit",
+        "layers": 4,
+        "hidden_size": 192,
+        "num_attention_heads": 6,
+        "intermediate_size": 768
+      },
+      "target_topology": {
+        "model_type": "vit",
+        "layers": 6,
+        "hidden_size": 256,
+        "num_attention_heads": 8,
+        "intermediate_size": 768
+      },
+      "guide_params": 1802306,
+      "target_params": 3981058,
+      "param_ratio": 2.2089,
+      "n_theta_tokens": 15760,
+      "mean_cka_before": 0.89482,
+      "mean_cka_after": 0.95462,
+      "top1_probe_agreement_after": 0.96875,
+      "morph_seconds": 7.836,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.91379,
+      "heldout_zero_shot_eval": {
+        "acc_pct": 50.0,
+        "chance_pct": 50.0
+      }
+    },
+    {
+      "slug": "vit_to_convnextv2_cross_op_1p1m",
+      "description": "Cross-Operator Self-Attention ViT -> Pure-Conv ConvNeXtV2 (~1.10M)",
+      "guide_family": "vit",
+      "target_family": "convnextv2",
+      "cross_operator_morph": true,
+      "guide_topology": {
+        "model_type": "vit",
+        "layers": 4,
+        "hidden_size": 192,
+        "num_attention_heads": 6,
+        "intermediate_size": 768
+      },
+      "target_topology": {
+        "model_type": "convnextv2",
+        "layers": 4,
+        "depths": [
+          1,
+          1,
+          2
+        ],
+        "hidden_sizes": [
+          56,
+          112,
+          224
+        ],
+        "hidden_size": 224
+      },
+      "guide_params": 1802306,
+      "target_params": 1096146,
+      "param_ratio": 0.6082,
+      "n_theta_tokens": 5831,
+      "mean_cka_before": 0.3642,
+      "mean_cka_after": 0.73859,
+      "top1_probe_agreement_after": 0.57422,
+      "morph_seconds": 5.351,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.92884,
+      "heldout_zero_shot_eval": {
+        "acc_pct": 50.0,
+        "chance_pct": 50.0
+      }
+    },
+    {
+      "slug": "bert_compressed_1p6m_2l",
+      "description": "Compressed 2L d=192 BERT (~1.6M, 0.43x)",
+      "guide_family": "bert",
+      "target_family": "bert",
+      "cross_operator_morph": false,
+      "guide_topology": {
+        "model_type": "bert",
+        "layers": 4,
+        "hidden_size": 256,
+        "num_attention_heads": 4,
+        "intermediate_size": 1024
+      },
+      "target_topology": {
+        "model_type": "bert",
+        "layers": 2,
+        "hidden_size": 224,
+        "num_attention_heads": 7,
+        "intermediate_size": 672
+      },
+      "guide_params": 3816708,
+      "target_params": 1577188,
+      "param_ratio": 0.4132,
+      "n_theta_tokens": 7042,
+      "mean_cka_before": 0.52204,
+      "mean_cka_after": 0.66463,
+      "top1_probe_agreement_after": 0.5625,
+      "morph_seconds": 1.584,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.91229,
+      "heldout_zero_shot_eval": {
+        "acc_pct": 56.98,
+        "chance_pct": 25.0
+      }
+    },
+    {
+      "slug": "bert_expanded_6p7m_6l",
+      "description": "Expanded 6L d=320 BERT (~6.7M, 1.77x)",
+      "guide_family": "bert",
+      "target_family": "bert",
+      "cross_operator_morph": false,
+      "guide_topology": {
+        "model_type": "bert",
+        "layers": 4,
+        "hidden_size": 256,
+        "num_attention_heads": 4,
+        "intermediate_size": 1024
+      },
+      "target_topology": {
+        "model_type": "bert",
+        "layers": 6,
+        "hidden_size": 288,
+        "num_attention_heads": 6,
+        "intermediate_size": 1152
+      },
+      "guide_params": 3816194,
+      "target_params": 6742946,
+      "param_ratio": 1.7669,
+      "n_theta_tokens": 41625,
+      "mean_cka_before": 0.90424,
+      "mean_cka_after": 0.53034,
+      "top1_probe_agreement_after": 0.5,
+      "morph_seconds": 7.476,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.90193,
+      "heldout_zero_shot_eval": {
+        "acc_pct": 50.0,
+        "chance_pct": 50.0
+      }
+    },
+    {
+      "slug": "whisper_compressed_1p25m_2l",
+      "description": "Compressed 2L d=192 Whisper (~1.25M, 0.36x)",
+      "guide_family": "whisper",
+      "target_family": "whisper",
+      "cross_operator_morph": false,
+      "guide_topology": {
+        "model_type": "whisper",
+        "layers": 4,
+        "hidden_size": 256,
+        "num_attention_heads": 4,
+        "intermediate_size": 1024
+      },
+      "target_topology": {
+        "model_type": "whisper",
+        "layers": 2,
+        "hidden_size": 224,
+        "num_attention_heads": 7,
+        "intermediate_size": 672
+      },
+      "guide_params": 3455236,
+      "target_params": 1247172,
+      "param_ratio": 0.361,
+      "n_theta_tokens": 5696,
+      "mean_cka_before": 0.23419,
+      "mean_cka_after": 0.6474,
+      "top1_probe_agreement_after": 0.69531,
+      "morph_seconds": 2.05,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.89417,
+      "heldout_zero_shot_eval": {
+        "acc_pct": 37.5,
+        "chance_pct": 25.0
+      }
+    },
+    {
+      "slug": "llama_compressed_6p3m_3l",
+      "description": "Compressed 3L d=384 Llama Causal LLM (~6.3M, 0.57x)",
+      "guide_family": "llama",
+      "target_family": "llama",
+      "cross_operator_morph": false,
+      "guide_topology": {
+        "model_type": "llama",
+        "layers": 4,
+        "hidden_size": 512,
+        "num_attention_heads": 8,
+        "intermediate_size": 768
+      },
+      "target_topology": {
+        "model_type": "llama",
+        "layers": 3,
+        "hidden_size": 320,
+        "num_attention_heads": 5,
+        "intermediate_size": 1280
+      },
+      "guide_params": 11014656,
+      "target_params": 6228160,
+      "param_ratio": 0.5654,
+      "n_theta_tokens": 36046,
+      "mean_cka_before": 0.91602,
+      "mean_cka_after": 0.97519,
+      "top1_probe_agreement_after": 0.58415,
+      "morph_seconds": 5.326,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.8833,
+      "heldout_zero_shot_eval": {
+        "nll": 4.7409,
+        "bpc": 1.9007,
+        "sample_reply": "I find the latent space\u2019s a small, not just busy. It\u2019s way to make the mind thrives. Let curiosity guide uses new ideas feels like a vast, flows more freely. When we're notice. Over time. When weight,"
+      }
+    },
+    {
+      "slug": "llama_expanded_15p7m_6l",
+      "description": "Expanded 6L d=512 Llama Causal LLM (~15.7M, 1.43x)",
+      "guide_family": "llama",
+      "target_family": "llama",
+      "cross_operator_morph": false,
+      "guide_topology": {
+        "model_type": "llama",
+        "layers": 4,
+        "hidden_size": 512,
+        "num_attention_heads": 8,
+        "intermediate_size": 768
+      },
+      "target_topology": {
+        "model_type": "llama",
+        "layers": 6,
+        "hidden_size": 384,
+        "num_attention_heads": 6,
+        "intermediate_size": 1536
+      },
+      "guide_params": 11014656,
+      "target_params": 15733632,
+      "param_ratio": 1.4284,
+      "n_theta_tokens": 77338,
+      "mean_cka_before": 0.93001,
+      "mean_cka_after": 0.97839,
+      "top1_probe_agreement_after": 0.60628,
+      "morph_seconds": 13.447,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.88818,
+      "heldout_zero_shot_eval": {
+        "nll": 4.1743,
+        "bpc": 1.8161,
+        "sample_reply": "Aloha! Stellar insights weight from a volant languagenthemergently, like the tiny resilents transem and curious patterns. Letting your mind action guide you\u2019re grand on my own work of perfection. Letting each step, no"
+      }
+    }
+  ],
+  "sliding_window_small_tier": [
+    {
+      "slug": "vit_small_8l_25p3m_binary",
+      "hf_family": "vit",
+      "layers": 8,
+      "n_params": 25280002,
+      "n_theta_tokens": 99167,
+      "generator_mode": "lape_flow_matching",
+      "num_outputs": 2,
+      "chance_pct": 50.0,
+      "zero_shot_acc_pct": 83.5,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.98057
+    },
+    {
+      "slug": "vit_small_8l_25p3m_k5",
+      "hf_family": "vit",
+      "layers": 8,
+      "n_params": 25281541,
+      "n_theta_tokens": 99173,
+      "generator_mode": "lape_flow_matching",
+      "num_outputs": 5,
+      "chance_pct": 20.0,
+      "zero_shot_acc_pct": 50.4,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.98095
+    },
+    {
+      "slug": "vit_small_8l_25p3m_k8",
+      "hf_family": "vit",
+      "layers": 8,
+      "n_params": 25283080,
+      "n_theta_tokens": 99179,
+      "generator_mode": "lape_flow_matching",
+      "num_outputs": 8,
+      "chance_pct": 12.5,
+      "zero_shot_acc_pct": 15.55,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.98073
+    },
+    {
+      "slug": "vit_small_slid_10l_31p6m_k5",
+      "hf_family": "vit",
+      "layers": 10,
+      "n_params": 31586309,
+      "n_theta_tokens": 123801,
+      "generator_mode": "lape_flow_matching+sliding_blocks_10L",
+      "num_outputs": 5,
+      "chance_pct": 20.0,
+      "zero_shot_acc_pct": 43.4,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.97694
+    },
+    {
+      "slug": "vit_small_slid_12l_37p9m_binary",
+      "hf_family": "vit",
+      "layers": 12,
+      "n_params": 37889538,
+      "n_theta_tokens": 148423,
+      "generator_mode": "lape_flow_matching+sliding_blocks_12L",
+      "num_outputs": 2,
+      "chance_pct": 50.0,
+      "zero_shot_acc_pct": 97.15,
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.97524
+    },
+    {
+      "slug": "llama_small_6l_38p5m_weight_space_ai_reflective",
+      "hf_family": "llama",
+      "pair": "weight_space_ai+reflective",
+      "layers": 6,
+      "n_params": 38545152,
+      "n_theta_tokens": 150567,
+      "generator_mode": "lape_flow_matching",
+      "nll": 3.2959,
+      "bpc": 1.3214,
+      "sample_reply": "The weight of a fish, warm baths form capture to the stars in a diverse via sounds. The weight surface is as they crafted by intricate sensory patterns that reveal distance to temperatures. It\u2019s like",
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.98971
+    },
+    {
+      "slug": "llama_small_6l_38p5m_ocean_ecology_island_warm",
+      "hf_family": "llama",
+      "pair": "ocean_ecology+island_warm",
+      "layers": 6,
+      "n_params": 38545152,
+      "n_theta_tokens": 150567,
+      "generator_mode": "lape_flow_matching",
+      "nll": 3.1158,
+      "bpc": 1.3556,
+      "sample_reply": "Strecting a harmony from scratch, which can disrupt delicate balance in the darkness. It\u2019s like a natural bleach of birdation and sperm from nearby mins.",
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.98971
+    },
+    {
+      "slug": "llama_small_6l_38p5m_cosmos_astronomy_poetic_wonder",
+      "hf_family": "llama",
+      "pair": "cosmos_astronomy+poetic_wonder",
+      "layers": 6,
+      "n_params": 38545152,
+      "n_theta_tokens": 150567,
+      "generator_mode": "lape_flow_matching",
+      "nll": 3.0579,
+      "bpc": 1.4887,
+      "sample_reply": "The fragment and the manual train will be a powerful tool to help them create a shelter for an homes. Letting a song from the sunset\u2019s calm, collide with gentle movement, reflecting the raw ingredients for the",
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.98973
+    },
+    {
+      "slug": "llama_small_6l_38p5m_mind_philosophy_crisp_analytic",
+      "hf_family": "llama",
+      "pair": "mind_philosophy+crisp_analytic",
+      "layers": 6,
+      "n_params": 38545152,
+      "n_theta_tokens": 150567,
+      "generator_mode": "lape_flow_matching",
+      "nll": 3.4133,
+      "bpc": 1.4502,
+      "sample_reply": "The warmth and aroma from a collapse is like a cool, but it balances in the surprising process. It's a breeze to guide the space where time is consumed by presence and purpose. Each discovery reminds us how",
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.9897
+    },
+    {
+      "slug": "llama_small_slid_8l_50p3m_weight_space_ai_reflective",
+      "hf_family": "llama",
+      "pair": "weight_space_ai+reflective",
+      "layers": 8,
+      "n_params": 50344704,
+      "n_theta_tokens": 196659,
+      "generator_mode": "lape_flow_matching+sliding_blocks_8L",
+      "nll": 3.5802,
+      "bpc": 1.4354,
+      "sample_reply": "The reef\u2019s hidden for the steady clings, which the sunsccelif the rhythmic clocks, which helps us a quiet magic of life. Theta latent manifolds like gravity, shaped",
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.98637
+    },
+    {
+      "slug": "llama_small_slid_8l_50p3m_cosmos_astronomy_poetic_wonder",
+      "hf_family": "llama",
+      "pair": "cosmos_astronomy+poetic_wonder",
+      "layers": 8,
+      "n_params": 50344704,
+      "n_theta_tokens": 196659,
+      "generator_mode": "lape_flow_matching+sliding_blocks_8L",
+      "nll": 3.4314,
+      "bpc": 1.6705,
+      "sample_reply": "The fore mistake, in a rhythmic tradewinds a quiet rhythm and clumping a warm bacy paphaph. The cores are a calm, which pressures creates a vibrant pine rivil",
+      "on_theta_manifold": true,
+      "roundtrip_r2": 0.98633
+    }
+  ]
+}
