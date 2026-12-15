@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -97,12 +98,19 @@ class OfflineLAPEFallback:
     def _ensure_indexed(self) -> None:
         if self._by_name is not None:
             return
-        cache_path = Path(__file__).resolve().parents[2] / "data" / "lape_fallback_index.pt"
-        if cache_path.is_file():
-            cached = torch.load(cache_path, map_location="cpu", weights_only=False)
-            self._by_name = cached["by_name"]
-            self._by_role = cached["by_role"]
-            return
+        repo_cache = Path(__file__).resolve().parents[2] / "data" / "lape_fallback_index.pt"
+        user_cache = (
+            Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+            / "mvm"
+            / "lape_fallback_index.pt"
+        )
+        for cand_cache in (repo_cache, user_cache):
+            if cand_cache.is_file():
+                cached = torch.load(cand_cache, map_location="cpu", weights_only=False)
+                self._by_name = cached["by_name"]
+                self._by_role = cached["by_role"]
+                return
+        cache_path = user_cache
         by_name: dict[str, list[tuple[tuple[int, ...], int]]] = {}
         by_role: dict[tuple[str, int], list[tuple[frozenset[str], tuple[int, ...], int]]] = {}
         for text, row_idx in self.store.index.items():
@@ -174,8 +182,13 @@ class OfflineLAPEFallback:
 
         for k in missing_keys:
             target_shape = floating_items[k]
-            if k in self._by_name:
-                candidates = self._by_name[k]
+            lookup_k = (
+                k.replace(".language_model.", ".")
+                if (k not in self._by_name and ".language_model." in k)
+                else k
+            )
+            if lookup_k in self._by_name:
+                candidates = self._by_name[lookup_k]
                 scored = sorted(
                     ((_log_shape_distance(target_shape, shp), row) for shp, row in candidates),
                     key=lambda item: item[0],

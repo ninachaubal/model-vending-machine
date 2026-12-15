@@ -9,7 +9,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .autoconfig_planner import build_bundled_hf_tokenizer, describe_config_topology
+from .autoconfig_planner import (
+    HF_CAUSAL_LM_FAMILIES,
+    HF_FAMILY_LAYER_PREFIX,
+    load_family_tokenizer,
+    describe_config_topology,
+    normalize_hf_family_name,
+)
 
 
 @dataclass
@@ -89,6 +95,27 @@ def _compute_semi_orthogonal_basis(
     if d_target == d_guide:
         return torch.eye(d_guide, dtype=torch.float32)
 
+    if d_target > d_guide:
+        # D_target > D_guide: axis-split isometric embedding (P.T @ P = I_{D_guide}) that commutes
+        # identically with coordinate-wise RMSNorm while populating all D_target channels non-trivially!
+        p_iso = torch.zeros((d_target, d_guide), dtype=torch.float32)
+        extra = d_target - d_guide
+        if extra <= d_guide:
+            c_main = math.sqrt(0.85)
+            c_twin = math.sqrt(0.15)
+            for i in range(d_guide):
+                if i < extra:
+                    p_iso[i, i] = c_main
+                    p_iso[d_guide + i, i] = c_twin
+                else:
+                    p_iso[i, i] = 1.0
+        else:
+            for t_i in range(d_target):
+                g_i = t_i % d_guide
+                mult = (d_target - 1 - g_i) // d_guide + 1
+                p_iso[t_i, g_i] = 1.0 / math.sqrt(float(mult))
+        return p_iso.contiguous()
+
     sd = guide.state_dict()
     rows: list[torch.Tensor] = []
     for k, v in sd.items():
@@ -112,27 +139,48 @@ def _compute_semi_orthogonal_basis(
 
     if rows:
         mat = torch.cat(rows, dim=0)
-        _, _, vh = torch.linalg.svd(mat, full_matrices=True)  # vh: [D_guide, D_guide]
+        if mat.shape[0] >= d_guide:
+            # Exact right singular vectors via [D_guide, D_guide] Gram eigen-decomposition (avoids [V, V] 66 GB U alloc!)
+            gram = mat.T @ mat
+            _, evecs = torch.linalg.eigh(gram)
+            vh = evecs.flip(-1).T.contiguous()
+        else:
+            _, _, vh = torch.linalg.svd(mat, full_matrices=True)  # vh: [D_guide, D_guide]
     else:
         vh = torch.eye(d_guide, dtype=torch.float32)
 
     if d_target < d_guide:
         return vh[:d_target, :].contiguous()
-
-    # D_target > D_guide: isometric semi-orthogonal expansion (P.T @ P = I_{D_guide})
-    g = torch.Generator(device="cpu").manual_seed(seed)
-    rand_mat = torch.randn((d_target, d_target), generator=g, dtype=torch.float32)
-    q, _ = torch.linalg.qr(rand_mat)
-    return (q[:, :d_guide] @ vh).contiguous()
+    return vh.contiguous()
 
 
-def _project_1d_vec(vec: torch.Tensor, p_mat: torch.Tensor, is_norm_weight: bool = False) -> torch.Tensor:
+def _project_1d_vec(
+    vec: torch.Tensor,
+    p_mat: torch.Tensor,
+    is_norm_weight: bool = False,
+    is_rmsnorm: bool = False,
+    is_unit_offset_rmsnorm: bool = False,
+) -> torch.Tensor:
     """Map `[D_guide]` parameter onto `[D_target]`."""
     d_t, d_g = p_mat.shape
     vf = vec.detach().float().cpu()
     if d_t == d_g:
         return vf.clone()
+    if is_norm_weight and d_t > d_g and is_rmsnorm:
+        # Exact RMSNorm equivariance for axis-split isometric P: RMS_{d_t}(P h) = sqrt(d_g / d_t) * RMS_{d_g}(h)
+        scale = math.sqrt(d_g / float(d_t))
+        idx = torch.arange(d_t, dtype=torch.long) % d_g
+        if is_unit_offset_rmsnorm:
+            # Gemma3RMSNorm multiplies by (1.0 + weight)
+            return ((1.0 + vf[idx]) * scale - 1.0).contiguous()
+        return (vf[idx] * scale).contiguous()
     if is_norm_weight:
+        if is_unit_offset_rmsnorm:
+            eff = 1.0 + vf
+            mean_gain = float(eff.mean().item())
+            centered = eff - mean_gain
+            proj = (p_mat @ centered) * math.sqrt(d_g / max(d_t, 1))
+            return ((mean_gain + 0.25 * proj).clamp(min=0.05) - 1.0).contiguous()
         # Preserve positive RMSNorm / LayerNorm gain near Guide's mean gain
         mean_gain = float(vf.mean().item())
         centered = vf - mean_gain
@@ -205,6 +253,36 @@ def _project_head_qkv_weight(
     return out_heads.reshape(d_t, d_t).contiguous()
 
 
+def _head_source_index(
+    ht: int,
+    heads_g: int,
+    heads_t: int,
+    gqa_group_g: int = 1,
+    gqa_group_t: int = 1,
+) -> int:
+    if heads_t > heads_g:
+        # Modulo wrapping preserves exact GQA Q-to-KV group alignment: (G*kv + r) % (G*kv_g) == G*(kv % kv_g) + r
+        return ht % heads_g
+    if gqa_group_g > 1 and gqa_group_t > 1 and (heads_g % gqa_group_g == 0) and (heads_t % gqa_group_t == 0):
+        kv_g_cnt = heads_g // gqa_group_g
+        kv_t_cnt = heads_t // gqa_group_t
+        kv_idx_t = ht // gqa_group_t
+        r_in_grp = ht % gqa_group_t
+        kv_idx_g = min(kv_g_cnt - 1, int(kv_idx_t * kv_g_cnt / max(kv_t_cnt, 1)))
+        return kv_idx_g * gqa_group_g + (r_in_grp % gqa_group_g)
+    return min(heads_g - 1, int(ht * heads_g / max(heads_t, 1)))
+
+
+def _head_multiplicity_weight(ht: int, heads_g: int, heads_t: int) -> float:
+    if heads_t <= heads_g:
+        return heads_g / float(max(heads_t, 1))
+    hg = ht % heads_g
+    mult = (heads_t - 1 - hg) // heads_g + 1
+    if mult <= 1:
+        return 1.0
+    return 0.85 if ht < heads_g else (0.15 / float(mult - 1))
+
+
 def _project_head_qkv_bias(
     b_g: torch.Tensor,
     d_g: int,
@@ -221,36 +299,73 @@ def _project_head_qkv_bias(
     out = torch.zeros((heads_t, hd_t), dtype=torch.float32)
     k_copy = min(hd_g, hd_t)
     for ht in range(heads_t):
-        hg = min(heads_g - 1, int(ht * heads_g / max(heads_t, 1)))
+        hg = _head_source_index(ht, heads_g, heads_t)
         out[ht, :k_copy] = bh[hg, :k_copy]
     return out.reshape(d_t).contiguous()
 
 
-def _project_head_out_weight(
+def _project_gqa_weight(
     w_g: torch.Tensor,
     p_mat: torch.Tensor,
     heads_g: int,
     heads_t: int,
-    res_scale: float = 1.0,
+    hd_g: int,
+    hd_t: int,
     rope_paired_halves: bool = False,
+    gqa_group_g: int = 1,
+    gqa_group_t: int = 1,
 ) -> torch.Tensor:
-    """Map attention output weight `[D_G, D_G]` -> `[D_T, D_T]` matching `_project_head_qkv_weight`."""
+    """Map Q/K/V weight `[heads_g * hd_g, D_G]` -> `[heads_t * hd_t, D_T]` for MHA & GQA."""
     d_t, d_g = p_mat.shape
     wf = w_g.detach().float().cpu()
-    if d_t == d_g and heads_t == heads_g:
+    if d_t == d_g and heads_t == heads_g and hd_t == hd_g:
+        return wf.clone()
+
+    w_in_proj = wf @ p_mat.T  # [heads_g * hd_g, D_T]
+    w_heads = w_in_proj.view(heads_g, hd_g, d_t)
+    out_heads = torch.zeros((heads_t, hd_t, d_t), dtype=torch.float32)
+    for ht in range(heads_t):
+        hg = _head_source_index(ht, heads_g, heads_t, gqa_group_g=gqa_group_g, gqa_group_t=gqa_group_t)
+        src = w_heads[hg]
+        if hd_t == hd_g:
+            out_heads[ht] = src
+        elif rope_paired_halves and (hd_g % 2 == 0) and (hd_t % 2 == 0):
+            half_g = hd_g // 2
+            half_t = hd_t // 2
+            k_copy = min(half_g, half_t)
+            out_heads[ht, :k_copy] = src[:k_copy]
+            out_heads[ht, half_t : half_t + k_copy] = src[half_g : half_g + k_copy]
+        else:
+            k_copy = min(hd_g, hd_t)
+            out_heads[ht, :k_copy] = src[:k_copy]
+    return out_heads.reshape(heads_t * hd_t, d_t).contiguous()
+
+
+def _project_gqa_out_weight(
+    w_g: torch.Tensor,
+    p_mat: torch.Tensor,
+    heads_g: int,
+    heads_t: int,
+    hd_g: int,
+    hd_t: int,
+    res_scale: float = 1.0,
+    rope_paired_halves: bool = False,
+    gqa_group_g: int = 1,
+    gqa_group_t: int = 1,
+) -> torch.Tensor:
+    """Map attention output weight `[D_G, heads_g * hd_g]` -> `[D_T, heads_t * hd_t]`."""
+    d_t, d_g = p_mat.shape
+    wf = w_g.detach().float().cpu()
+    if d_t == d_g and heads_t == heads_g and hd_t == hd_g:
         return (wf * res_scale).contiguous()
 
-    # Project output residual-stream side via P: [D_T, D_G] @ [D_G, D_G] -> [D_T, D_G]
-    w_out_proj = p_mat @ wf  # [D_T, D_G]
-    hd_g = d_g // heads_g
-    hd_t = d_t // heads_t
+    w_out_proj = p_mat @ wf  # [D_T, heads_g * hd_g]
     w_heads = w_out_proj.view(d_t, heads_g, hd_g)
-
-    head_ratio = heads_g / max(heads_t, 1)
     out_heads = torch.zeros((d_t, heads_t, hd_t), dtype=torch.float32)
     for ht in range(heads_t):
-        hg = min(heads_g - 1, int(ht * heads_g / max(heads_t, 1)))
-        src = w_heads[:, hg, :]  # [d_t, hd_g]
+        hg = _head_source_index(ht, heads_g, heads_t, gqa_group_g=gqa_group_g, gqa_group_t=gqa_group_t)
+        hw = _head_multiplicity_weight(ht, heads_g, heads_t) * res_scale
+        src = w_heads[:, hg, :] * hw
         if hd_t == hd_g:
             out_heads[:, ht, :] = src
         elif rope_paired_halves and (hd_g % 2 == 0) and (hd_t % 2 == 0):
@@ -262,7 +377,7 @@ def _project_head_out_weight(
         else:
             k_copy = min(hd_g, hd_t)
             out_heads[:, ht, :k_copy] = src[:, :k_copy]
-    return (out_heads.reshape(d_t, d_t) * (head_ratio * res_scale)).contiguous()
+    return out_heads.reshape(d_t, heads_t * hd_t).contiguous()
 
 
 def warm_start_target_from_guide(
@@ -277,17 +392,14 @@ def warm_start_target_from_guide(
     Returns the semi-orthogonal residual-stream basis `P` (`[D_target, D_guide]`) when same-family
     Transformer morphing applies, or `None` for cross-operator morphing (e.g. `ViT <-> ConvNeXtV2`).
     """
+    family = normalize_hf_family_name(family)
+    guide_family = normalize_hf_family_name(guide_family)
     if family != guide_family:
         return None
 
     g_sd = guide.state_dict()
     t_sd = target.state_dict()
     new_sd: dict[str, torch.Tensor] = {}
-
-    if family == "convnextv2":
-        _warm_start_convnextv2(guide, target, g_sd, t_sd, new_sd)
-        target.load_state_dict(new_sd, strict=False)
-        return None
 
     g_cfg = guide.config
     t_cfg = target.config
@@ -297,10 +409,18 @@ def warm_start_target_from_guide(
     l_t = int(t_cfg.encoder_layers if family == "whisper" else t_cfg.num_hidden_layers)
     h_g = int(g_cfg.encoder_attention_heads if family == "whisper" else g_cfg.num_attention_heads)
     h_t = int(t_cfg.encoder_attention_heads if family == "whisper" else t_cfg.num_attention_heads)
+    kv_g = int(getattr(g_cfg, "num_key_value_heads", h_g))
+    kv_t = int(getattr(t_cfg, "num_key_value_heads", h_t))
+    hd_g = int(getattr(g_cfg, "head_dim", d_g // max(h_g, 1)))
+    hd_t = int(getattr(t_cfg, "head_dim", d_t // max(h_t, 1)))
 
     p_mat = _compute_semi_orthogonal_basis(guide, d_g, d_t, seed=seed)
     res_scale = min(1.15, math.sqrt(l_g / max(l_t, 1))) if l_t > l_g else 1.0
-    is_llama = family == "llama"
+    is_rope_lm = family in HF_CAUSAL_LM_FAMILIES or family == "modernbert"
+    is_rmsnorm_fam = family in HF_CAUSAL_LM_FAMILIES or family == "modernbert"
+    is_unit_offset_rmsnorm = family == "gemma"
+    gqa_grp_g = max(1, h_g // max(kv_g, 1))
+    gqa_grp_t = max(1, h_t // max(kv_t, 1))
 
     # 1. Non-layer top-level embeddings, stems, final norms, and classifier/LM heads
     for k, t_val in t_sd.items():
@@ -317,50 +437,50 @@ def warm_start_target_from_guide(
             new_sd[k] = (g_val @ p_mat.T).contiguous()
         elif k == "classifier.bias" and g_val.shape == t_val.shape:
             new_sd[k] = g_val.clone()
+        elif k == "head.dense.weight" and g_val.ndim == 2 and g_val.shape == (d_g, d_g):
+            new_sd[k] = (p_mat @ g_val @ p_mat.T).contiguous()
         elif g_val.ndim == 2 and g_val.shape[1] == d_g and t_val.shape[1] == d_t and g_val.shape[0] == t_val.shape[0]:
-            # word_embeddings, position_embeddings, token_type_embeddings, embed_tokens
-            new_sd[k] = (g_val @ p_mat.T).contiguous()
+            emb_scale = math.sqrt(d_g / float(d_t)) if (family == "gemma" and "embed_tokens" in k) else 1.0
+            new_sd[k] = ((g_val @ p_mat.T) * emb_scale).contiguous()
         elif g_val.ndim == 3 and g_val.shape[-1] == d_g and t_val.shape[-1] == d_t and g_val.shape[:2] == t_val.shape[:2]:
-            # vit cls_token [1, 1, D] & position_embeddings [1, 65, D]
             new_sd[k] = torch.matmul(g_val, p_mat.T).contiguous()
         elif "patch_embeddings.projection.weight" in k and g_val.ndim == 4:
-            # [D_G, 3, P, P] -> [D_T, 3, P, P]
             flat = g_val.reshape(d_g, -1)
             new_sd[k] = (p_mat @ flat).reshape_as(t_val).contiguous()
         elif k == "encoder.conv1.weight" and g_val.ndim == 3:
-            # [D_G, 32, K] -> [D_T, 32, K]
             new_sd[k] = (p_mat @ g_val.reshape(d_g, -1)).reshape_as(t_val).contiguous()
         elif k == "encoder.conv2.weight" and g_val.ndim == 3:
-            # [D_G, D_G, K] -> [D_T, D_T, K]
             ksz = g_val.shape[2]
             cols = [p_mat @ g_val[:, :, ki] @ p_mat.T for ki in range(ksz)]
             new_sd[k] = torch.stack(cols, dim=2).contiguous()
         elif k == "projector.weight" and g_val.ndim == 2 and t_val.shape[1] == d_t and g_val.shape[1] == d_g:
-            # Whisper projector [256, D] (classifier_proj_size stays 256!)
             new_sd[k] = (g_val @ p_mat.T).contiguous()
-        elif k == "bert.pooler.dense.weight" and g_val.ndim == 2:
-            new_sd[k] = (p_mat @ g_val @ p_mat.T).contiguous()
         elif g_val.ndim == 1 and g_val.shape[0] == d_g and t_val.shape[0] == d_t:
             is_norm = any(tag in k.lower() for tag in ("norm", "ln")) and k.endswith(".weight")
-            new_sd[k] = _project_1d_vec(g_val, p_mat, is_norm_weight=is_norm)
+            new_sd[k] = _project_1d_vec(
+                g_val,
+                p_mat,
+                is_norm_weight=is_norm,
+                is_rmsnorm=is_rmsnorm_fam,
+                is_unit_offset_rmsnorm=is_unit_offset_rmsnorm,
+            )
         elif g_val.shape == t_val.shape:
             new_sd[k] = g_val.clone()
 
     # 2. Transformer encoder/decoder layers: map l_t in 0..L_T-1 -> l_g in 0..L_G-1
-    layer_prefix = {
-        "vit": "vit.layers",
-        "bert": "bert.encoder.layer",
-        "whisper": "encoder.layers",
-        "llama": "model.layers",
-    }[family]
+    layer_prefix = HF_FAMILY_LAYER_PREFIX[family].rstrip(".")
 
     for lt in range(l_t):
-        lg = min(l_g - 1, int(((lt + 0.5) * l_g) / max(l_t, 1)))
+        if family == "modernbert" and lt == 0:
+            lg = 0
+        elif family == "modernbert":
+            lg = max(1, min(l_g - 1, int(((lt + 0.5) * l_g) / max(l_t, 1))))
+        else:
+            lg = min(l_g - 1, int(((lt + 0.5) * l_g) / max(l_t, 1)))
         pfx_t = f"{layer_prefix}.{lt}."
         pfx_g = f"{layer_prefix}.{lg}."
         sub_keys = [k[len(pfx_t) :] for k in t_sd if k.startswith(pfx_t)]
 
-        # Build coherent intermediate MLP basis when intermediate_size changes
         mlp_u: torch.Tensor | None = None
         for suffix in sub_keys:
             kt = pfx_t + suffix
@@ -370,41 +490,56 @@ def warm_start_target_from_guide(
             gv = g_sd[kg].detach().float().cpu()
             tv = t_sd[kt]
 
-            if any(
-                suffix.endswith(qkv_n)
-                for qkv_n in (
-                    "query.weight",
-                    "key.weight",
-                    "value.weight",
-                    "q_proj.weight",
-                    "k_proj.weight",
-                    "v_proj.weight",
+            if suffix.endswith(("query.weight", "q_proj.weight")):
+                new_sd[kt] = _project_gqa_weight(
+                    gv,
+                    p_mat,
+                    h_g,
+                    h_t,
+                    hd_g,
+                    hd_t,
+                    rope_paired_halves=is_rope_lm,
+                    gqa_group_g=gqa_grp_g,
+                    gqa_group_t=gqa_grp_t,
                 )
-            ):
-                is_qk_rope = is_llama and suffix.endswith(("q_proj.weight", "k_proj.weight"))
-                new_sd[kt] = _project_head_qkv_weight(
-                    gv, p_mat, h_g, h_t, rope_paired_halves=is_qk_rope
+            elif suffix.endswith(("key.weight", "k_proj.weight", "value.weight", "v_proj.weight")):
+                is_k = suffix.endswith(("key.weight", "k_proj.weight"))
+                new_sd[kt] = _project_gqa_weight(
+                    gv, p_mat, kv_g, kv_t, hd_g, hd_t, rope_paired_halves=(is_rope_lm and is_k)
+                )
+            elif suffix == "attn.Wqkv.weight" and gv.shape[0] == 3 * d_g and tv.shape[0] == 3 * d_t:
+                q_g, k_g, v_g = gv.chunk(3, dim=0)
+                new_sd[kt] = torch.cat(
+                    [
+                        _project_gqa_weight(q_g, p_mat, h_g, h_t, hd_g, hd_t, rope_paired_halves=True),
+                        _project_gqa_weight(k_g, p_mat, h_g, h_t, hd_g, hd_t, rope_paired_halves=True),
+                        _project_gqa_weight(v_g, p_mat, h_g, h_t, hd_g, hd_t, rope_paired_halves=False),
+                    ],
+                    dim=0,
                 )
             elif any(
                 suffix.endswith(qkv_b)
-                for qkv_b in (
-                    "query.bias",
-                    "key.bias",
-                    "value.bias",
-                    "q_proj.bias",
-                    "k_proj.bias",
-                    "v_proj.bias",
-                )
+                for qkv_b in ("query.bias", "key.bias", "value.bias", "q_proj.bias", "k_proj.bias", "v_proj.bias")
             ):
-                new_sd[kt] = _project_head_qkv_bias(gv, d_g, d_t, h_g, h_t)
+                new_sd[kt] = _resize_1d(gv, tv.shape[0])
             elif suffix in (
                 "attention.output.dense.weight",
                 "attention.o_proj.weight",
                 "self_attn.out_proj.weight",
                 "self_attn.o_proj.weight",
+                "attn.Wo.weight",
             ):
-                new_sd[kt] = _project_head_out_weight(
-                    gv, p_mat, h_g, h_t, res_scale=res_scale, rope_paired_halves=is_llama
+                new_sd[kt] = _project_gqa_out_weight(
+                    gv,
+                    p_mat,
+                    h_g,
+                    h_t,
+                    hd_g,
+                    hd_t,
+                    res_scale=res_scale,
+                    rope_paired_halves=is_rope_lm,
+                    gqa_group_g=gqa_grp_g,
+                    gqa_group_t=gqa_grp_t,
                 )
             elif suffix in (
                 "attention.output.dense.bias",
@@ -412,6 +547,23 @@ def warm_start_target_from_guide(
                 "self_attn.out_proj.bias",
             ):
                 new_sd[kt] = _project_1d_vec(gv, p_mat) * res_scale
+            elif suffix == "mlp.Wi.weight":
+                # ModernBERT GeGLU fused [2 * I, D]
+                g_in = gv @ p_mat.T
+                g1, g2 = g_in.chunk(2, dim=0)
+                i_g = g1.shape[0]
+                i_t = tv.shape[0] // 2
+                if i_t == i_g:
+                    new_sd[kt] = g_in.contiguous()
+                else:
+                    if mlp_u is None:
+                        row_energy = g1.pow(2).sum(dim=1) + g2.pow(2).sum(dim=1)
+                        mlp_u = (
+                            torch.topk(row_energy, k=i_t, largest=True).indices.sort().values
+                            if i_t < i_g
+                            else (torch.arange(i_t) % i_g)
+                        )
+                    new_sd[kt] = torch.cat([g1[mlp_u], g2[mlp_u]], dim=0).contiguous()
             elif suffix in (
                 "intermediate.dense.weight",
                 "fc1.weight",
@@ -419,22 +571,19 @@ def warm_start_target_from_guide(
                 "mlp.gate_proj.weight",
                 "mlp.up_proj.weight",
             ):
-                # [I_G, D_G] -> project input to D_T -> [I_G, D_T], then resize intermediate I_G -> I_T
-                g_in = gv @ p_mat.T  # [I_G, D_T]
+                g_in = gv @ p_mat.T
                 i_g, _ = g_in.shape
                 i_t = tv.shape[0]
                 if i_t == i_g:
                     new_sd[kt] = g_in.contiguous()
                 else:
                     if mlp_u is None:
-                        # Construct shared intermediate index mapping so gate_proj/up_proj/down_proj stay channel-aligned!
                         row_energy = g_in.pow(2).sum(dim=1)
-                        if i_t < i_g:
-                            top_idx = torch.topk(row_energy, k=i_t, largest=True).indices.sort().values
-                            mlp_u = top_idx
-                        else:
-                            rep = torch.arange(i_t) % i_g
-                            mlp_u = rep
+                        mlp_u = (
+                            torch.topk(row_energy, k=i_t, largest=True).indices.sort().values
+                            if i_t < i_g
+                            else (torch.arange(i_t) % i_g)
+                        )
                     new_sd[kt] = g_in[mlp_u].contiguous()
             elif suffix in ("intermediate.dense.bias", "fc1.bias", "mlp.fc1.bias"):
                 i_g = gv.shape[0]
@@ -445,25 +594,52 @@ def warm_start_target_from_guide(
                     new_sd[kt] = gv[mlp_u].contiguous()
                 else:
                     new_sd[kt] = _resize_1d(gv, i_t)
-            elif suffix in ("output.dense.weight", "fc2.weight", "mlp.fc2.weight", "mlp.down_proj.weight"):
-                # [D_G, I_G] -> project output via P -> [D_T, I_G], then align intermediate columns
-                g_out = p_mat @ gv  # [D_T, I_G]
+            elif suffix in ("output.dense.weight", "fc2.weight", "mlp.fc2.weight", "mlp.down_proj.weight", "mlp.Wo.weight"):
+                g_out = p_mat @ gv
                 i_g = g_out.shape[1]
                 i_t = tv.shape[1]
                 if i_t == i_g:
                     new_sd[kt] = (g_out * res_scale).contiguous()
+                elif mlp_u is not None and i_t > i_g:
+                    # Multiplicity-exact neuron splitting: each duplicated intermediate unit sums to 1.0
+                    col_w = torch.empty(i_t, dtype=torch.float32)
+                    for idx_t in range(i_t):
+                        src_i = int(mlp_u[idx_t].item())
+                        mult = (i_t - 1 - src_i) // i_g + 1
+                        if mult <= 1:
+                            col_w[idx_t] = res_scale
+                        elif idx_t < i_g:
+                            col_w[idx_t] = 0.85 * res_scale
+                        else:
+                            col_w[idx_t] = (0.15 / float(mult - 1)) * res_scale
+                    new_sd[kt] = (g_out[:, mlp_u] * col_w.unsqueeze(0)).contiguous()
                 elif mlp_u is not None:
-                    col_scale = (i_g / max(i_t, 1)) if i_t > i_g else 1.0
-                    new_sd[kt] = (g_out[:, mlp_u] * (col_scale * res_scale)).contiguous()
+                    new_sd[kt] = (g_out[:, mlp_u] * res_scale).contiguous()
                 else:
                     new_sd[kt] = _resize_2d(g_out, d_t, i_t, scale=res_scale)
             elif suffix in ("output.dense.bias", "fc2.bias", "mlp.fc2.bias"):
                 new_sd[kt] = _project_1d_vec(gv, p_mat) * res_scale
+            elif gv.ndim == 1 and suffix.endswith(("q_norm.weight", "k_norm.weight")):
+                if suffix.endswith("q_norm.weight") and gv.numel() == h_g * hd_g and tv.numel() == h_t * hd_t:
+                    new_sd[kt] = _project_head_qkv_bias(gv, h_g * hd_g, h_t * hd_t, h_g, h_t)
+                elif suffix.endswith("k_norm.weight") and gv.numel() == kv_g * hd_g and tv.numel() == kv_t * hd_t:
+                    new_sd[kt] = _project_head_qkv_bias(gv, kv_g * hd_g, kv_t * hd_t, kv_g, kv_t)
+                else:
+                    new_sd[kt] = _resize_1d(gv, tv.shape[0])
             elif gv.ndim == 1 and gv.shape[0] == d_g and tv.shape[0] == d_t:
                 is_norm = suffix.endswith(".weight")
-                new_sd[kt] = _project_1d_vec(gv, p_mat, is_norm_weight=is_norm)
+                new_sd[kt] = _project_1d_vec(
+                    gv,
+                    p_mat,
+                    is_norm_weight=is_norm,
+                    is_rmsnorm=is_rmsnorm_fam,
+                    is_unit_offset_rmsnorm=is_unit_offset_rmsnorm,
+                )
             elif gv.shape == tv.shape:
                 new_sd[kt] = gv.clone()
+
+    if bool(getattr(t_cfg, "tie_word_embeddings", False)) and "model.embed_tokens.weight" in new_sd and "lm_head.weight" in t_sd:
+        new_sd["lm_head.weight"] = new_sd["model.embed_tokens.weight"].clone()
 
     merged = dict(t_sd)
     for k, v in new_sd.items():
@@ -525,44 +701,63 @@ def _warm_start_convnextv2(
 def generate_synthetic_probes(
     guide: nn.Module,
     family: str,
-    num_probes: int = 256,
+    num_probes: int = 64,
     seed: int = 42,
     device: torch.device | str = "cpu",
 ) -> list[dict[str, torch.Tensor]]:
     """Generate strictly data-free ($K=0$ real examples) structured probes and select class-balanced Guide basins."""
+    fam = normalize_hf_family_name(family)
     dev = torch.device(device)
     g = torch.Generator(device="cpu").manual_seed(seed)
+    g_dtype = next(guide.parameters()).dtype
 
-    if family in ("vit", "convnextv2"):
-        pool_n = num_probes * 2
-        imgs = _procedural_visual_probes(pool_n, g).to(dev)
-        logits = guide(pixel_values=imgs).logits.float()
-        chosen = _select_class_balanced_indices(logits, num_probes)
-        sel = imgs[chosen]
-        return [{"pixel_values": chunk} for chunk in sel.split(64, dim=0)]
+    if fam == "vit":
+        img_sz = int(getattr(guide.config, "image_size", 224))
+        eff_n = min(num_probes, 48 if img_sz >= 128 else num_probes)
+        pool_n = eff_n * 2
+        imgs = _procedural_visual_probes(pool_n, g, size=img_sz)
+        logits_chunks = [
+            guide(pixel_values=ch.to(device=dev, dtype=g_dtype)).logits.float().cpu()
+            for ch in imgs.split(16, dim=0)
+        ]
+        chosen = _select_class_balanced_indices(torch.cat(logits_chunks, dim=0), eff_n)
+        sel = imgs[chosen].to(device=dev, dtype=g_dtype)
+        return [{"pixel_values": chunk} for chunk in sel.split(16, dim=0)]
 
-    if family == "whisper":
-        pool_n = num_probes * 2
-        mels = _procedural_audio_mel_probes(pool_n, g).to(dev)
-        logits = guide(input_features=mels).logits.float()
-        chosen = _select_class_balanced_indices(logits, num_probes)
-        sel = mels[chosen]
-        return [{"input_features": chunk} for chunk in sel.split(64, dim=0)]
+    if fam == "whisper":
+        n_mels = int(getattr(guide.config, "num_mel_bins", 80))
+        n_frames = int(getattr(guide.config, "max_source_positions", 1500)) * 2
+        eff_n = min(num_probes, 24 if n_frames >= 1000 else num_probes)
+        pool_n = eff_n * 2
+        mels = _procedural_audio_mel_probes(pool_n, g, n_mels=n_mels, n_frames=n_frames)
+        logits_chunks = [
+            guide(input_features=ch.to(device=dev, dtype=g_dtype)).logits.float().cpu()
+            for ch in mels.split(8, dim=0)
+        ]
+        chosen = _select_class_balanced_indices(torch.cat(logits_chunks, dim=0), eff_n)
+        sel = mels[chosen].to(device=dev, dtype=g_dtype)
+        return [{"input_features": chunk} for chunk in sel.split(8, dim=0)]
 
-    if family == "bert":
-        pool_n = num_probes * 2
-        ids, mask = _procedural_bpe_cls_probes(pool_n, seq_len=36, gen=g)
+    if fam == "modernbert":
+        eff_n = min(num_probes, 64)
+        pool_n = eff_n * 2
+        ids, mask = _procedural_bpe_cls_probes(pool_n, seq_len=40, gen=g, family="modernbert")
         ids_d, mask_d = ids.to(dev), mask.to(dev)
-        logits = guide(input_ids=ids_d, attention_mask=mask_d).logits.float()
-        chosen = _select_class_balanced_indices(logits, num_probes)
+        logits_chunks = [
+            guide(input_ids=ci, attention_mask=cm).logits.float().cpu()
+            for ci, cm in zip(ids_d.split(32, dim=0), mask_d.split(32, dim=0))
+        ]
+        chosen = _select_class_balanced_indices(torch.cat(logits_chunks, dim=0), eff_n).to(dev)
         sel_ids, sel_mask = ids_d[chosen], mask_d[chosen]
         return [
             {"input_ids": c_i, "attention_mask": c_m}
-            for c_i, c_m in zip(sel_ids.split(64, dim=0), sel_mask.split(64, dim=0))
+            for c_i, c_m in zip(sel_ids.split(16, dim=0), sel_mask.split(16, dim=0))
         ]
 
-    if family == "llama":
-        return _procedural_llama_causal_probes(guide, num_probes=min(num_probes, 128), seed=seed, device=dev)
+    if fam in HF_CAUSAL_LM_FAMILIES:
+        return _procedural_causal_lm_probes(
+            guide, family=fam, num_probes=min(num_probes, 32), seed=seed, device=dev
+        )
 
     raise ValueError(f"Unsupported family {family!r} for synthetic probe generation.")
 
@@ -651,35 +846,42 @@ def _procedural_visual_probes(n: int, gen: torch.Generator, size: int = 32) -> t
     return ((out - mean) / std * 1.15).clamp(-3.0, 3.0)
 
 
-def _procedural_audio_mel_probes(n: int, gen: torch.Generator) -> torch.Tensor:
-    """Procedural [N, 32, 64] log-mel spectrograms: harmonic stacks, formant glides, and transient bursts."""
-    f_axis = torch.linspace(0.0, 1.0, 32).view(1, 32, 1)
-    t_axis = torch.linspace(0.0, 1.0, 64).view(1, 1, 64)
+def _procedural_audio_mel_probes(
+    n: int,
+    gen: torch.Generator,
+    n_mels: int = 80,
+    n_frames: int = 3000,
+) -> torch.Tensor:
+    """Procedural [N, n_mels, n_frames] log-mel spectrograms: harmonic stacks, formant glides, and transient bursts."""
+    coarse_t = min(n_frames, 128)
+    f_axis = torch.linspace(0.0, 1.0, n_mels).view(1, n_mels, 1)
+    t_axis = torch.linspace(0.0, 1.0, coarse_t).view(1, 1, coarse_t)
 
     f0 = 0.06 + 0.22 * torch.rand((n, 1, 1), generator=gen)
     glide = (torch.rand((n, 1, 1), generator=gen) - 0.5) * 0.16
     vib = 0.015 * torch.sin(2.0 * math.pi * (3.0 + 4.0 * torch.rand((n, 1, 1), generator=gen)) * t_axis)
     pitch_t = (f0 + glide * t_axis + vib).clamp(0.04, 0.45)
 
-    spec = torch.zeros((n, 32, 64), dtype=torch.float32)
+    spec = torch.zeros((n, n_mels, coarse_t), dtype=torch.float32)
     for h in range(1, 6):
         center = h * pitch_t
         bw = 0.028 + 0.01 * h
         amp = (1.0 / (h**0.8)) * (0.5 + torch.rand((n, 1, 1), generator=gen))
         spec = spec + amp * torch.exp(-((f_axis - center) / bw).pow(2))
 
-    # Formant spectral envelope + temporal syllable/onset envelope
     formant_c = 0.15 + 0.65 * torch.rand((n, 1, 1), generator=gen)
     formant_env = 0.4 + 0.9 * torch.exp(-((f_axis - formant_c) / 0.22).pow(2))
     rate = 1.0 + torch.randint(1, 6, (n, 1, 1), generator=gen).float()
-    temp_env = (0.35 + 0.65 * torch.sin(math.pi * rate * t_axis).abs())
+    temp_env = 0.35 + 0.65 * torch.sin(math.pi * rate * t_axis).abs()
 
     burst_t = torch.rand((n, 1, 1), generator=gen)
     burst = (torch.rand((n, 1, 1), generator=gen) > 0.45).float() * torch.exp(
         -((t_axis - burst_t) / 0.06).pow(2)
     )
-    noise = 0.22 * torch.randn((n, 32, 64), generator=gen)
+    noise = 0.22 * torch.randn((n, n_mels, coarse_t), generator=gen)
     raw = spec * formant_env * temp_env + 0.8 * burst + noise
+    if coarse_t != n_frames:
+        raw = F.interpolate(raw, size=n_frames, mode="linear", align_corners=False)
 
     mean = raw.mean(dim=(1, 2), keepdim=True)
     std = raw.std(dim=(1, 2), keepdim=True).clamp(min=1e-4)
@@ -690,37 +892,45 @@ def _procedural_bpe_cls_probes(
     n: int,
     seq_len: int,
     gen: torch.Generator,
+    family: str = "modernbert",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sample structured multi-token BPE sequences from bundled vocabulary (zero external text dataset)."""
-    tok = build_bundled_hf_tokenizer("bert")
+    """Sample structured multi-token BPE sequences from family vocabulary (zero external text dataset)."""
+    tok = load_family_tokenizer(family)
     vocab = tok.get_vocab()
-    alpha_ids = sorted(
+    alpha_ids = [
         tid
         for piece, tid in vocab.items()
-        if tid > 0 and any(ch.isalpha() for ch in piece)
-    )
-    pool = torch.tensor(alpha_ids if alpha_ids else list(range(1, 2048)), dtype=torch.long)
+        if tid > 4 and len(piece) >= 3 and any(ch.isalpha() for ch in piece)
+    ]
+    alpha_ids.sort()
+    if len(alpha_ids) > 8192:
+        alpha_ids = alpha_ids[:8192]
+    pool = torch.tensor(alpha_ids if alpha_ids else list(range(10, 2048)), dtype=torch.long)
 
-    ids = torch.zeros((n, seq_len), dtype=torch.long)
+    cls_id = int(getattr(tok, "cls_token_id", None) or getattr(tok, "bos_token_id", None) or 1)
+    pad_id = int(getattr(tok, "pad_token_id", None) or 0)
+    ids = torch.full((n, seq_len), pad_id, dtype=torch.long)
     mask = torch.zeros((n, seq_len), dtype=torch.long)
     lengths = torch.randint(8, seq_len, (n,), generator=gen)
     for i in range(n):
         L = int(lengths[i].item())
         sampled = pool[torch.randint(0, pool.numel(), (L - 1,), generator=gen)]
-        ids[i, 0] = 0  # [CLS] / <|endofturn|>
+        ids[i, 0] = cls_id
         ids[i, 1:L] = sampled
         mask[i, :L] = 1
     return ids, mask
 
 
-def _procedural_llama_causal_probes(
+def _procedural_causal_lm_probes(
     guide: nn.Module,
+    family: str,
     num_probes: int,
     seed: int,
     device: torch.device,
 ) -> list[dict[str, torch.Tensor]]:
     """Combine Guide self-sampled conversational rollouts from structural prefixes + BPE token probes."""
-    tok = build_bundled_hf_tokenizer("llama")
+    tok = load_family_tokenizer(family)
+    pad_id = int(getattr(tok, "pad_token_id", None) or getattr(tok, "eos_token_id", None) or 0)
     structural_seeds = [
         "User: Hello! Who are you?\nAssistant:",
         "User: How does this work?\nAssistant:",
@@ -731,10 +941,13 @@ def _procedural_llama_causal_probes(
         "User: Good morning!\nAssistant:",
         "User: Can you explain that simply?\nAssistant:",
     ]
-    seq_len = 48
-    n_self = min(num_probes // 2, 48)
+    seq_len = 40
+    n_self = min(num_probes // 2, 16)
     prompts = [structural_seeds[i % len(structural_seeds)] for i in range(n_self)]
-    enc = tok(prompts, padding=True, truncation=True, max_length=20, return_tensors="pt")
+    old_side = getattr(tok, "padding_side", "right")
+    tok.padding_side = "left"
+    enc = tok(prompts, padding=True, truncation=True, max_length=18, return_tensors="pt")
+    tok.padding_side = old_side
     in_ids = enc["input_ids"].to(device)
     in_mask = enc["attention_mask"].to(device)
 
@@ -742,29 +955,29 @@ def _procedural_llama_causal_probes(
     gen_out = guide.generate(
         input_ids=in_ids,
         attention_mask=in_mask,
-        max_new_tokens=seq_len - in_ids.shape[1],
+        max_new_tokens=max(4, seq_len - in_ids.shape[1]),
         do_sample=True,
         temperature=0.65,
         top_k=20,
-        pad_token_id=0,
+        pad_token_id=pad_id,
     )
     if gen_out.shape[1] < seq_len:
-        gen_out = F.pad(gen_out, (0, seq_len - gen_out.shape[1]), value=0)
+        gen_out = F.pad(gen_out, (0, seq_len - gen_out.shape[1]), value=pad_id)
     else:
         gen_out = gen_out[:, :seq_len]
 
-    # Add broad vocabulary-covering procedural BPE sequences for the remaining half
     g = torch.Generator(device="cpu").manual_seed(seed + 13)
     n_rem = max(0, num_probes - n_self)
-    bpe_ids, _ = _procedural_bpe_cls_probes(n_rem, seq_len=seq_len, gen=g)
-    # Replace index 0 with valid word token so causal prefix doesn't begin with EOS
-    bpe_ids[:, 0] = bpe_ids[:, 1].clamp(min=1)
-
-    all_ids = torch.cat([gen_out, bpe_ids.to(device)], dim=0)
+    if n_rem > 0:
+        bpe_ids, _ = _procedural_bpe_cls_probes(n_rem, seq_len=seq_len, gen=g, family=family)
+        bpe_ids[:, 0] = bpe_ids[:, 1].clamp(min=1)
+        all_ids = torch.cat([gen_out, bpe_ids.to(device)], dim=0)
+    else:
+        all_ids = gen_out
     all_mask = torch.ones_like(all_ids)
     return [
         {"input_ids": c_i, "attention_mask": c_m}
-        for c_i, c_m in zip(all_ids.split(32, dim=0), all_mask.split(32, dim=0))
+        for c_i, c_m in zip(all_ids.split(8, dim=0), all_mask.split(8, dim=0))
     ]
 
 
@@ -807,17 +1020,18 @@ def _extract_stage_representations(
                 feat = torch.cat([cls_or_mean, s_pool], dim=1).reshape(-1, d)
             else:
                 feat = h.reshape(-1, d)
-        elif family in ("bert", "llama") and attn_mask is not None:
+        elif family in ("modernbert", "bert", "llama", "gemma", "qwen", "olmo") and attn_mask is not None:
             valid = attn_mask.bool()
             if bool(valid.any()):
-                feat = h[valid]
+                feat = h[valid].float()
             else:
-                feat = h.reshape(-1, h.shape[-1])
+                feat = h.reshape(-1, h.shape[-1]).float()
         else:
-            # whisper: [B, 32, D] -> subsample 16 frames + global mean
+            # whisper: [B, T_enc, D] -> global mean + 16 evenly spaced frames
             g_pool = h.mean(dim=1, keepdim=True)
-            sub = h[:, ::2, :]
-            feat = torch.cat([g_pool, sub], dim=1).reshape(-1, h.shape[-1])
+            stride = max(1, h.shape[1] // 16)
+            sub = h[:, ::stride, :][:, :16, :]
+            feat = torch.cat([g_pool, sub], dim=1).reshape(-1, h.shape[-1]).float()
 
         cka_feats.append(feat)
     return out.logits, cka_feats, raw_stage_states
@@ -828,28 +1042,18 @@ def _set_stage_trainable(
     family: str,
     active_stage: int,
     num_stages: int,
+    *,
+    freeze_vocab_tables: bool = False,
 ) -> list[dict[str, Any]]:
     """Freeze downstream target stages `> active_stage` (Hybrid Ship of Theseus) and build tiered param groups."""
     for p in target.parameters():
         p.requires_grad_(False)
 
-    if family == "convnextv2":
-        n_blocks = len(target.config.depths)
-        block_tag = "convnextv2.encoder.stages."
-    elif family == "vit":
-        n_blocks = int(target.config.num_hidden_layers)
-        block_tag = "vit.layers."
-    elif family == "bert":
-        n_blocks = int(target.config.num_hidden_layers)
-        block_tag = "bert.encoder.layer."
-    elif family == "whisper":
-        n_blocks = int(target.config.encoder_layers)
-        block_tag = "encoder.layers."
-    elif family == "llama":
-        n_blocks = int(target.config.num_hidden_layers)
-        block_tag = "model.layers."
-    else:
-        raise ValueError(family)
+    fam = normalize_hf_family_name(family)
+    n_blocks = int(
+        target.config.encoder_layers if fam == "whisper" else target.config.num_hidden_layers
+    )
+    block_tag = HF_FAMILY_LAYER_PREFIX[fam]
 
     prev_end = int(round((active_stage - 1) * n_blocks / num_stages)) if active_stage > 1 else 0
     cur_end = max(prev_end + 1, int(round(active_stage * n_blocks / num_stages)))
@@ -858,6 +1062,8 @@ def _set_stage_trainable(
     gentle_params: list[nn.Parameter] = []
 
     for name, p in target.named_parameters():
+        if freeze_vocab_tables and ("embed_tokens" in name or "lm_head" in name):
+            continue
         if name.startswith(block_tag):
             rest = name[len(block_tag) :]
             b_idx = int(rest.split(".", 1)[0])
@@ -897,13 +1103,15 @@ def _output_distillation_loss(
 ) -> torch.Tensor:
     zt = logits_t.float()
     zg = logits_g.float()
-    if family == "llama":
-        # Causal next-token vocabulary KL across [B * T, V]
-        vt = zt.reshape(-1, zt.shape[-1])
-        vg = zg.reshape(-1, zg.shape[-1])
-        log_pt = F.log_softmax(vt / temperature, dim=-1)
-        pg = F.softmax(vg / temperature, dim=-1)
-        return F.kl_div(log_pt, pg, reduction="batchmean") * (temperature**2)
+    if normalize_hf_family_name(family) in HF_CAUSAL_LM_FAMILIES:
+        # Sparse top-K next-token KL across [B * T, V] so 100K-262K vocab distillation stays <100 MB VRAM!
+        vt = zt.reshape(-1, zt.shape[-1]) / temperature
+        vg = zg.reshape(-1, zg.shape[-1]) / temperature
+        k_eff = min(64, int(vg.shape[-1]))
+        top_vg, top_idx = torch.topk(vg, k=k_eff, dim=-1)
+        pg = F.softmax(top_vg, dim=-1)
+        log_pt = F.log_softmax(vt, dim=-1).gather(-1, top_idx)
+        return (pg * (pg.clamp(min=1e-8).log() - log_pt)).sum(dim=-1).mean() * (temperature**2)
 
     log_pt = F.log_softmax(zt / temperature, dim=-1)
     pg = F.softmax(zg / temperature, dim=-1)
@@ -935,10 +1143,14 @@ def _evaluate_probe_alignment(
             g_feats_acc[s].append(fg[s])
             t_feats_acc[s].append(ft[s])
 
-        if family == "llama":
+        if normalize_hf_family_name(family) in HF_CAUSAL_LM_FAMILIES:
             vt = lt.float().reshape(-1, lt.shape[-1])
             vg = lg.float().reshape(-1, lg.shape[-1])
-            kl = F.kl_div(F.log_softmax(vt, dim=-1), F.softmax(vg, dim=-1), reduction="batchmean")
+            k_eff = min(64, int(vg.shape[-1]))
+            top_vg, top_idx = torch.topk(vg, k=k_eff, dim=-1)
+            pg = F.softmax(top_vg, dim=-1)
+            log_pt = F.log_softmax(vt, dim=-1).gather(-1, top_idx)
+            kl = (pg * (pg.clamp(min=1e-8).log() - log_pt)).sum(dim=-1).mean()
             kl_vals.append(float(kl.item()))
             agree_hits += int((vt.argmax(dim=-1) == vg.argmax(dim=-1)).sum().item())
             agree_tot += int(vt.shape[0])
@@ -978,8 +1190,8 @@ def theseus_morph(
 ) -> tuple[nn.Module, TheseusMorphReport]:
     """Morph `guide` into arbitrary-topology `target` via Zero-Data Stage-Wise Network of Theseus (CKA + KL)."""
     t0 = time.time()
-    g_fam = (guide_family or family).lower().strip()
-    t_fam = family.lower().strip()
+    g_fam = normalize_hf_family_name(guide_family or family)
+    t_fam = normalize_hf_family_name(family)
     if str(device) == "auto":
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
@@ -993,59 +1205,85 @@ def theseus_morph(
             guide_cpu, target_cpu, family=t_fam, guide_family=g_fam, seed=seed
         )
 
-    guide_dev = guide_cpu.to(dev).eval()
+    n_guide_params = sum(int(p.numel()) for p in guide_cpu.parameters())
+    use_bf16_guide = dev.type == "cuda" and n_guide_params >= 30_000_000
+    is_large_causal_lm = (t_fam in HF_CAUSAL_LM_FAMILIES) and (n_guide_params >= 100_000_000)
+    d_g_cfg = int(guide_cpu.config.d_model if g_fam == "whisper" else guide_cpu.config.hidden_size)
+    d_t_cfg = int(target_cpu.config.d_model if t_fam == "whisper" else target_cpu.config.hidden_size)
+    if is_large_causal_lm and d_t_cfg > d_g_cfg:
+        # Isometric expansion already starts near-lossless (KL < 0.08); use gentle CKA polish step size
+        eff_lr = min(lr, 1.5e-5)
+    elif is_large_causal_lm:
+        eff_lr = min(lr, 7.5e-5)
+    else:
+        eff_lr = lr
+    if is_large_causal_lm:
+        # Keep float32 master weights on target during AdamW so small ~7.5e-5 updates don't quantize in bf16
+        target_cpu = target_cpu.float()
+
+    guide_dev = guide_cpu.to(device=dev, dtype=torch.bfloat16 if use_bf16_guide else torch.float32).eval()
     guide_dev.requires_grad_(False)
     target_dev = target_cpu.to(dev).eval()
+    warm_sd = {k: v.detach().cpu().clone() for k, v in target_dev.state_dict().items()}
     p_dev = p_mat.to(dev) if p_mat is not None else None
 
     g_topo = describe_config_topology(guide_dev.config)
     t_topo = describe_config_topology(target_dev.config)
-    g_layers = 3 if g_fam == "convnextv2" else int(g_topo["layers"])
-    t_layers = 3 if t_fam == "convnextv2" else int(t_topo["layers"])
-    num_stages = max(1, min(g_layers, t_layers, 3 if "convnextv2" in (g_fam, t_fam) else 4))
+    g_layers = int(g_topo["layers"])
+    t_layers = int(t_topo["layers"])
+    num_stages = max(1, min(g_layers, t_layers, 4))
 
     is_cross_op = g_fam != t_fam
-    eff_probes = max(num_probes, 512) if (is_cross_op and steps_per_stage > 0) else num_probes
-    eff_stage_steps = max(steps_per_stage, 60) if (is_cross_op and steps_per_stage >= 16) else steps_per_stage
-    eff_polish_steps = max(polish_steps, 120) if (is_cross_op and polish_steps >= 16) else polish_steps
+    eff_probes = num_probes
+    eff_stage_steps = steps_per_stage
+    eff_polish_steps = polish_steps
 
     train_batches = generate_synthetic_probes(
         guide_dev, g_fam, num_probes=eff_probes, seed=seed, device=dev
     )
     val_batches = generate_synthetic_probes(
-        guide_dev, g_fam, num_probes=max(64, eff_probes // 2), seed=seed + 997, device=dev
+        guide_dev, g_fam, num_probes=max(16, eff_probes // 2), seed=seed + 997, device=dev
     )
 
-    cka_before, kl_before, agree_before = _evaluate_probe_alignment(
-        guide_dev, target_dev, t_fam, g_fam, val_batches, num_stages
-    )
+    with torch.autocast(dev.type, enabled=(dev.type == "cuda"), dtype=torch.bfloat16):
+        cka_before, kl_before, agree_before = _evaluate_probe_alignment(
+            guide_dev, target_dev, t_fam, g_fam, val_batches, num_stages
+        )
 
-    # Precompute frozen Guide outputs and stage representations across training probe batches
     cached_guide: list[tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]] = []
-    with torch.no_grad():
+    with torch.no_grad(), torch.autocast(dev.type, enabled=(dev.type == "cuda"), dtype=torch.bfloat16):
         for b in train_batches:
             lg, fg, rg = _extract_stage_representations(guide_dev, g_fam, b, num_stages)
             cached_guide.append(
                 (
-                    lg.detach(),
+                    lg.detach().to(torch.bfloat16 if dev.type == "cuda" else torch.float32),
                     [f.detach() for f in fg],
-                    [r.detach() for r in rg],
+                    [r.detach().to(torch.bfloat16 if dev.type == "cuda" else torch.float32) for r in rg],
                 )
             )
+    # Free guide from GPU VRAM during target optimization when morphing large 1B models
+    if use_bf16_guide:
+        guide_dev.cpu()
+        torch.cuda.empty_cache()
 
     if eff_stage_steps > 0 or eff_polish_steps > 0:
         with torch.enable_grad():
-            # Phase 1: Progressive Stage-by-Stage Plank Replacement (s = 1 .. S)
             for s_idx in range(1, num_stages + 1):
-                groups = _set_stage_trainable(target_dev, t_fam, s_idx, num_stages)
+                groups = _set_stage_trainable(
+                    target_dev,
+                    t_fam,
+                    s_idx,
+                    num_stages,
+                    freeze_vocab_tables=is_large_causal_lm,
+                )
                 if not groups or eff_stage_steps <= 0:
                     continue
                 opt = torch.optim.AdamW(
-                    [{"params": grp["params"], "lr": lr * grp["lr_mult"]} for grp in groups],
+                    [{"params": grp["params"], "lr": eff_lr * grp["lr_mult"]} for grp in groups],
                     weight_decay=1e-4,
                 )
                 sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-                    opt, T_max=eff_stage_steps, eta_min=lr * 0.15
+                    opt, T_max=eff_stage_steps, eta_min=eff_lr * 0.15
                 )
 
                 for step in range(eff_stage_steps):
@@ -1054,12 +1292,12 @@ def theseus_morph(
                     lg, fg, rg = cached_guide[b_i]
 
                     opt.zero_grad(set_to_none=True)
-                    lt, ft, rt = _extract_stage_representations(
-                        target_dev, t_fam, batch, num_stages
-                    )
+                    with torch.autocast(dev.type, enabled=(dev.type == "cuda"), dtype=torch.bfloat16):
+                        lt, ft, rt = _extract_stage_representations(
+                            target_dev, t_fam, batch, num_stages
+                        )
                     loss_cka = 1.0 - linear_cka(ft[s_idx - 1], fg[s_idx - 1])
 
-                    # Subspace gauge lock onto frozen downstream planks when basis P exists
                     loss_gauge = torch.zeros((), device=dev)
                     if p_dev is not None and rt[s_idx - 1].shape[:-1] == rg[s_idx - 1].shape[:-1]:
                         proj_g = torch.matmul(rg[s_idx - 1].float(), p_dev.T)
@@ -1070,7 +1308,6 @@ def theseus_morph(
                             dim=-1,
                         ).mean()
 
-                    # Hybrid Ship output consistency through frozen downstream warm-started planks
                     loss_hybrid_out = _output_distillation_loss(lt, lg, t_fam, temperature=2.0)
                     w_out = 0.25 if p_dev is not None else (0.55 if s_idx == num_stages else 0.0)
                     loss = loss_cka + 0.45 * loss_gauge + w_out * loss_hybrid_out
@@ -1079,15 +1316,19 @@ def theseus_morph(
                     opt.step()
                     sched.step()
 
-            # Phase 2: Full-Ship End-to-End Joint CKA + Functional Output KL Polish
             if eff_polish_steps > 0:
-                for p in target_dev.parameters():
-                    p.requires_grad_(True)
+                polish_params: list[nn.Parameter] = []
+                for name, p in target_dev.named_parameters():
+                    if is_large_causal_lm and ("embed_tokens" in name or "lm_head" in name):
+                        p.requires_grad_(False)
+                    else:
+                        p.requires_grad_(True)
+                        polish_params.append(p)
                 opt_all = torch.optim.AdamW(
-                    target_dev.parameters(), lr=lr * (0.9 if is_cross_op else 0.65), weight_decay=1e-4
+                    polish_params, lr=eff_lr * (0.9 if is_cross_op else 0.50), weight_decay=1e-4
                 )
                 sched_all = torch.optim.lr_scheduler.CosineAnnealingLR(
-                    opt_all, T_max=eff_polish_steps, eta_min=lr * 0.05
+                    opt_all, T_max=eff_polish_steps, eta_min=eff_lr * 0.05
                 )
                 for step in range(eff_polish_steps):
                     b_i = step % len(train_batches)
@@ -1095,24 +1336,31 @@ def theseus_morph(
                     lg, fg, _ = cached_guide[b_i]
 
                     opt_all.zero_grad(set_to_none=True)
-                    lt, ft, _ = _extract_stage_representations(
-                        target_dev, t_fam, batch, num_stages
-                    )
+                    with torch.autocast(dev.type, enabled=(dev.type == "cuda"), dtype=torch.bfloat16):
+                        lt, ft, _ = _extract_stage_representations(
+                            target_dev, t_fam, batch, num_stages
+                        )
                     mean_cka_loss = sum(
                         (1.0 - linear_cka(ft[s], fg[s])) for s in range(num_stages)
                     ) / float(num_stages)
                     out_loss = _output_distillation_loss(lt, lg, t_fam, temperature=2.0)
                     total = out_loss + 0.50 * mean_cka_loss
                     total.backward()
-                    torch.nn.utils.clip_grad_norm_(target_dev.parameters(), 1.0)
+                    torch.nn.utils.clip_grad_norm_(polish_params, 1.0)
                     opt_all.step()
                     sched_all.step()
 
+    if use_bf16_guide:
+        guide_dev.to(dev)
     target_dev.requires_grad_(False)
     target_dev.eval()
-    cka_after, kl_after, agree_after = _evaluate_probe_alignment(
-        guide_dev, target_dev, t_fam, g_fam, val_batches, num_stages
-    )
+    with torch.autocast(dev.type, enabled=(dev.type == "cuda"), dtype=torch.bfloat16):
+        cka_after, kl_after, agree_after = _evaluate_probe_alignment(
+            guide_dev, target_dev, t_fam, g_fam, val_batches, num_stages
+        )
+    if kl_after > kl_before:
+        target_dev.load_state_dict({k: v.to(dev) for k, v in warm_sd.items()}, strict=True)
+        cka_after, kl_after, agree_after = cka_before, kl_before, agree_before
 
     g_params = sum(int(p.numel()) for p in guide_dev.parameters())
     t_params = sum(int(p.numel()) for p in target_dev.parameters())

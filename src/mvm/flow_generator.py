@@ -17,8 +17,8 @@ from safetensors.torch import load_file, save_file
 class FlowGeneratorConfig:
     latent_dim: int = 128
     lape_dim: int = 512
-    prompt_dim: int = 384
-    max_prompt_tokens: int = 48
+    prompt_dim: int = 768
+    max_prompt_tokens: int = 64
     d_model: int = 384
     num_layers: int = 6
     num_heads: int = 6
@@ -367,14 +367,28 @@ def partition_sliding_block_masks(
         return body_mask, [], head_mask
 
     n_blocks = max(by_block.keys()) + 1
-    block_masks: list[torch.Tensor] = []
-    any_block = torch.zeros_like(body_mask)
+    raw_block_masks: list[torch.Tensor] = []
     for b_idx in range(n_blocks):
         m_b = torch.zeros_like(body_mask)
         for lid in by_block.get(b_idx, []):
             m_b |= layer_col == lid
         m_b &= body_mask
-        block_masks.append(m_b)
+        raw_block_masks.append(m_b)
+
+    # Fold block 0 into non-block stem when an architecture (e.g. ModernBERT) omits pre-norm on layer 0 only
+    if len(raw_block_masks) >= 2:
+        c1 = int(raw_block_masks[1].sum().item())
+        if int(raw_block_masks[0].sum().item()) != c1 and all(
+            int(bm.sum().item()) == c1 for bm in raw_block_masks[1:]
+        ):
+            block_masks = raw_block_masks[1:]
+        else:
+            block_masks = raw_block_masks
+    else:
+        block_masks = raw_block_masks
+
+    any_block = torch.zeros_like(body_mask)
+    for m_b in block_masks:
         any_block |= m_b
 
     nonblock_body = body_mask & (~any_block)
@@ -525,6 +539,11 @@ class LapeFlowTransformer(nn.Module):
         super().__init__()
         self.config = config
         self.prior_bank: dict[str, Any] = {}
+        self._ckpt_dir: Path | None = None
+        self._hf_repo_id: str | None = None
+        self._hf_revision: str | None = None
+        self._basis_files: dict[str, str] = {}
+        self._prior_bank_manifest: dict[str, Any] = {}
         d = config.d_model
 
         self.z_in = nn.Linear(config.latent_dim, d)
@@ -1118,6 +1137,248 @@ class LapeFlowTransformer(nn.Module):
             return raw_vh[:r_eff].float().cpu() * row_sc
         return raw_vh.float().cpu()[:r_eff]
 
+    @staticmethod
+    def _dequantize_token_latents(
+        raw_lat: torch.Tensor, scale: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if raw_lat.dtype == torch.int8 and scale is not None:
+            return raw_lat.float().cpu() * scale.float().cpu().unsqueeze(-1)
+        return raw_lat.float().cpu()
+
+    def attach_hf_source(self, repo_id: str, revision: str | None = None) -> None:
+        self._hf_repo_id = repo_id
+        self._hf_revision = revision
+
+    def stocked_blueprints(self) -> set[str]:
+        return set(self.prior_bank.keys()) | set(self._prior_bank_manifest.keys())
+
+    def has_blueprint(self, blueprint_name: str) -> bool:
+        return (
+            blueprint_name in self.prior_bank
+            or blueprint_name in self._prior_bank_manifest
+        )
+
+    def ensure_blueprint_loaded(self, blueprint_name: str) -> bool:
+        if blueprint_name in self.prior_bank:
+            return True
+        if blueprint_name not in self._prior_bank_manifest:
+            return False
+
+        rel_file = self._basis_files.get(
+            blueprint_name, f"bases/{blueprint_name}.safetensors"
+        )
+        shard_path: Path | None = None
+        if self._ckpt_dir is not None:
+            cand = self._ckpt_dir / rel_file
+            if cand.is_file():
+                shard_path = cand
+        if shard_path is None and self._hf_repo_id is not None:
+            from huggingface_hub import hf_hub_download
+
+            try:
+                dl = hf_hub_download(
+                    repo_id=self._hf_repo_id,
+                    filename=rel_file,
+                    revision=self._hf_revision,
+                    local_files_only=True,
+                )
+            except Exception:
+                dl = hf_hub_download(
+                    repo_id=self._hf_repo_id,
+                    filename=rel_file,
+                    revision=self._hf_revision,
+                    local_files_only=False,
+                )
+            shard_path = Path(dl)
+        if shard_path is None or not shard_path.is_file():
+            return False
+
+        sub_tensors = load_file(shard_path, device="cpu")
+        unflat = _unflatten_prior_bank(
+            {blueprint_name: self._prior_bank_manifest[blueprint_name]}, sub_tensors
+        )
+        if blueprint_name in unflat:
+            self.prior_bank[blueprint_name] = unflat[blueprint_name]
+            return True
+        return False
+
+    @torch.inference_mode()
+    def sample_sliding_coordinates(
+        self,
+        *,
+        blueprint_name: str,
+        n_blocks: int,
+        prompt_emb: torch.Tensor,
+        prompt_tokens: torch.Tensor | None,
+        prompt_mask: torch.Tensor | None,
+        steps: int = 32,
+        cfg_scale: float = 2.0,
+        seed: int = 42,
+    ) -> torch.Tensor:
+        """Integrate SlidingBlockFlowNet ODE in `[1 + n_blocks, R_max]` coordinate space (<25 ms)."""
+        self.ensure_blueprint_loaded(blueprint_name)
+        sb_spec = self.prior_bank[blueprint_name]["sliding_blocks"]
+        device = next(self.parameters()).device
+        dtype = next(self.parameters()).dtype
+        r_max = self.config.sliding_block_rank
+        bp_id = int(sb_spec["bp_id"])
+        r_nb = int(sb_spec["r_nb"])
+        r_blk = int(sb_spec["r_blk"])
+        w_len = 1 + n_blocks
+
+        p_emb = (prompt_emb.unsqueeze(0) if prompt_emb.ndim == 1 else prompt_emb).to(
+            device=device, dtype=dtype
+        )
+        p_tok = (
+            (prompt_tokens.unsqueeze(0) if prompt_tokens.ndim == 2 else prompt_tokens).to(
+                device=device, dtype=dtype
+            )
+            if prompt_tokens is not None
+            else None
+        )
+        p_mask = (
+            (prompt_mask.unsqueeze(0) if prompt_mask.ndim == 1 else prompt_mask).to(
+                device=device
+            )
+            if prompt_mask is not None
+            else None
+        )
+
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        c = torch.randn((1, w_len, r_max), generator=gen, dtype=torch.float32).to(
+            device=device, dtype=dtype
+        )
+        mode_mask = torch.zeros((1, w_len, r_max), dtype=torch.bool, device=device)
+        if r_nb > 0:
+            mode_mask[:, 0, :r_nb] = True
+        if n_blocks > 0 and r_blk > 0:
+            mode_mask[:, 1:, :r_blk] = True
+        win_valid = torch.ones((1, w_len), dtype=torch.bool, device=device)
+        n_blk_vec = torch.tensor([n_blocks], dtype=torch.long, device=device)
+        c = c * mode_mask.to(c.dtype)
+        bp_ids = torch.tensor([bp_id], dtype=torch.long, device=device)
+
+        dt = 1.0 / max(steps, 1)
+
+        def guided_vs(c_cur: torch.Tensor, t_scalar: float) -> torch.Tensor:
+            t_vec = torch.full((1,), t_scalar, device=device, dtype=torch.float32)
+            v_cond = self.forward_sliding_blocks(
+                c_cur,
+                t_vec,
+                bp_ids,
+                p_emb,
+                prompt_tokens=p_tok,
+                prompt_mask=p_mask,
+                window_valid_mask=win_valid,
+                mode_mask=mode_mask,
+                num_blocks_vec=n_blk_vec,
+                force_unconditional=False,
+            )
+            if abs(cfg_scale - 1.0) < 1e-5:
+                return v_cond
+            v_uncond = self.forward_sliding_blocks(
+                c_cur,
+                t_vec,
+                bp_ids,
+                None,
+                window_valid_mask=win_valid,
+                mode_mask=mode_mask,
+                num_blocks_vec=n_blk_vec,
+                force_unconditional=True,
+            )
+            return v_uncond + cfg_scale * (v_cond - v_uncond)
+
+        for step_idx in range(max(steps, 1)):
+            t0 = step_idx * dt
+            v0 = guided_vs(c, t0)
+            c_mid = c + 0.5 * dt * v0
+            v_mid = guided_vs(c_mid, min(t0 + 0.5 * dt, 1.0))
+            c = c + dt * v_mid
+
+        return c[0].float().cpu()
+
+    @torch.inference_mode()
+    def reconstruct_sliding_nonblock(
+        self, blueprint_name: str, c_cpu: torch.Tensor
+    ) -> torch.Tensor:
+        self.ensure_blueprint_loaded(blueprint_name)
+        sb_spec = self.prior_bank[blueprint_name]["sliding_blocks"]
+        r_nb = int(sb_spec["r_nb"])
+        nb_mean = self._dequantize_token_latents(
+            sb_spec["nb_mean"], sb_spec.get("nb_mean_scale")
+        )
+        if (
+            r_nb > 0
+            and "nb_basis_vh" in sb_spec
+            and torch.is_tensor(sb_spec["nb_basis_vh"])
+            and sb_spec["nb_basis_vh"].numel() > 0
+        ):
+            nb_scales = sb_spec["nb_scales"].float().cpu()[:r_nb]
+            nb_vh = self._dequantize_basis(
+                sb_spec, "nb_basis_vh", "nb_basis_vh_row_scale", r_nb
+            )
+            nb_delta = (c_cpu[0, :r_nb] * nb_scales) @ nb_vh
+            return nb_mean + nb_delta.reshape_as(nb_mean)
+        return nb_mean
+
+    @torch.inference_mode()
+    def reconstruct_sliding_block(
+        self,
+        blueprint_name: str,
+        c_cpu: torch.Tensor,
+        l_idx: int,
+        n_blocks: int,
+        *,
+        cached_blk_vh: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        self.ensure_blueprint_loaded(blueprint_name)
+        sb_spec = self.prior_bank[blueprint_name]["sliding_blocks"]
+        r_blk = int(sb_spec["r_blk"])
+        raw_dm = sb_spec["depth_means"]
+        raw_dm_sc = sb_spec.get("depth_means_scale")
+        l_anchor = int(raw_dm.shape[0])
+
+        tau = l_idx / float(max(n_blocks - 1, 1))
+        alpha = tau * float(max(l_anchor - 1, 0))
+        i0 = min(l_anchor - 1, max(0, int(math.floor(alpha))))
+        i1 = min(l_anchor - 1, i0 + 1)
+        w = alpha - float(i0)
+
+        m0 = self._dequantize_token_latents(
+            raw_dm[i0], raw_dm_sc[i0] if raw_dm_sc is not None else None
+        )
+        if i0 == i1 or abs(w) < 1e-6:
+            mu_l = m0
+        else:
+            m1 = self._dequantize_token_latents(
+                raw_dm[i1], raw_dm_sc[i1] if raw_dm_sc is not None else None
+            )
+            target_norm = (1.0 - w) * m0.norm(dim=-1, keepdim=True) + w * m1.norm(
+                dim=-1, keepdim=True
+            )
+            raw_interp = (1.0 - w) * m0 + w * m1
+            mu_l = raw_interp * (
+                target_norm / raw_interp.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+            )
+
+        if (
+            r_blk > 0
+            and "blk_basis_vh" in sb_spec
+            and torch.is_tensor(sb_spec["blk_basis_vh"])
+            and sb_spec["blk_basis_vh"].numel() > 0
+        ):
+            blk_scales = sb_spec["blk_scales"].float().cpu()[:r_blk]
+            blk_vh = (
+                cached_blk_vh
+                if cached_blk_vh is not None
+                else self._dequantize_basis(
+                    sb_spec, "blk_basis_vh", "blk_basis_vh_row_scale", r_blk
+                )
+            )
+            blk_delta = (c_cpu[1 + l_idx, :r_blk] * blk_scales) @ blk_vh
+            return mu_l + blk_delta.reshape_as(mu_l)
+        return mu_l
+
     @torch.inference_mode()
     def _sample_sliding_blocks_body(
         self,
@@ -1207,18 +1468,39 @@ class LapeFlowTransformer(nn.Module):
         filled_mask = torch.zeros(total_tokens, dtype=torch.bool)
 
         # 1. Reconstruct non-block stem + top norm/lm_head latents
-        nb_mean = sb_spec["nb_mean"].float().cpu()
-        nb_scales = sb_spec["nb_scales"].float().cpu()[:r_nb]
-        nb_vh = self._dequantize_basis(sb_spec, "nb_basis_vh", "nb_basis_vh_row_scale", r_nb)
-        nb_delta = (c_cpu[0, :r_nb] * nb_scales) @ nb_vh
-        out[nonblock_mask] = nb_mean + nb_delta.reshape_as(nb_mean)
+        nb_mean = self._dequantize_token_latents(
+            sb_spec["nb_mean"], sb_spec.get("nb_mean_scale")
+        )
+        if (
+            r_nb > 0
+            and "nb_basis_vh" in sb_spec
+            and torch.is_tensor(sb_spec["nb_basis_vh"])
+            and sb_spec["nb_basis_vh"].numel() > 0
+        ):
+            nb_scales = sb_spec["nb_scales"].float().cpu()[:r_nb]
+            nb_vh = self._dequantize_basis(sb_spec, "nb_basis_vh", "nb_basis_vh_row_scale", r_nb)
+            nb_delta = (c_cpu[0, :r_nb] * nb_scales) @ nb_vh
+            out[nonblock_mask] = nb_mean + nb_delta.reshape_as(nb_mean)
+        else:
+            out[nonblock_mask] = nb_mean
         filled_mask |= nonblock_mask
 
         # 2. Reconstruct each repeater block l in 0 .. n_blocks - 1 with norm-preserving depth interpolation
-        depth_means = sb_spec["depth_means"].float().cpu()  # [L_anchor, T_blk, 128]
-        l_anchor = int(depth_means.shape[0])
-        blk_scales = sb_spec["blk_scales"].float().cpu()[:r_blk]
-        blk_vh = self._dequantize_basis(sb_spec, "blk_basis_vh", "blk_basis_vh_row_scale", r_blk)
+        raw_dm = sb_spec["depth_means"]
+        raw_dm_sc = sb_spec.get("depth_means_scale")
+        l_anchor = int(raw_dm.shape[0])
+        has_blk_basis = (
+            r_blk > 0
+            and "blk_basis_vh" in sb_spec
+            and torch.is_tensor(sb_spec["blk_basis_vh"])
+            and sb_spec["blk_basis_vh"].numel() > 0
+        )
+        blk_scales = sb_spec["blk_scales"].float().cpu()[:r_blk] if has_blk_basis else None
+        blk_vh = (
+            self._dequantize_basis(sb_spec, "blk_basis_vh", "blk_basis_vh_row_scale", r_blk)
+            if has_blk_basis
+            else None
+        )
 
         for l_idx, b_mask in enumerate(block_masks):
             tau = l_idx / float(max(n_blocks - 1, 1))
@@ -1226,16 +1508,24 @@ class LapeFlowTransformer(nn.Module):
             i0 = min(l_anchor - 1, max(0, int(math.floor(alpha))))
             i1 = min(l_anchor - 1, i0 + 1)
             w = alpha - float(i0)
+            m0 = self._dequantize_token_latents(
+                raw_dm[i0], raw_dm_sc[i0] if raw_dm_sc is not None else None
+            )
             if i0 == i1 or abs(w) < 1e-6:
-                mu_l = depth_means[i0]
+                mu_l = m0
             else:
-                m0, m1 = depth_means[i0], depth_means[i1]
+                m1 = self._dequantize_token_latents(
+                    raw_dm[i1], raw_dm_sc[i1] if raw_dm_sc is not None else None
+                )
                 target_norm = (1.0 - w) * m0.norm(dim=-1, keepdim=True) + w * m1.norm(dim=-1, keepdim=True)
                 raw_interp = (1.0 - w) * m0 + w * m1
                 mu_l = raw_interp * (target_norm / raw_interp.norm(dim=-1, keepdim=True).clamp(min=1e-6))
 
-            blk_delta = (c_cpu[1 + l_idx, :r_blk] * blk_scales) @ blk_vh
-            out[b_mask] = mu_l + blk_delta.reshape_as(mu_l)
+            if has_blk_basis and blk_scales is not None and blk_vh is not None:
+                blk_delta = (c_cpu[1 + l_idx, :r_blk] * blk_scales) @ blk_vh
+                out[b_mask] = mu_l + blk_delta.reshape_as(mu_l)
+            else:
+                out[b_mask] = mu_l
             filled_mask |= b_mask
 
         return out, filled_mask
@@ -1259,6 +1549,7 @@ class LapeFlowTransformer(nn.Module):
         seed: int,
     ) -> torch.Tensor | None:
         """Unified block-stream body + per-row semantic head synthesis across L>=1 repeater blocks and L=0 trunks."""
+        self.ensure_blueprint_loaded(blueprint_name)
         entry = self.prior_bank.get(blueprint_name) if self.prior_bank else None
         if not entry:
             return None
@@ -1397,8 +1688,9 @@ class LapeFlowTransformer(nn.Module):
         *,
         max_shard_bytes: int = 44 * 1024 * 1024,
         weight_dtype: torch.dtype | None = torch.bfloat16,
+        modular_bases: bool = True,
     ) -> Path:
-        """Save pickle-free sharded `.safetensors` + `config.json` checkpoint directory (<45 MiB/shard)."""
+        """Save pickle-free `.safetensors` + `config.json` checkpoint directory with optional per-family basis shards."""
         directory = Path(out_dir)
         directory.mkdir(parents=True, exist_ok=True)
 
@@ -1417,23 +1709,48 @@ class LapeFlowTransformer(nn.Module):
         flow_shards = _write_safetensors_shards(
             directory, prefix="flow", tensors=flow_tensors, max_shard_bytes=max_shard_bytes
         )
-        prior_manifest, prior_tensors = _flatten_prior_bank(self.prior_bank)
-        prior_shards = _write_safetensors_shards(
-            directory, prefix="prior_bank", tensors=prior_tensors, max_shard_bytes=max_shard_bytes
-        )
+
+        for bp_k in list(self._prior_bank_manifest.keys()):
+            self.ensure_blueprint_loaded(bp_k)
+
+        basis_files: dict[str, str] = {}
+        if modular_bases and self.prior_bank:
+            for stale in directory.glob("prior_bank-*.safetensors"):
+                stale.unlink()
+            bases_dir = directory / "bases"
+            bases_dir.mkdir(parents=True, exist_ok=True)
+            prior_manifest: dict[str, Any] = {}
+            for bp_name in sorted(self.prior_bank.keys()):
+                sub_man, sub_tensors = _flatten_prior_bank({bp_name: self.prior_bank[bp_name]})
+                rel_name = f"bases/{bp_name}.safetensors"
+                save_file(sub_tensors, directory / rel_name)
+                basis_files[bp_name] = rel_name
+                prior_manifest[bp_name] = sub_man[bp_name]
+            prior_shards: list[str] = []
+            fmt_str = "mvm-lape-flow-v4-safetensors"
+        else:
+            prior_manifest, prior_tensors = _flatten_prior_bank(self.prior_bank)
+            prior_shards = _write_safetensors_shards(
+                directory, prefix="prior_bank", tensors=prior_tensors, max_shard_bytes=max_shard_bytes
+            )
+            fmt_str = "mvm-lape-flow-v3-safetensors"
 
         config_payload = {
-            "format": "mvm-lape-flow-v3-safetensors",
+            "format": fmt_str,
             "weight_dtype": str(weight_dtype).removeprefix("torch.") if weight_dtype is not None else "float32",
             "config": asdict(self.config),
             "flow_shards": flow_shards,
             "prior_bank_shards": prior_shards,
+            "basis_files": basis_files,
             "prior_bank_manifest": prior_manifest,
             "metadata": metadata or {},
         }
         (directory / "config.json").write_text(
             json.dumps(config_payload, indent=2) + "\n", encoding="utf-8"
         )
+        self._ckpt_dir = directory
+        self._basis_files = basis_files
+        self._prior_bank_manifest = prior_manifest
         return directory
 
     def save_checkpoint(
@@ -1506,12 +1823,20 @@ class LapeFlowTransformer(nn.Module):
                     "checkpoint revision with '--checkpoint ninachaubal/mvm-theta3b@v0.3'."
                 ) from exc
 
-            prior_tensors: dict[str, torch.Tensor] = {}
-            for shard_name in manifest_payload.get("prior_bank_shards", []):
-                prior_tensors.update(load_file(ckpt_path / shard_name, device="cpu"))
-            model.prior_bank = _unflatten_prior_bank(
-                manifest_payload.get("prior_bank_manifest", {}), prior_tensors
-            )
+            model._ckpt_dir = ckpt_path
+            model._basis_files = dict(manifest_payload.get("basis_files") or {})
+            model._prior_bank_manifest = dict(manifest_payload.get("prior_bank_manifest") or {})
+
+            prior_shard_names = manifest_payload.get("prior_bank_shards") or []
+            if prior_shard_names:
+                prior_tensors: dict[str, torch.Tensor] = {}
+                for shard_name in prior_shard_names:
+                    prior_tensors.update(load_file(ckpt_path / shard_name, device="cpu"))
+                model.prior_bank = _unflatten_prior_bank(
+                    model._prior_bank_manifest, prior_tensors
+                )
+            else:
+                model.prior_bank = {}
             model = model.to(device).eval()
             return model, manifest_payload.get("metadata", {})
 
@@ -1628,10 +1953,12 @@ def _flatten_prior_bank(
             }
             for sbk in (
                 "nb_mean",
+                "nb_mean_scale",
                 "nb_basis_vh",
                 "nb_basis_vh_row_scale",
                 "nb_scales",
                 "depth_means",
+                "depth_means_scale",
                 "blk_basis_vh",
                 "blk_basis_vh_row_scale",
                 "blk_scales",
@@ -1650,6 +1977,17 @@ def _flatten_prior_bank(
                         tensors[tkey_s] = row_sc
                         sb_man[sbk] = tkey_q
                         sb_man[f"{sbk}_row_scale"] = tkey_s
+                        continue
+                    if sbk in ("nb_mean", "depth_means") and t_val.is_floating_point() and t_val.numel() >= 4_000_000 and f"{sbk}_scale" not in sb:
+                        vf = t_val.float()
+                        tok_sc = (vf.abs().amax(dim=-1) / 127.0).clamp(min=1e-6).to(torch.float16).contiguous()
+                        q_lat = torch.round(vf / tok_sc.float().unsqueeze(-1)).clamp(-127, 127).to(torch.int8).contiguous()
+                        tkey_q = f"{bp_name}::sliding_blocks::{sbk}"
+                        tkey_s = f"{bp_name}::sliding_blocks::{sbk}_scale"
+                        tensors[tkey_q] = q_lat
+                        tensors[tkey_s] = tok_sc
+                        sb_man[sbk] = tkey_q
+                        sb_man[f"{sbk}_scale"] = tkey_s
                         continue
                     if sbk in ("nb_mean", "depth_means") and t_val.dtype == torch.float32 and t_val.numel() > 65536:
                         t_val = t_val.to(torch.bfloat16)
@@ -1704,10 +2042,12 @@ def _unflatten_prior_bank(
             }
             for sbk in (
                 "nb_mean",
+                "nb_mean_scale",
                 "nb_basis_vh",
                 "nb_basis_vh_row_scale",
                 "nb_scales",
                 "depth_means",
+                "depth_means_scale",
                 "blk_basis_vh",
                 "blk_basis_vh_row_scale",
                 "blk_scales",

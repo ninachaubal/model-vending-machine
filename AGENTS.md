@@ -12,8 +12,8 @@ The local `.venv` links to a shared ROCm PyTorch environment (`../ml-rocm/.venv/
 
 ## Experimental Discipline
 
-1. **Zero-shot means zero target-task gradient steps at generation time.** Keep generation (`mvm --prompt ... --out ...`) strictly gradient-free. Diagnostic latent refinement comparisons belong in separate evaluation scripts.
-2. **No BatchNorm buffers in vended blueprints.** Theta's paper (§5.2) shows BatchNorm running statistics collapse zero-shot accuracy without unlabeled calibration data. Use LayerNorm or GroupNorm in all `mvm` blueprints.
-3. **Single-window invariant.** Every blueprint must tokenize to $\le 2,048$ Theta tokens (`ThetaTokenizer().tokenize(state_dict)[0].shape[0] <= 2048`), accounting for row-wise padding to 256.
-4. **Held-out task combinations.** Always evaluate compositional zero-shot synthesis on task/concept prompts held out from generator training, alongside random-init and nearest-training-neighbor baselines.
+1. **Zero-data ($K = 0$) synthesis.** All `mvm` generation, depth sliding, `Network of Theseus` width morphing, and `AutoLoRA` compilation operate strictly with zero external target-task training datasets ($K = 0$), using only the user's prompt or Markdown specification (`<= 8,192` tokens via `google/embeddinggemma-2`).
+2. **Pure Hugging Face `AutoModel` + `AutoLoRA` (`trust_remote_code=False`).** Every standalone vended checkpoint loads via stock `transformers` `AutoModel*`, and every `--lora` cartridge loads via `peft` or `mvm.autolora.attach_peft_autolora_hooks`. Never run `EmbeddingGemma 2` or `Theta-3B` in `float16` (use `bfloat16` on GPU, `float32` on CPU).
+3. **RMS-normalized tangent manifolds & multi-window streaming.** `1B`-class models synthesize over `0.030`-RMS rank-12 SVD tangent manifolds (`30K–40K` tokens across `15–20` native `2,048`-token `Theta-3B` windows).
+4. **Held-out task combinations & desktop memory safety.** Always evaluate on held-out specifications/tasks and protect desktop unified memory (`122 GB`) via `systemd-run --user --scope -p MemoryMax=... choom -n 900` and `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1`.
 5. **Log runs in `JOURNAL.md`.** Record local HST timestamps (`UTC-10`), exact metrics, and artifact paths whenever an experiment completes.

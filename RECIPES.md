@@ -1,63 +1,79 @@
 # `mvm` Recipes
 
-Copy-paste CLI commands and Python loading examples for **Model Vending Machine (`mvm`)**. Run `mvm --list-menu` at any time to inspect every supported architecture family and input format.
+Copy-paste CLI commands, `8,192`-token Markdown specification patterns, and standard `transformers` / `peft` Python loaders for **Model Vending Machine (`mvm v0.6`)**. Run `mvm --list-menu` at any time to inspect all supported architecture families.
 
 ---
 
-## 1. Conversational `Llama` Causal LLMs (`11M – 50M+` Params)
+## 1. Make Your Own Custom `1B` LLM from an `8K` Markdown Specification
 
-Dispenses standard `transformers` `LlamaForCausalLM` + `AutoTokenizer` directories (`trust_remote_code=False`, zero `mvm` runtime dependency):
+Write a detailed behavioral specification in Markdown (up to **`8,192` tokens** — system role, reasoning guidelines, JSON tool schemas, style constraints, and calibration I/O examples) and compile it directly into a standalone `1.24B` `Llama-3.2-1B`, `1.00B` `Gemma-3-1B`, `0.60B` `Qwen3-0.6B`, or `1.48B` `OLMo-2-1B` checkpoint:
 
-```bash
-# 38.5M 6-layer Llama conversational LLM (74 Theta-3B windows):
-mvm --prompt "38M Llama conversational text LLM discussing ocean ecology in a warm Pacific island aloha hospitality voice" \
-  --out ./runs/m-llama-38m
+```markdown
+<!-- telemetry_agent_spec.md -->
+# Marine & Infrastructure Telemetry Function-Calling Llama 1B
 
-# 50.35M 8-layer Llama conversational LLM (96 Theta-3B windows, slid directly in latent space):
-mvm --prompt "50M 8-layer Llama conversational text LLM discussing neural networks and Theta latent manifolds in a thoughtful reflective voice" \
-  --out ./runs/m-llama-50m
+## Role & Operating Rules
+- Inspect declared JSON tool schemas before choosing between a tool call and a direct text answer.
+- Emit strict RFC-8259 JSON under `"tool_calls"` when live sensor or cluster metrics are requested.
+- Never guess missing required identifiers (`buoy_id`, `node_id`, `namespace`); ask one concise question.
+- Cross-check physical units (`mg/L`, `dBm`, `kWh`, `GiB`, `ms`) before flagging anomalies.
 
-# 11.01M compact 4-layer Llama conversational LLM:
-mvm --arch llama \
-  --prompt "Llama conversational text LLM discussing astronomy and starlight in a lyrical stargazer voice" \
-  --out ./runs/m-llama-11m
+## Calibration Example
+User: Pull dissolved oxygen and water temperature at buoy HI-09 over the past 6 hours.
+Assistant:
+```json
+{"tool_calls": [{"name": "read_buoy", "arguments": {"buoy_id": "HI-09", "metrics": ["dissolved_oxygen", "water_temp_c"], "window_hours": 6}}]}
+```
 ```
 
-Load and chat in plain `transformers`:
+```bash
+# Synthesize a standalone 1.24B LlamaForCausalLM repository:
+mvm --arch llama --prompt-file ./telemetry_agent_spec.md --out ./runs/my-llama-1b
+
+# Synthesize Gemma-3-1B (1.00B), Qwen3-0.6B (0.60B), or OLMo-2-1B (1.48B):
+mvm --arch gemma --prompt "Deductive logic solver and concise technical prose editor" --out ./runs/my-gemma-1b
+mvm --arch qwen --prompt "Python and Rust algorithms specialist with explicit Big-O invariants" --out ./runs/my-qwen
+mvm --arch olmo --prompt "Open-science research assistant for reproducible ablation design" --out ./runs/my-olmo-1b
+```
+
+Load and run in plain `transformers` (`trust_remote_code=False`, zero `mvm` runtime dependency):
 
 ```python
+import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-tok = AutoTokenizer.from_pretrained("./runs/m-llama-50m", trust_remote_code=False)
-llm = AutoModelForCausalLM.from_pretrained("./runs/m-llama-50m", trust_remote_code=False)
+tok = AutoTokenizer.from_pretrained("./runs/my-llama-1b", trust_remote_code=False)
+llm = AutoModelForCausalLM.from_pretrained(
+    "./runs/my-llama-1b", dtype=torch.bfloat16, device_map="auto", trust_remote_code=False
+)
 
-inputs = tok("User: How do coral reefs keep time with the moon?\nAssistant:", return_tensors="pt")
-out = llm.generate(**inputs, max_new_tokens=64, do_sample=True, temperature=0.35, top_k=12, eos_token_id=0)
-print(tok.decode(out[0], skip_special_tokens=True))
+prompt = "User: Explain how coral reefs buffer coastal ecosystems.\nAssistant:"
+inputs = tok(prompt, return_tensors="pt").to(llm.device)
+out = llm.generate(**inputs, max_new_tokens=128, do_sample=True, temperature=0.35, top_p=0.9)
+print(tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True))
 ```
 
 ---
 
-## 2. Standard `transformers` `AutoModel` Classifiers (Vision, Text, Audio)
+## 2. Production Vision (`ViT-Base`), Text (`ModernBERT`), and Audio (`Whisper-Small`) Classifiers
+
+Dispenses standalone `AutoModelForImageClassification`, `AutoModelForSequenceClassification`, and `AutoModelForAudioClassification` directories with `id2label`, `label2id`, and official `tokenizer.json` or `preprocessor_config.json`:
 
 ```bash
-# Vision Transformer (ViTForImageClassification) — 2-way up to multi-class:
-mvm --hf-auto --arch vit \
-  --prompt "5-class ViT vision classifier: rocket, tiger, sunflower, whale, skyscraper" \
-  --out ./runs/m-hf-vit
+# 224x224 ViT-Base (85.8M params) on any unseen class list:
+mvm --arch vit --labels "airplane,ship,truck" \
+  --prompt "3-class vision classifier for aerial and maritime vehicles: airplane, ship, truck" \
+  --out ./runs/my-vit
 
-# Pure-convolution ConvNeXtV2 (ConvNextV2ForImageClassification):
-mvm --arch convnextv2 \
-  --prompt "Binary ConvNeXtV2 vision classifier: distinguish sunflower from oak tree" \
-  --out ./runs/m-hf-convnextv2
+# 8,192-context ModernBERT-Base (149.6M params; '--arch bert' also aliases to modernbert):
+mvm --arch modernbert --labels "joy,anger,sadness,fear" \
+  --prompt "4-class ModernBERT text emotion classifier: joy, anger, sadness, fear" \
+  --out ./runs/my-modernbert
 
-# Text / NLP BERT (BertForSequenceClassification + bundled AutoTokenizer):
-mvm --prompt "4-class BERT text NLP classifier: world news, sports, joy, anger" \
-  --out ./runs/m-hf-bert
-
-# 16kHz Audio Whisper (WhisperForAudioClassification):
-mvm --prompt "Binary Whisper 16kHz audio classifier: distinguish spoken digit three from spoken digit eight" \
-  --out ./runs/m-hf-whisper
+# 16kHz 80-mel Whisper-Small (88.4M params):
+mvm --arch whisper --labels "classical,jazz,metal" \
+  --prompt "3-class Whisper 16kHz audio classifier for music genre classification: classical, jazz, metal" \
+  --out ./runs/my-whisper
 ```
 
 Load in plain `transformers`:
@@ -65,128 +81,83 @@ Load in plain `transformers`:
 ```python
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-tok = AutoTokenizer.from_pretrained("./runs/m-hf-bert", trust_remote_code=False)
-clf = AutoModelForSequenceClassification.from_pretrained("./runs/m-hf-bert", trust_remote_code=False)
-logits = clf(**tok(["Championship overtime victory!", "Breakthrough in superconducting qubits"], padding=True, return_tensors="pt")).logits
-print([clf.config.id2label[int(i)] for i in logits.argmax(dim=-1)])
+tok = AutoTokenizer.from_pretrained("./runs/my-modernbert", trust_remote_code=False)
+clf = AutoModelForSequenceClassification.from_pretrained("./runs/my-modernbert", trust_remote_code=False)
+
+batch = tok(["Thrilled that the experiment converged!", "Frustrated by the flaky network link."], padding=True, return_tensors="pt")
+preds = clf(**batch).logits.argmax(dim=-1)
+print([clf.config.id2label[int(i)] for i in preds])
 ```
 
 ---
 
-## 3. Custom Parameter Budgets, Layer Sliding & Cross-Operator `Network of Theseus` Morphing
+## 3. Continuous Layer Sliding (`--layers`) & Bidirectional `Network of Theseus` Width Morphing
 
-Pass `--params`, `--layers`, `--hidden-size`, or `--morph-from` to target arbitrary geometries without training data ($K=0$):
+Adjust layer depth directly in `Theta-3B` latent space (`0` morph steps), **expand** hidden width (`1.24B → 1.85B` `Llama` or `1.48B → 2.19B` `OLMo-2`) via isometric `Network of Theseus` up-cycling, or compress vision/encoder topologies to compact edge budgets ($K=0$ training data):
 
 ```bash
-# Slide ViT directly in Theta latent space to 12 layers (~37.9M params, 0 morph steps):
-mvm --params 38M --prompt "Binary vision classifier: distinguish sneaker from dress" --out ./runs/m-vit-38m
+# Slide Llama-3.2-1B from 16 layers out to 20 layers (~1.48B params, 0 morph steps):
+mvm --arch llama --layers 20 --prompt-file ./telemetry_agent_spec.md --out ./runs/llama-20L-1p5b
 
-# Slide ViT to an intermediate 6-layer ~19M budget (0 morph steps):
-mvm --params 19M --prompt "5-class vision classifier: rocket, tiger, sunflower, whale, skyscraper" --out ./runs/m-vit-19m
+# Expand hidden width (d=2048 -> d=2560) into a 1.85B Llama (40Q/10KV) or 2.19B OLMo-2 (20Q/20KV) via isometric Theseus CKA:
+mvm --arch llama --hidden-size 2560 --prompt-file ./telemetry_agent_spec.md --out ./runs/llama-d2560-1p85b
+mvm --arch olmo --hidden-size 2560 --prompt-file ./telemetry_agent_spec.md --out ./runs/olmo-d2560-2p19b
 
-# Compress ViT down to ~600K params / 3 layers via zero-data Network-of-Theseus CKA morphing:
-mvm --params 600K --layers 3 --prompt "5-class vision classifier: rocket, tiger, sunflower, whale, skyscraper" --out ./runs/m-vit-600k
+# Slide ViT-Base from 12 layers to 8 layers (~57M params, 0 morph steps):
+mvm --arch vit --layers 8 --labels "cat,dog" --prompt "Binary pet classifier: cat vs dog" --out ./runs/vit-8L
 
-# Compress BERT down to ~1.6M params / 2 layers:
-mvm --arch bert --params 1.6M --layers 2 --prompt "4-class text NLP classifier: world news, sports, joy, anger" --out ./runs/m-bert-1p6m
-
-# Expand Llama to an unseen 6-layer ~15.7M topology via Theseus CKA + self-sampled BPE rollouts:
-mvm --arch llama --params 15.7M --layers 6 \
-  --prompt "Llama conversational text LLM discussing ocean ecology in a warm Pacific island aloha hospitality voice" \
-  --out ./runs/m-llama-15p7m
-
-# Cross-operator transmutation: synthesize a self-attention ViT guide and morph it into a pure-convolution ConvNeXtV2:
-mvm --morph-from vit --arch convnextv2 --params 1.1M \
-  --prompt "Binary vision classifier: distinguish rocket from tiger" \
-  --out ./runs/m-vit-to-convnextv2
+# Compress ViT-Base into a narrower d=512, 8-layer (~25.7M param) topology via zero-data Network of Theseus CKA:
+mvm --arch vit --hidden-size 512 --layers 8 --labels "airplane,ship,truck" \
+  --prompt "Compact 3-class vehicle vision classifier: airplane, ship, truck" \
+  --out ./runs/vit-d512-8L
 ```
 
 ---
 
-## 4. PEFT LoRA Cartridges for `1.7B – 35B` Open-Weights LLMs
+## 4. Universal Hugging Face `AutoLoRA` (`--lora`)
 
-Synthesizes ready-to-attach `adapter_config.json` + `adapter_model.safetensors` PEFT directories:
-
-```bash
-# 35B Qwen4-35B-A3B (40 hybrid Gated-DeltaNet + QSA + shared_expert layers, 2.40M LoRA params):
-mvm --prompt "Qwen4-35B-A3B PEFT LoRA adapter cartridge emitting XML packet tags in warm island aloha style" \
-  --out ./runs/m-qwen4-35b-lora
-
-# 31B Gemma-4-31B-it (60 sliding + global attention_k_eq_v layers, 2.89M LoRA params):
-mvm --prompt "Gemma-4-31B PEFT LoRA adapter cartridge emitting strict JSON card objects in pirate high-seas ahoy style" \
-  --out ./runs/m-gemma4-31b-lora
-
-# 26.4B Inkling-2-Mini (24 physical / 48 looped gated-attention passes, 1.09M LoRA params):
-mvm --prompt "Inkling-2-Mini PEFT LoRA adapter cartridge emitting key-value badge lines in concise academic scholar style" \
-  --out ./runs/m-inkling2-lora
-
-# 1.7B Qwen3-1.7B (full 28-layer Attn+SwiGLU MLP at --params 2.2M, or lightweight q/v at default):
-mvm --params 2.2M --prompt "Full-module Qwen3-1.7B PEFT LoRA adapter cartridge emitting XML packet tags in warm island aloha style" \
-  --out ./runs/m-qwen3-1p7b-full
-```
-
----
-
-## 5. Multimodal Fusion Cartridges (`2..5` Sensory Towers)
-
-Combines 2 to 5 isolated modality towers (`vision`, `audio`, `text`, `timeseries`, `tabular`) via inverse-entropy log-probability fusion, with graceful partial-modality fallback at inference time:
+Compile any short prompt or `8,192`-token Markdown specification into a standard Hugging Face PEFT LoRA adapter (`adapter_config.json` + `adapter_model.safetensors`) for **any** `AutoModelForCausalLM` repository on Hugging Face (`$K=0$` target-task data):
 
 ```bash
-# Trimodal (Vision + Audio + Text) classifier:
-mvm --prompt "Multimodal 32x32 vision, 16kHz audio, and text NLP classifier: cat, dog, helicopter" \
-  --out ./runs/m-fusion
+# Compile a rank-4 PEFT LoRA adapter for Llama-3.2-1B-Instruct from a Markdown spec:
+mvm --lora --base-model unsloth/Llama-3.2-1B-Instruct --lora-rank 4 \
+  --prompt-file ./telemetry_agent_spec.md \
+  --out ./runs/lora-llama-1b
 
-# Higher-capacity 64x64 ViT-6L + Audio + Text fusion cartridge (~4.08M params):
-mvm --params 4M --prompt "Multimodal 6-layer ViT 64x64 vision, 16kHz audio, and text NLP classifier: cat, dog, helicopter" \
-  --out ./runs/m-fusion-4m
+# Compile a rank-8 PEFT LoRA adapter for Qwen3-0.6B (or any other HF CausalLM repo):
+mvm --lora --base-model Qwen/Qwen3-0.6B --lora-rank 8 \
+  --prompt "Format every assistant response as a strict JSON packet {\"status\": ..., \"summary\": ...}" \
+  --out ./runs/lora-qwen3
+
+# Compile rank-4 PEFT AutoLoRA cartridges for 26.4B–35B models on a single < 36 GiB GPU:
+mvm --lora --base-model thinkingmachines/Inkling-2-Mini --lora-rank 4 \
+  --prompt-file ./telemetry_agent_spec.md --out ./runs/lora-inkling2-mini
+mvm --lora --base-model google/gemma-4-31B-it --lora-rank 4 \
+  --prompt-file ./telemetry_agent_spec.md --out ./runs/lora-gemma4-31b
+mvm --lora --base-model Qwen/Qwen4-35B-A3B --lora-rank 4 \
+  --prompt-file ./telemetry_agent_spec.md --out ./runs/lora-qwen4-35b
 ```
+
+Attach in standard `peft` + `transformers`:
 
 ```python
-import torch
-from mvm.engine import load_vended_model
+from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
-cart, cfg = load_vended_model("./runs/m-fusion")
-log_probs = cart(
-    vision=torch.randn(2, 3, 32, 32),
-    audio=torch.randn(2, 32, 64),
-    text=["loud rotor blades chopping air", "fluffy tabby purring"],
-)
+base_id = "unsloth/Llama-3.2-1B-Instruct"
+tok = AutoTokenizer.from_pretrained(base_id)
+base = AutoModelForCausalLM.from_pretrained(base_id, device_map="auto")
+model = PeftModel.from_pretrained(base, "./runs/lora-llama-1b")
 ```
 
 ---
 
-## 6. Image Diffusion, Cross-Modal Embeddings, Structured Data & Closed-Loop RL
+## 5. Re-Verification & Pinned Historical Checkpoints
 
 ```bash
-# 64x64 or 32x32 RGB rectified-flow image generator (automatically renders samples_preview.png!):
-mvm --params 4M --prompt "64x64 RGB image diffusion generator for royal purple bag" --out ./runs/m-diffusion64
-mvm --prompt "32x32 RGB image diffusion generator for ivory white t-shirt" --out ./runs/m-diffusion32
+# Re-verify any vended model or LoRA directory in Theta-3B's latent space and regenerate theta_atlas.png:
+mvm --verify-dir ./runs/my-llama-1b
 
-# Cross-modal 64-d MiniCLIP image-text embedding model:
-mvm --prompt "Cross-modal 64-d MiniCLIP image-text embedding model for marine vessels and botanical flora" --out ./runs/m-embed
-
-# Closed-loop LunarLander RL thruster policy:
-mvm --prompt "High-gravity east-pad LunarLander RL thruster control policy" --out ./runs/m-rl
-
-# Time-series telemetry, structured tabular, and compact fast single-window classifiers:
-mvm --prompt "4-channel time-series telemetry fault classifier: normal, drift, spike, dropout" --out ./runs/m-timeseries
-mvm --prompt "24-feature structured tabular classifier: distinguish cultivar A from cultivar B" --out ./runs/m-tabular
-
-# Character-level structured syntax micro-LMs (SQL / JSON / XML / KV):
-mvm --params 3.2M --prompt "4-layer Char-GPT language model generating SQL SELECT query statements for island crew roster records" --out ./runs/m-chargpt4l
-```
-
----
-
-## 7. Prompt Files, Re-Verification & Historical Checkpoints
-
-```bash
-# Generate from a markdown or text specification file:
-mvm --prompt-file ./my_prompt.txt --out ./runs/m-from-file
-
-# Re-verify any vended model directory in Theta-3B's latent space and regenerate theta_atlas.png:
-mvm --verify-dir ./runs/m-llama-50m
-
-# Pin a specific historical Hugging Face generator tag if needed:
-mvm --checkpoint ninachaubal/mvm-theta3b@v0.4 --prompt "Binary 16kHz audio classifier: go vs stop" --out ./runs/m-pinned
+# Pin a specific generator checkpoint revision on Hugging Face Hub (use matching git tag for older majors, e.g. git checkout v0.5 with @v0.5):
+mvm --checkpoint ninachaubal/mvm-theta3b@v0.6 --arch vit --labels "cat,dog" --prompt "Binary vision classifier: cat vs dog" --out ./runs/v06-pinned
 ```

@@ -73,13 +73,19 @@ class ThetaBridge:
 
     NATIVE_WINDOW_TOKENS = 2048
     MAX_SINGLE_WINDOW_TOKENS = 32768
-    MAX_WINDOW_TOKENS = 524288
+    MAX_WINDOW_TOKENS = 16777216
 
-    def iter_theta_windows(self, seq_len: int) -> list[tuple[int, int]]:
+    def iter_theta_windows(
+        self,
+        seq_len: int,
+        *,
+        force_native_windows: bool = False,
+    ) -> list[tuple[int, int]]:
         """Partition `seq_len` weight tokens into 1..W windows, merging trailing <1,024-token tails unpadded."""
-        if seq_len <= self.MAX_SINGLE_WINDOW_TOKENS:
-            return [(0, seq_len)]
         wsize = self.NATIVE_WINDOW_TOKENS
+        cap = wsize if force_native_windows else self.MAX_SINGLE_WINDOW_TOKENS
+        if seq_len <= cap:
+            return [(0, seq_len)]
         spans: list[tuple[int, int]] = []
         for start in range(0, seq_len, wsize):
             end = min(start + wsize, seq_len)
@@ -247,12 +253,16 @@ class ThetaBridge:
         model_or_state_dict: nn.Module | dict[str, torch.Tensor],
         pad_to_window: bool = False,
         window_size: int | None = None,
+        *,
+        force_native_windows: bool = False,
     ) -> tuple[torch.Tensor, PreparedSingleWindow]:
         prep = self.prepare_single_window(
             model_or_state_dict, pad_to_window=pad_to_window, window_size=window_size
         )
         seq_len = int(prep.tokens.shape[0])
-        spans = self.iter_theta_windows(seq_len)
+        spans = self.iter_theta_windows(
+            seq_len, force_native_windows=force_native_windows
+        )
         if len(spans) > 1:
             wsize = self.NATIVE_WINDOW_TOKENS
             full_spans = [sp for sp in spans if (sp[1] - sp[0]) == wsize]
@@ -309,6 +319,8 @@ class ThetaBridge:
         latents: torch.Tensor,
         prep: PreparedSingleWindow,
         description: torch.Tensor | None = None,
+        *,
+        force_native_windows: bool = False,
     ) -> dict[str, torch.Tensor]:
         signals = dict(prep.signals)
         if description is not None:
@@ -318,7 +330,9 @@ class ThetaBridge:
             signals["description"] = desc_norm.expand(prep.pos.shape[0], -1)
 
         seq_len = int(latents.shape[0])
-        spans = self.iter_theta_windows(seq_len)
+        spans = self.iter_theta_windows(
+            seq_len, force_native_windows=force_native_windows
+        )
         if len(spans) > 1:
             wsize = self.NATIVE_WINDOW_TOKENS
             full_spans = [sp for sp in spans if (sp[1] - sp[0]) == wsize]

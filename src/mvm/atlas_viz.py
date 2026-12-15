@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from collections import Counter
+import importlib.resources as pkg_resources
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -13,8 +15,18 @@ from PIL import Image, ImageDraw, ImageFont
 from .verifier import ThetaAtlas, get_theta_atlas
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_ATLAS_2D_PATH = PROJECT_ROOT / "assets" / "theta_3B_atlas_2d.npz"
-DEFAULT_ATLAS_BASE_PNG = PROJECT_ROOT / "assets" / "theta_3B_atlas_base.png"
+PKG_ASSETS_DIR = Path(str(pkg_resources.files("mvm").joinpath("assets")))
+USER_CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "mvm"
+DEFAULT_ATLAS_2D_PATH = (
+    PKG_ASSETS_DIR / "theta_3B_atlas_2d.npz"
+    if (PKG_ASSETS_DIR / "theta_3B_atlas_2d.npz").is_file()
+    else PROJECT_ROOT / "assets" / "theta_3B_atlas_2d.npz"
+)
+DEFAULT_ATLAS_BASE_PNG = (
+    PKG_ASSETS_DIR / "theta_3B_atlas_base.png"
+    if (PKG_ASSETS_DIR / "theta_3B_atlas_base.png").is_file()
+    else PROJECT_ROOT / "assets" / "theta_3B_atlas_base.png"
+)
 LEGACY_ATLAS_2D_PT = PROJECT_ROOT / "data" / "theta_3B_atlas_2d.pt"
 
 # Exact Weight Space Labs editorial palette & top-7 model_type families from theta.html
@@ -264,7 +276,11 @@ def get_cached_atlas_2d_and_base(auto_build: bool = True) -> tuple[dict[str, Any
         _CACHED_ATLAS_2D = load_atlas_2d_file(LEGACY_ATLAS_2D_PT)
     elif auto_build:
         try:
-            _CACHED_ATLAS_2D = compute_and_save_atlas_2d()
+            USER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            _CACHED_ATLAS_2D = compute_and_save_atlas_2d(
+                out_path=USER_CACHE_DIR / "theta_3B_atlas_2d.npz",
+                base_png_path=USER_CACHE_DIR / "theta_3B_atlas_base.png",
+            )
         except Exception:
             return None
     else:
@@ -272,10 +288,15 @@ def get_cached_atlas_2d_and_base(auto_build: bool = True) -> tuple[dict[str, Any
 
     if DEFAULT_ATLAS_BASE_PNG.is_file():
         _CACHED_BASE_IMAGE = Image.open(DEFAULT_ATLAS_BASE_PNG).convert("RGB")
+    elif (USER_CACHE_DIR / "theta_3B_atlas_base.png").is_file():
+        _CACHED_BASE_IMAGE = Image.open(USER_CACHE_DIR / "theta_3B_atlas_base.png").convert("RGB")
     else:
         _CACHED_BASE_IMAGE = _render_base_atlas_image(_CACHED_ATLAS_2D)
-        DEFAULT_ATLAS_BASE_PNG.parent.mkdir(parents=True, exist_ok=True)
-        _CACHED_BASE_IMAGE.save(DEFAULT_ATLAS_BASE_PNG, optimize=True)
+        try:
+            USER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            _CACHED_BASE_IMAGE.save(USER_CACHE_DIR / "theta_3B_atlas_base.png", optimize=True)
+        except OSError:
+            pass
     return _CACHED_ATLAS_2D, _CACHED_BASE_IMAGE
 
 

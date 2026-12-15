@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import sys
 import time
@@ -14,22 +13,23 @@ from safetensors.torch import load_file, save_file
 
 from . import __version__
 from .autoconfig_planner import (
-    HF_FAMILY_SLOT,
-    build_bundled_hf_tokenizer,
+    ANCHOR_BLUEPRINT_TO_HF_FAMILY,
+    HF_CAUSAL_LM_FAMILIES,
     describe_config_topology,
     instantiate_hf_model,
+    load_family_tokenizer,
     load_hf_auto_dir,
-    parse_param_budget,
     plan_autoconfig,
-    prompt_requests_hf_auto,
     save_hf_companion_artifacts,
+)
+from .autolora import (
+    compile_autolora,
+    distill_spec_tangent_deltas,
+    resolve_autolora_base_model,
 )
 from .blueprints import (
     BlueprintSpec,
-    MultiModalFusionCartridge,
     _infer_slot_from_prompt,
-    build_blueprint_model,
-    route_prompt,
 )
 from .flow_generator import (
     LapeFlowTransformer,
@@ -37,20 +37,49 @@ from .flow_generator import (
     resolve_blueprint_token_prior,
 )
 from .prompt_encoder import PromptEncoder
+from .tangent_manifold import (
+    THETA_TARGET_RMS,
+    build_tangent_skeleton_state_dict,
+    get_family_tangent_rank,
+    merge_tangent_into_standalone_sd,
+    unscale_tangent_sd_from_theta,
+)
 from .theseus import TheseusMorphReport, theseus_morph
 from .theta_bridge import get_theta_bridge, resolve_device
 from .verifier import ThetaVerifier
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CHECKPOINT_NAME = "mvm-theta3b"
-VERSIONED_CHECKPOINT_NAME = "mvm-theta3b-v0.5"
-LEGACY_CHECKPOINT_NAME = "mvm-theta3b-v0.4"
+VERSIONED_CHECKPOINT_NAME = "mvm-theta3b-v0.6"
+PREV_CHECKPOINT_NAME = "mvm-theta3b-v0.5"
 DEFAULT_HF_CHECKPOINT_REPO = "ninachaubal/mvm-theta3b"
 FALLBACK_HF_CHECKPOINT_REPO = "ninachaubal/mvm-theta3b-v0.3"
 DEFAULT_GENERATOR_PATH = PROJECT_ROOT / "checkpoints" / DEFAULT_CHECKPOINT_NAME
 VERSIONED_GENERATOR_PATH = PROJECT_ROOT / "checkpoints" / VERSIONED_CHECKPOINT_NAME
-PREV_GENERATOR_PATH = PROJECT_ROOT / "checkpoints" / LEGACY_CHECKPOINT_NAME
+PREV_GENERATOR_PATH = PROJECT_ROOT / "checkpoints" / PREV_CHECKPOINT_NAME
 LEGACY_GENERATOR_PATH = PROJECT_ROOT / "runs" / "generator" / "best.pt"
+
+_CKPT_HF_ORIGIN: dict[Path, tuple[str, str | None]] = {}
+
+_LEGACY_LORA_BLUEPRINT_REPOS: dict[str, str] = {
+    "lora_qwen3_1p7b": "Qwen/Qwen3-1.7B",
+    "lora_qwen3_1p7b_full": "Qwen/Qwen3-1.7B",
+    "lora_qwen3_8b": "Qwen/Qwen3-8B",
+    "lora_qwen3_8b_full": "Qwen/Qwen3-8B",
+    "lora_gemma4_31b": "google/gemma-4-31B-it",
+    "lora_inkling2_mini": "thinkingmachines/Inkling-2-Mini",
+    "lora_qwen4_35b_a3b": "Qwen/Qwen4-35B-A3B",
+}
+
+
+def _format_checkpoint_provenance(resolved_ckpt: Path | None) -> str | None:
+    if resolved_ckpt is None:
+        return None
+    hf_origin = _CKPT_HF_ORIGIN.get(resolved_ckpt.resolve())
+    if hf_origin is not None:
+        repo_id, rev = hf_origin
+        return f"{repo_id}@{rev}" if rev else repo_id
+    return f"{DEFAULT_HF_CHECKPOINT_REPO} ({resolved_ckpt.name})"
 
 
 def parse_semver_tuple(ver_str: str | None) -> tuple[int, int, int] | None:
@@ -115,7 +144,8 @@ def _download_hf_checkpoint(spec: str) -> Path:
             )
         return Path(local)
 
-    allow = ["config.json", "*.safetensors", "checkpoints/**"]
+    # Fetch lightweight flow weights + config manifest; per-family bases/<bp>.safetensors load on demand!
+    allow = ["config.json", "flow-*.safetensors", "prior_bank-*.safetensors"]
     snap: Path | None = None
     try:
         snap = Path(
@@ -123,7 +153,6 @@ def _download_hf_checkpoint(spec: str) -> Path:
                 repo_id=repo_id, revision=revision, allow_patterns=allow, local_files_only=True
             )
         )
-        # If unpinned and cached snapshot is older than installed mvm, auto-refresh once from HF Hub!
         if revision is None and _is_checkpoint_dir(snap):
             cached_v = parse_semver_tuple(_read_ckpt_dir_version(snap))
             code_v = parse_semver_tuple(__version__)
@@ -143,10 +172,12 @@ def _download_hf_checkpoint(spec: str) -> Path:
             )
         )
     if _is_checkpoint_dir(snap):
+        _CKPT_HF_ORIGIN[snap.resolve()] = (repo_id, revision)
         return snap
-    for sub_name in (DEFAULT_CHECKPOINT_NAME, VERSIONED_CHECKPOINT_NAME):
+    for sub_name in (DEFAULT_CHECKPOINT_NAME, VERSIONED_CHECKPOINT_NAME, PREV_CHECKPOINT_NAME):
         nested = snap / "checkpoints" / sub_name
         if _is_checkpoint_dir(nested):
+            _CKPT_HF_ORIGIN[nested.resolve()] = (repo_id, revision)
             return nested
     try:
         local = hf_hub_download(repo_id=repo_id, filename="best.pt", revision=revision, local_files_only=True)
@@ -171,10 +202,10 @@ def resolve_checkpoint_path(
         if raw_s.startswith("hf://") or ("/" in raw_s and not cand.exists() and not raw_s.startswith((".", "/"))):
             return _download_hf_checkpoint(raw_s)
         raise FileNotFoundError(f"Generator checkpoint not found: {raw_s}")
-    if _is_checkpoint_dir(DEFAULT_GENERATOR_PATH) or DEFAULT_GENERATOR_PATH.is_file():
-        return DEFAULT_GENERATOR_PATH
     if _is_checkpoint_dir(VERSIONED_GENERATOR_PATH) or VERSIONED_GENERATOR_PATH.is_file():
         return VERSIONED_GENERATOR_PATH
+    if _is_checkpoint_dir(DEFAULT_GENERATOR_PATH) or DEFAULT_GENERATOR_PATH.is_file():
+        return DEFAULT_GENERATOR_PATH
     if _is_checkpoint_dir(PREV_GENERATOR_PATH) or PREV_GENERATOR_PATH.is_file():
         return PREV_GENERATOR_PATH
     if LEGACY_GENERATOR_PATH.is_file():
@@ -192,57 +223,32 @@ def resolve_checkpoint_path(
     return None
 
 
-def _build_tower_subprompt(
-    user_prompt: str,
-    modality: str,
-    blueprint_name: str,
-    labels: list[str],
-    num_outputs: int,
-) -> str:
-    """Build a crisp modality-specific prompt aligned with mvm-theta3b-v0.3's conditioning manifold."""
-    if blueprint_name == "vision_vit_6l":
-        vision_phrase = "6-layer ViT 64x64 vision classifier"
-    elif blueprint_name == "vision_mini_vit":
-        vision_phrase = "ViT vision transformer 32x32 vision classifier"
-    else:
-        vision_phrase = "32x32 vision classifier"
-    domain_phrase = {
-        "vision": vision_phrase,
-        "audio": "16kHz audio classifier",
-        "text": "text NLP classifier",
-        "timeseries": "4-channel time-series telemetry classifier",
-        "tabular": "24-feature structured tabular classifier",
-    }.get(modality, f"{modality} classifier")
-
-    generic_labels = all(lbl.startswith("output_") for lbl in labels)
-    if not generic_labels and len(labels) == 2 and num_outputs == 2:
-        return f"Binary {domain_phrase}: distinguish {labels[0]} from {labels[1]}"
-    if not generic_labels and labels:
-        return f"{num_outputs}-class {domain_phrase}: {', '.join(labels)}"
-    return f"{num_outputs}-class {domain_phrase}. {user_prompt}"
-
-
-def _synthesize_single_blueprint_sd(
+def _synthesize_state_dict_in_theta(
     *,
     prompt: str,
     blueprint_name: str,
     slot: str,
     labels: list[str],
-    skeleton: torch.nn.Module,
+    skeleton_or_sd: torch.nn.Module | dict[str, torch.Tensor],
     bridge: Any,
     generator: LapeFlowTransformer | None,
     prompt_enc: PromptEncoder | None,
     steps: int,
     cfg_scale: float,
     seed: int,
+    force_native_windows: bool = False,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor, Any, str]:
-    prep = bridge.prepare_single_window(skeleton, pad_to_window=False)
+    prep = bridge.prepare_single_window(skeleton_or_sd, pad_to_window=False)
     if generator is not None and prompt_enc is not None:
+        generator.ensure_blueprint_loaded(blueprint_name)
         p_cond = prompt_enc.encode_with_tokens(
             [prompt], max_tokens=generator.config.max_prompt_tokens
         )
-        label_queries = [f"{slot} class: {lbl}" for lbl in labels]
-        label_vecs = prompt_enc.encode(label_queries) if label_queries else None
+        label_vecs = (
+            prompt_enc.encode_labels(labels, slot=slot)
+            if (labels and slot in ("vision", "text", "audio"))
+            else None
+        )
         tok_sem = build_token_semantic_conditioning(
             pos=prep.pos,
             reference_state_dict=prep.reference_state_dict,
@@ -279,7 +285,9 @@ def _synthesize_single_blueprint_sd(
         latents = (128**0.5) * F.normalize(raw_noise, dim=-1)
         generator_mode = "theta_prior_shell_baseline"
 
-    decoded_sd = bridge.decode_single_window(latents, prep)
+    decoded_sd = bridge.decode_single_window(
+        latents, prep, force_native_windows=force_native_windows
+    )
     return decoded_sd, latents, prep, generator_mode
 
 
@@ -297,8 +305,11 @@ def vend_model(
     params: str | int | float | None = None,
     layers: int | None = None,
     hidden_size: int | None = None,
+    lora: bool = False,
+    base_model: str | None = None,
+    lora_rank: int | None = None,
     morph_from: str | None = None,
-    morph_steps: int = 32,
+    morph_steps: int = 24,
     checkpoint_path: str | Path | None = None,
     theta_model: str = "weightspacelabs/theta-3B",
     steps: int = 32,
@@ -309,84 +320,58 @@ def vend_model(
 ) -> dict[str, Any]:
     t_start = time.time()
     exec_device = resolve_device(device)
-    bridge = get_theta_bridge(model_id=theta_model, device=str(exec_device))
-
     resolved_ckpt = resolve_checkpoint_path(checkpoint_path)
-    generator: LapeFlowTransformer | None = None
-    ckpt_meta: dict[str, Any] = {}
-    if resolved_ckpt is not None:
-        generator, ckpt_meta = LapeFlowTransformer.load_checkpoint(
-            resolved_ckpt, device=exec_device
-        )
-        ckpt_ver_str = ckpt_meta.get("version")
-        ckpt_ver_tup = parse_semver_tuple(ckpt_ver_str)
-        code_ver_tup = parse_semver_tuple(__version__)
-        if ckpt_ver_tup is not None and code_ver_tup is not None and ckpt_ver_tup > code_ver_tup:
-            print(
-                f"[mvm] Note: loaded checkpoint (v{ckpt_ver_str}) is newer than installed mvm (v{__version__}); "
-                "run 'git pull' to get the latest blueprints.",
-                file=sys.stderr,
-            )
 
-    prompt_enc: PromptEncoder | None = None
-    if generator is not None:
-        prompt_enc = PromptEncoder(
-            model_id=ckpt_meta.get("prompt_encoder", PromptEncoder.DEFAULT_MODEL_ID),
-            device=str(exec_device),
-            use_hash_fallback=bool(ckpt_meta.get("use_hash_fallback", False)),
-        )
-    elif str(checkpoint_path or "").lower() != "none":
-        print(
-            f"[mvm] Warning: no trained generator checkpoint available (checked {DEFAULT_GENERATOR_PATH} "
-            f"and {DEFAULT_HF_CHECKPOINT_REPO}); falling back to untrained theta_prior_shell_baseline.",
-            file=sys.stderr,
-        )
-
-    hf_supported_slots = set(HF_FAMILY_SLOT.values())
-    inferred_slot = _infer_slot_from_prompt(prompt) if slot == "auto" else slot
-    if modalities and len(modalities) >= 2 and slot == "auto" and blueprint_name is None:
-        inferred_slot = "fusion"
-    parsed_params = parse_param_budget(params) if params is not None else None
-
-    explicit_hf_flags = bool(
-        hf_auto
-        or arch is not None
-        or layers is not None
-        or hidden_size is not None
-        or morph_from is not None
-    )
-    use_hf_auto = bool(
-        blueprint_name is None
-        and (
-            explicit_hf_flags
-            or (
-                inferred_slot in hf_supported_slots
-                and (
-                    size == "small"
-                    or parsed_params is not None
-                    or prompt_requests_hf_auto(prompt)
+    if blueprint_name is not None:
+        bp_clean = blueprint_name.strip()
+        if bp_clean in ANCHOR_BLUEPRINT_TO_HF_FAMILY:
+            if arch is None or arch == "auto":
+                arch = ANCHOR_BLUEPRINT_TO_HF_FAMILY[bp_clean]
+        elif bp_clean.startswith("lora_"):
+            if bp_clean not in _LEGACY_LORA_BLUEPRINT_REPOS and base_model is None:
+                raise ValueError(
+                    f"Unknown LoRA blueprint {bp_clean!r}. Pass '--lora --base-model <hf-repo-id>' instead."
                 )
+        else:
+            valid_bps = sorted(ANCHOR_BLUEPRINT_TO_HF_FAMILY.keys())
+            raise ValueError(
+                f"Unknown --blueprint {bp_clean!r}. Supported v0.6 anchor blueprints: {', '.join(valid_bps)} "
+                "(or use '--arch {llama,gemma,qwen,olmo,vit,modernbert,whisper}' / '--lora --base-model <repo>')."
             )
+
+    is_lora_request = bool(
+        lora
+        or base_model is not None
+        or lora_rank is not None
+        or slot == "lora"
+        or (blueprint_name is not None and blueprint_name.startswith("lora_"))
+        or (
+            slot == "auto"
+            and arch is None
+            and _infer_slot_from_prompt(prompt) == "lora"
         )
     )
-    if use_hf_auto:
-        return _vend_hf_autoconfig_model(
+
+    if is_lora_request:
+        ckpt_meta_lora: dict[str, Any] = {}
+        if resolved_ckpt is not None and (resolved_ckpt / "config.json").is_file():
+            try:
+                raw_lora_cfg = json.loads(
+                    (resolved_ckpt / "config.json").read_text(encoding="utf-8")
+                )
+                ckpt_meta_lora = dict(raw_lora_cfg.get("metadata") or {})
+            except Exception:
+                ckpt_meta_lora = {}
+        return _vend_autolora(
             prompt=prompt,
             out_dir=Path(out_dir),
-            slot=slot,
-            size=size,
-            arch=arch or "auto",
-            morph_from=morph_from,
-            num_outputs=num_outputs,
-            labels=labels,
-            params=params,
-            layers=layers,
-            hidden_size=hidden_size,
-            morph_steps=morph_steps,
-            bridge=bridge,
-            generator=generator,
-            prompt_enc=prompt_enc,
-            ckpt_meta=ckpt_meta,
+            blueprint_name=blueprint_name,
+            base_model=base_model,
+            lora_rank=lora_rank,
+            bridge=None,
+            generator=None,
+            prompt_enc=None,
+            ckpt_meta=ckpt_meta_lora,
             resolved_ckpt=resolved_ckpt,
             theta_model=theta_model,
             steps=steps,
@@ -397,130 +382,133 @@ def vend_model(
             t_start=t_start,
         )
 
-    spec: BlueprintSpec = route_prompt(
-        prompt=prompt,
-        slot=slot,
-        blueprint_name=blueprint_name,
-        num_outputs=num_outputs,
-        labels=labels,
-        modalities=modalities,
-        preferred_slot_blueprints=ckpt_meta.get("slot_blueprints"),
-        size=size,
-        target_params=parsed_params,
-    )
-    if (
-        generator is not None
-        and spec.name != "multimodal_fusion"
-        and generator.prior_bank
-        and spec.name not in generator.prior_bank
-    ):
-        ckpt_ver_str = ckpt_meta.get("version", "legacy")
+    bridge = get_theta_bridge(model_id=theta_model, device=str(exec_device))
+
+    generator: LapeFlowTransformer | None = None
+    ckpt_meta: dict[str, Any] = {}
+    if resolved_ckpt is not None:
+        generator, ckpt_meta = LapeFlowTransformer.load_checkpoint(
+            resolved_ckpt, device=exec_device
+        )
+        hf_origin = _CKPT_HF_ORIGIN.get(resolved_ckpt.resolve())
+        if hf_origin is not None:
+            generator.attach_hf_source(hf_origin[0], hf_origin[1])
+
+        ckpt_ver_str = ckpt_meta.get("version")
+        ckpt_ver_tup = parse_semver_tuple(ckpt_ver_str)
+        code_ver_tup = parse_semver_tuple(__version__)
+        if ckpt_ver_tup is not None and code_ver_tup is not None and ckpt_ver_tup > code_ver_tup:
+            print(
+                f"[mvm] Note: loaded checkpoint (v{ckpt_ver_str}) is newer than installed mvm (v{__version__}); "
+                "run 'git pull' to get the latest architectures.",
+                file=sys.stderr,
+            )
+
+    prompt_enc: PromptEncoder | None = None
+    if generator is not None:
+        prompt_enc = PromptEncoder(
+            model_id=ckpt_meta.get("prompt_encoder", PromptEncoder.DEFAULT_MODEL_ID),
+            device=str(exec_device),
+            use_hash_fallback=bool(ckpt_meta.get("use_hash_fallback", False)),
+            embed_dim=generator.config.prompt_dim,
+        )
+    elif str(checkpoint_path or "").lower() != "none":
         print(
-            f"[mvm] Warning: blueprint '{spec.name}' is not stocked in loaded checkpoint (v{ckpt_ver_str}); "
-            f"pass '--checkpoint {DEFAULT_HF_CHECKPOINT_REPO}' to pull the latest checkpoint.",
+            f"[mvm] Warning: no trained generator checkpoint available (checked {DEFAULT_GENERATOR_PATH} "
+            f"and {DEFAULT_HF_CHECKPOINT_REPO}); falling back to untrained theta_prior_shell_baseline.",
             file=sys.stderr,
         )
-    skeleton = spec.instantiate()
 
-    t_gen0 = time.time()
+    return _vend_hf_autoconfig_model(
+        prompt=prompt,
+        out_dir=Path(out_dir),
+        slot=slot,
+        size=size,
+        arch=arch or "auto",
+        morph_from=morph_from,
+        num_outputs=num_outputs,
+        labels=labels,
+        params=params,
+        layers=layers,
+        hidden_size=hidden_size,
+        morph_steps=morph_steps,
+        bridge=bridge,
+        generator=generator,
+        prompt_enc=prompt_enc,
+        ckpt_meta=ckpt_meta,
+        resolved_ckpt=resolved_ckpt,
+        theta_model=theta_model,
+        steps=steps,
+        cfg_scale=cfg_scale,
+        seed=seed,
+        exec_device=exec_device,
+        verify=verify,
+        t_start=t_start,
+    )
+
+
+def _vend_autolora(
+    *,
+    prompt: str,
+    out_dir: Path,
+    blueprint_name: str | None,
+    base_model: str | None,
+    lora_rank: int | None,
+    bridge: Any,
+    generator: LapeFlowTransformer | None,
+    prompt_enc: PromptEncoder | None,
+    ckpt_meta: dict[str, Any],
+    resolved_ckpt: Path | None,
+    theta_model: str,
+    steps: int,
+    cfg_scale: float,
+    seed: int,
+    exec_device: torch.device,
+    verify: bool,
+    t_start: float,
+) -> dict[str, Any]:
+    del generator, prompt_enc
     extra_artifacts: dict[str, Any] = {}
-    if isinstance(skeleton, MultiModalFusionCartridge):
-        decoded_sd: dict[str, torch.Tensor] = {}
-        n_total_params = int(skeleton.fusion_logits.numel())
-        n_valid_tokens = 0
-        pooled_accum = torch.zeros(128, dtype=torch.float32)
-        tower_provenance: dict[str, Any] = {}
-        generator_mode = "theta_prior_shell_baseline"
+    t_gen0 = time.time()
 
-        for idx, (mod, bp_mod) in enumerate(skeleton.tower_blueprints.items()):
-            sub_prompt = _build_tower_subprompt(
-                prompt, mod, bp_mod, spec.labels, spec.num_outputs
-            )
-            t_sd, t_lat, t_prep, generator_mode = _synthesize_single_blueprint_sd(
-                prompt=sub_prompt,
-                blueprint_name=bp_mod,
-                slot=mod,
-                labels=spec.labels,
-                skeleton=skeleton.towers[mod],
-                bridge=bridge,
-                generator=generator,
-                prompt_enc=prompt_enc,
-                steps=steps,
-                cfg_scale=cfg_scale,
-                seed=seed + idx * 101,
-            )
-            for k_sub, v_sub in t_sd.items():
-                decoded_sd[f"towers.{mod}.{k_sub}"] = v_sub
-            n_total_params += int(t_prep.n_total_params)
-            n_valid_tokens += int(t_prep.n_valid_tokens)
-            pooled_accum += t_lat[: t_prep.n_valid_tokens].float().sum(dim=0)
-            tower_provenance[mod] = {
-                "blueprint": bp_mod,
-                "sub_prompt": sub_prompt,
-                "n_params": int(t_prep.n_total_params),
-                "n_theta_tokens": int(t_prep.n_valid_tokens),
-            }
-
-        decoded_sd["fusion_logits"] = skeleton.fusion_logits.detach().cpu().clone()
-        fallback_pooled = pooled_accum / max(n_valid_tokens, 1)
-        extra_artifacts["fusion_towers"] = tower_provenance
-    else:
-        decoded_sd, latents, prep, generator_mode = _synthesize_single_blueprint_sd(
-            prompt=prompt,
-            blueprint_name=spec.name,
-            slot=spec.slot,
-            labels=spec.labels,
-            skeleton=skeleton,
-            bridge=bridge,
-            generator=generator,
-            prompt_enc=prompt_enc,
-            steps=steps,
-            cfg_scale=cfg_scale,
-            seed=seed,
-        )
-        n_total_params = int(prep.n_total_params)
-        n_valid_tokens = int(prep.n_valid_tokens)
-        fallback_pooled = latents[: prep.n_valid_tokens].float().mean(dim=0)
-    t_gen_elapsed = time.time() - t_gen0
-
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if base_model is None and blueprint_name in _LEGACY_LORA_BLUEPRINT_REPOS:
+        base_model = _LEGACY_LORA_BLUEPRINT_REPOS[blueprint_name]
+    target_repo = resolve_autolora_base_model(prompt, base_model=base_model)
+    eff_rank = int(lora_rank) if lora_rank is not None else 4
+    decoded_sd, adapter_cfg, lora_rep = compile_autolora(
+        prompt=prompt,
+        base_model_id=target_repo,
+        out_dir=out_dir,
+        rank=eff_rank,
+        compile_steps=steps,
+        seed=seed,
+        device=exec_device,
+    )
     weights_path = out_dir / "model.safetensors"
-    save_file(decoded_sd, weights_path)
+    extra_artifacts["peft_adapter_config"] = str(out_dir / "adapter_config.json")
+    extra_artifacts["peft_adapter_weights"] = str(out_dir / "adapter_model.safetensors")
+    n_total_params = lora_rep.n_lora_params
+    n_valid_tokens = ThetaVerifier._estimate_total_theta_tokens(decoded_sd)
+    fallback_pooled = torch.zeros(128, dtype=torch.float32)
+    generator_mode = "autolora_zero_data_spec_compile"
+    autolora_info = lora_rep.to_dict()
+    bp_label = f"autolora_{target_repo.split('/')[-1].lower()}_r{eff_rank}"
+    spec = BlueprintSpec(
+        name=bp_label,
+        slot="lora",
+        num_outputs=1,
+        labels=["peft_lora_adapter"],
+        input_spec={
+            "type": "peft_lora_adapter",
+            "tier": "universal_hf_autolora",
+            "base_model": target_repo,
+            "rank": eff_rank,
+            "lora_alpha": adapter_cfg["lora_alpha"],
+            "target_modules": adapter_cfg["target_modules"],
+        },
+    )
 
-    # Sanity-load into fresh module to guarantee strict loadability
-    skeleton.load_state_dict(decoded_sd, strict=True)
-
-    if spec.slot == "lora":
-        from .lora_utils import QwenLoRACartridge, write_peft_companion_files
-
-        if isinstance(skeleton, QwenLoRACartridge):
-            write_peft_companion_files(out_dir, skeleton)
-            extra_artifacts["peft_adapter_config"] = str(out_dir / "adapter_config.json")
-            extra_artifacts["peft_adapter_weights"] = str(out_dir / "adapter_model.safetensors")
-    elif spec.slot == "diffusion" and hasattr(skeleton, "sample"):
-        try:
-            import numpy as np
-            from PIL import Image
-
-            imgs = skeleton.to(exec_device).sample(num_samples=16, steps=24, seed=seed)  # [16, 3, H, W]
-            h_img, w_img = int(imgs.shape[-2]), int(imgs.shape[-1])
-            grid = imgs.reshape(4, 4, 3, h_img, w_img).permute(0, 3, 1, 4, 2).reshape(4 * h_img, 4 * w_img, 3)
-            arr = (grid.numpy() * 255.0).clip(0, 255).astype(np.uint8)
-            preview_path = out_dir / "samples_preview.png"
-            target_px = max(256, 4 * w_img)
-            Image.fromarray(arr).resize((target_px, target_px), Image.NEAREST).save(preview_path)
-            extra_artifacts["samples_preview_png"] = str(preview_path)
-        except Exception:
-            pass
-    elif spec.slot == "tiny_lm" and hasattr(skeleton, "generate_text"):
-        try:
-            sample_txt = skeleton.to(exec_device).generate_text(
-                prefix="\n", max_new_tokens=64, temperature=0.35, seed=seed
-            )
-            extra_artifacts["sample_generation"] = sample_txt
-        except Exception:
-            pass
+    t_gen_elapsed = time.time() - t_gen0
 
     ref_zoo_embs = None
     if "reference_zoo_embeddings" in ckpt_meta:
@@ -531,17 +519,19 @@ def vend_model(
 
     verification_report: dict[str, Any] | None = None
     if verify:
+        if bridge is None:
+            bridge = get_theta_bridge(model_id=theta_model, device=str(exec_device))
         verifier = ThetaVerifier(bridge)
         verification_report = verifier.verify(
             decoded_sd,
             pad_to_window=False,
             reference_zoo_embeddings=ref_zoo_embs,
         )
+        verification_report["autolora"] = autolora_info
         (out_dir / "verification.json").write_text(
             json.dumps(verification_report, indent=2) + "\n", encoding="utf-8"
         )
 
-    # Render static 50k Theta latent-space visualization PNG with prominent beacon dot
     try:
         from .atlas_viz import render_theta_atlas_png
 
@@ -553,15 +543,15 @@ def vend_model(
         atlas_png_path = render_theta_atlas_png(
             pooled_128=pooled_vec,
             out_path=out_dir / "theta_atlas.png",
-            blueprint=spec.name,
-            slot=spec.slot,
+            blueprint=bp_label,
+            slot="lora",
             prompt=prompt,
             n_params=n_total_params,
             n_theta_tokens=n_valid_tokens,
             verification=verification_report,
         )
         if atlas_png_path is not None:
-            extra_artifacts["theta_atlas_png"] = str(atlas_png_path)
+            extra_artifacts["theta_atlas_png"] = "theta_atlas.png"
     except Exception:
         pass
 
@@ -570,15 +560,16 @@ def vend_model(
         "mvm_version": __version__,
         "prompt": prompt,
         **spec.to_dict(),
+        "autolora": autolora_info,
         "n_params": n_total_params,
         "n_theta_tokens": n_valid_tokens,
         "extra_artifacts": extra_artifacts,
         "provenance": {
             "generator_mode": generator_mode,
-            "generator_checkpoint": str(resolved_ckpt) if resolved_ckpt else None,
+            "generator_checkpoint": _format_checkpoint_provenance(resolved_ckpt),
             "theta_model": theta_model,
-            "flow_steps": steps if generator is not None else 0,
-            "cfg_scale": cfg_scale if generator is not None else 0.0,
+            "flow_steps": steps,
+            "cfg_scale": cfg_scale,
             "seed": seed,
             "generation_seconds": round(t_gen_elapsed, 3),
             "total_seconds": round(total_elapsed, 3),
@@ -588,13 +579,12 @@ def vend_model(
         json.dumps(config_payload, indent=2) + "\n", encoding="utf-8"
     )
 
-    summary = {
+    summary: dict[str, Any] = {
         "out_dir": str(out_dir),
         "weights": str(weights_path),
-        "slot": spec.slot,
-        "blueprint": spec.name,
-        "num_outputs": spec.num_outputs,
-        "labels": spec.labels,
+        "slot": "lora",
+        "blueprint": bp_label,
+        "autolora": autolora_info,
         "n_params": n_total_params,
         "n_theta_tokens": n_valid_tokens,
         "generator_mode": generator_mode,
@@ -609,9 +599,6 @@ def vend_model(
             "roundtrip_weight_cosine": verification_report.get("roundtrip_weight_cosine"),
             "atlas_majority_domain": atlas_info.get("majority_domain"),
             "atlas_top1_domain": atlas_info.get("top1_domain"),
-            "reference_zoo_nearest": (verification_report.get("reference_zoo") or {}).get(
-                "nearest_group"
-            ),
         }
     return {
         "summary": summary,
@@ -659,68 +646,159 @@ def _vend_hf_autoconfig_model(
         layers=layers,
         hidden_size=hidden_size,
     )
-    if (
-        generator is not None
-        and generator.prior_bank
-        and plan.anchor_blueprint not in generator.prior_bank
-    ):
+    if generator is not None and not generator.has_blueprint(plan.anchor_blueprint):
         ckpt_ver_str = ckpt_meta.get("version", "legacy")
         print(
-            f"[mvm] Warning: HF anchor '{plan.anchor_blueprint}' is not stocked in loaded checkpoint (v{ckpt_ver_str}); "
+            f"[mvm] Warning: family anchor '{plan.anchor_blueprint}' is not stocked in loaded checkpoint (v{ckpt_ver_str}); "
             "falling back to token-level LAPE DiT synthesis.",
             file=sys.stderr,
         )
 
-    guide_model = instantiate_hf_model(plan.guide_config).eval()
     t_gen0 = time.time()
-    guide_sd, latents, prep, generator_mode = _synthesize_single_blueprint_sd(
+    # 1. Synthesize prompt-conditioned tangent specialization field (+ native full-rank classifier head) via Theta-3B
+    tan_skel_sd = build_tangent_skeleton_state_dict(plan.guide_config, plan.guide_family)
+    decoded_tan_scaled, latents, prep_tan, generator_mode = _synthesize_state_dict_in_theta(
         prompt=prompt,
         blueprint_name=plan.anchor_blueprint,
         slot=plan.slot,
         labels=plan.labels,
-        skeleton=guide_model,
+        skeleton_or_sd=tan_skel_sd,
         bridge=bridge,
         generator=generator,
         prompt_enc=prompt_enc,
         steps=steps,
         cfg_scale=cfg_scale,
         seed=seed,
+        force_native_windows=True,
     )
-    # Calibrate residual output variance when sliding-window block synthesis changes layer count L != L_anchor
+    generator_mode = f"{generator_mode}+tangent_theta3b"
+
+    all_tan_scales: dict[str, dict[str, float]] = ckpt_meta.get("tangent_scales") or {}
+    fam_scales = all_tan_scales.get(plan.anchor_blueprint)
+    if not fam_scales:
+        # Safe small delta amplitude when running untrained (--checkpoint none)
+        fam_scales = {
+            k: (
+                1.0
+                if k in ("classifier.weight", "classifier.bias", "projector.weight", "projector.bias")
+                else 0.001
+            )
+            for k in tan_skel_sd
+        }
+
+    unscaled_tan_sd = unscale_tangent_sd_from_theta(
+        decoded_tan_scaled, fam_scales, family=plan.guide_family
+    )
+
+    # 2. Merge decoded tangent weights onto canonical trunk (handling arbitrary slid --layers L!)
+    is_llm = plan.family in HF_CAUSAL_LM_FAMILIES
+    guide_sd = merge_tangent_into_standalone_sd(
+        target_config=plan.guide_config,
+        family=plan.guide_family,
+        unscaled_tangent_sd=unscaled_tan_sd,
+        device=exec_device,
+        out_dtype=torch.bfloat16 if (is_llm and not plan.needs_morph) else torch.float32,
+    )
+
+    # 2b. Zero-data specification context distillation closed through Theta-3B's 128-d tangent manifold ($K=0$)
+    if is_llm and generator is not None:
+        lm_dt = torch.bfloat16 if exec_device.type == "cuda" else torch.float32
+        spec_lm = instantiate_hf_model(plan.guide_config).to(dtype=lm_dt).eval()
+        spec_lm.load_state_dict({k: v.to(lm_dt) for k, v in guide_sd.items()}, strict=True)
+        fam_tok = load_family_tokenizer(plan.guide_family)
+        spec_deltas = distill_spec_tangent_deltas(
+            base_lm=spec_lm,
+            tokenizer=fam_tok,
+            spec_text=prompt,
+            rank=8,
+            compile_steps=24,
+            num_probes=12,
+            seed=seed,
+            device=exec_device,
+        )
+        del spec_lm
+
+        eff_tan_rank = get_family_tangent_rank(plan.guide_family)
+        combined_raw_tan: dict[str, torch.Tensor] = {
+            k: v.float().cpu().clone() for k, v in unscaled_tan_sd.items()
+        }
+        with torch.no_grad():
+            torch.manual_seed(int(seed))
+            for w_key, dw_spec in spec_deltas.items():
+                bk = w_key.removesuffix(".weight")
+                kb = f"base_model.model.{bk}.lora_B.weight"
+                ka = f"base_model.model.{bk}.lora_A.weight"
+                if kb not in tan_skel_sd or ka not in tan_skel_sd:
+                    continue
+                b_prev = combined_raw_tan[kb].to(device=exec_device, dtype=torch.float32)
+                a_prev = combined_raw_tan[ka].to(device=exec_device, dtype=torch.float32)
+                dw_tot = (b_prev.T @ a_prev) + dw_spec.to(device=exec_device, dtype=torch.float32)
+                q_svd = min(eff_tan_rank + 6, min(int(dw_tot.shape[0]), int(dw_tot.shape[1])))
+                u, s_vals, vh = torch.svd_lowrank(dw_tot, q=q_svd, niter=2)
+                u_r = u[:, :eff_tan_rank]
+                s_r = s_vals[:eff_tan_rank].clamp(min=0.0)
+                vh_r = vh[:, :eff_tan_rank].T
+                # Deterministic column sign lock so singular directions have unique polarity across Theta-3B windows
+                max_idx = u_r.abs().argmax(dim=0)
+                col_signs = torch.sign(u_r[max_idx, torch.arange(u_r.shape[1], device=u_r.device)])
+                col_signs = torch.where(col_signs == 0, torch.ones_like(col_signs), col_signs)
+                u_r = u_r * col_signs.unsqueeze(0)
+                vh_r = vh_r * col_signs.unsqueeze(1)
+                sqrt_s = s_r.sqrt()
+                combined_raw_tan[kb] = (u_r * sqrt_s.unsqueeze(0)).T.cpu().contiguous()
+                combined_raw_tan[ka] = (sqrt_s.unsqueeze(1) * vh_r).cpu().contiguous()
+
+        dyn_scales: dict[str, float] = {}
+        scaled_for_theta: dict[str, torch.Tensor] = {}
+        for tk, tv in combined_raw_tan.items():
+            rms = float(tv.float().pow(2).mean().sqrt().item())
+            if rms > 1e-7:
+                sc = max(rms / THETA_TARGET_RMS, 1e-7)
+                dyn_scales[tk] = sc
+                scaled_for_theta[tk] = (tv.float() / sc).contiguous()
+            else:
+                dyn_scales[tk] = 1.0
+                scaled_for_theta[tk] = tv.float().contiguous()
+
+        z_closed, prep_closed = bridge.encode_single_window(
+            scaled_for_theta, pad_to_window=False, force_native_windows=True
+        )
+        dec_closed_scaled = bridge.decode_single_window(
+            z_closed, prep_closed, force_native_windows=True
+        )
+        unscaled_closed_tan = {
+            tk: (dec_closed_scaled[tk].float().cpu() * dyn_scales[tk]).contiguous()
+            for tk in dec_closed_scaled
+        }
+        latents = z_closed
+        prep_tan = prep_closed
+        guide_sd = merge_tangent_into_standalone_sd(
+            target_config=plan.guide_config,
+            family=plan.guide_family,
+            unscaled_tangent_sd=unscaled_closed_tan,
+            device=exec_device,
+            out_dtype=torch.bfloat16 if (is_llm and not plan.needs_morph) else torch.float32,
+        )
+        generator_mode = f"{generator_mode}+spec_closed"
+
+    l_target = int(
+        plan.target_config.encoder_layers
+        if plan.target_config.model_type == "whisper"
+        else plan.target_config.num_hidden_layers
+    )
     if (
         plan.sliding_window_blocks
         and not plan.needs_morph
         and plan.anchor_num_layers is not None
-        and hasattr(plan.target_config, "num_hidden_layers")
+        and l_target != int(plan.anchor_num_layers)
     ):
-        l_target = int(plan.target_config.num_hidden_layers)
-        l_anchor = int(plan.anchor_num_layers)
-        if l_target != l_anchor and l_target > 0:
-            res_scale = min(1.20, math.sqrt(l_anchor / float(l_target)))
-            for k_sd in list(guide_sd.keys()):
-                if k_sd.endswith(
-                    (
-                        "self_attn.o_proj.weight",
-                        "mlp.down_proj.weight",
-                        "attention.o_proj.weight",
-                        "attention.o_proj.bias",
-                        "mlp.fc2.weight",
-                        "mlp.fc2.bias",
-                        "attention.output.dense.weight",
-                        "attention.output.dense.bias",
-                        "output.dense.weight",
-                        "output.dense.bias",
-                    )
-                ):
-                    guide_sd[k_sd] = (guide_sd[k_sd].float() * res_scale).to(guide_sd[k_sd].dtype)
-            generator_mode = f"{generator_mode}+sliding_blocks_{l_target}L"
-    elif plan.sliding_window_blocks:
-        generator_mode = f"{generator_mode}+sliding_blocks"
+        generator_mode = f"{generator_mode}+sliding_blocks_{l_target}L"
 
-    guide_model.load_state_dict(guide_sd, strict=True)
-
+    # 3. Optional zero-data Network-of-Theseus CKA morphing when width/operator changes
     morph_report: TheseusMorphReport | None = None
     if plan.needs_morph:
+        guide_model = instantiate_hf_model(plan.guide_config).eval()
+        guide_model.load_state_dict(guide_sd, strict=True)
         target_model = instantiate_hf_model(plan.target_config).eval()
         target_model, morph_report = theseus_morph(
             guide_model,
@@ -728,42 +806,78 @@ def _vend_hf_autoconfig_model(
             family=plan.family,
             guide_family=plan.guide_family,
             steps_per_stage=morph_steps,
-            polish_steps=max(0, int(round(morph_steps * 1.5))),
+            polish_steps=max(0, int(round(morph_steps * 1.25))),
             seed=seed,
             device=exec_device,
         )
-        decoded_sd = {
-            k: v.detach().cpu().contiguous() for k, v in target_model.state_dict().items()
-        }
-        generator_mode = f"{generator_mode}+theseus_cka"
-        n_total_params = sum(
-            int(v.numel()) for v in decoded_sd.values() if torch.is_tensor(v) and v.is_floating_point()
-        )
-        raw_toks, _, _ = bridge.pipeline.tokenizer.tokenize(decoded_sd)
-        n_valid_tokens = int(raw_toks.shape[0])
-    else:
-        target_model = guide_model
-        decoded_sd = {k: v.detach().cpu().contiguous() for k, v in guide_sd.items()}
-        n_total_params = int(prep.n_total_params)
-        n_valid_tokens = int(prep.n_valid_tokens)
+        del guide_model
 
-    fallback_pooled = latents[: prep.n_valid_tokens].float().mean(dim=0)
+        # Symmetry-breaking wide-subspace specification awakening when width expands (D_target > D_guide, K=0)
+        if (
+            is_llm
+            and generator is not None
+            and int(getattr(plan.target_config, "hidden_size", 0))
+            > int(getattr(plan.guide_config, "hidden_size", 0))
+        ):
+            lm_dt = torch.bfloat16 if exec_device.type == "cuda" else torch.float32
+            target_wide = target_model.to(device=exec_device, dtype=lm_dt).eval()
+            wide_deltas = distill_spec_tangent_deltas(
+                base_lm=target_wide,
+                tokenizer=load_family_tokenizer(plan.family),
+                spec_text=prompt,
+                rank=8,
+                compile_steps=16,
+                num_probes=10,
+                lr=8.5e-4,
+                max_total_l2=14.0,
+                seed=seed + 101,
+                device=exec_device,
+            )
+            t_sd_cur = target_wide.state_dict()
+            for wk, w_dw in wide_deltas.items():
+                if wk in t_sd_cur and t_sd_cur[wk].shape == w_dw.shape:
+                    t_sd_cur[wk] = (t_sd_cur[wk].float().cpu() + w_dw.float().cpu()).to(lm_dt)
+            target_wide.load_state_dict(t_sd_cur, strict=True)
+            target_model = target_wide
+
+        out_dt = torch.bfloat16 if is_llm else torch.float32
+        decoded_sd = {
+            k: v.detach().cpu().to(out_dt).contiguous()
+            for k, v in target_model.state_dict().items()
+            if torch.is_tensor(v) and v.is_floating_point()
+        }
+        del target_model
+        generator_mode = f"{generator_mode}+theseus_cka"
+    else:
+        decoded_sd = guide_sd
+
+    tied = bool(getattr(plan.target_config, "tie_word_embeddings", False))
+    save_sd = {
+        k: v
+        for k, v in decoded_sd.items()
+        if not (tied and k == "lm_head.weight" and "model.embed_tokens.weight" in decoded_sd)
+    }
+    n_total_params = sum(int(v.numel()) for v in save_sd.values())
+    n_valid_tokens = ThetaVerifier._estimate_total_theta_tokens(save_sd)
+    fallback_pooled = latents[: prep_tan.n_valid_tokens].float().mean(dim=0)
     t_gen_elapsed = time.time() - t_gen0
 
     out_dir.mkdir(parents=True, exist_ok=True)
     plan.target_config.save_pretrained(out_dir)
     weights_path = out_dir / "model.safetensors"
-    save_file(decoded_sd, weights_path)
+    save_file(save_sd, weights_path)
 
     extra_artifacts: dict[str, Any] = {}
     extra_artifacts.update(save_hf_companion_artifacts(out_dir, plan.family))
 
     # Strict native Hugging Face verification: reload via AutoConfig/AutoModel with trust_remote_code=False
-    reloaded_hf, _ = load_hf_auto_dir(out_dir)
-    if plan.family == "llama":
+    reload_dtype = torch.bfloat16 if (is_llm and exec_device.type == "cuda") else None
+    reloaded_hf, _ = load_hf_auto_dir(out_dir, dtype=reload_dtype)
+    if is_llm:
         try:
-            tok = build_bundled_hf_tokenizer("llama")
-            p_txt = "User: Hello! How can you help me today?\nAssistant:"
+            tok = load_family_tokenizer(plan.family)
+            pad_id = int(getattr(tok, "pad_token_id", None) or getattr(tok, "eos_token_id", None) or 0)
+            p_txt = "User: Hello! Briefly introduce how you can help.\nAssistant:"
             enc = tok(p_txt, return_tensors="pt")
             in_ids = enc["input_ids"].to(exec_device)
             in_mask = enc["attention_mask"].to(exec_device)
@@ -772,19 +886,22 @@ def _vend_hf_autoconfig_model(
                 gen_ids = reloaded_hf.to(exec_device).generate(
                     input_ids=in_ids,
                     attention_mask=in_mask,
-                    max_new_tokens=56,
+                    max_new_tokens=48,
                     do_sample=True,
-                    temperature=0.32,
-                    top_k=12,
-                    repetition_penalty=1.15,
-                    pad_token_id=0,
-                    eos_token_id=0,
+                    temperature=0.45,
+                    top_p=0.9,
+                    repetition_penalty=1.1,
+                    pad_token_id=pad_id,
                 )
-            sample_str = tok.decode(gen_ids[0].tolist(), skip_special_tokens=True)
+            sample_str = tok.decode(
+                gen_ids[0][in_ids.shape[1] :].tolist(), skip_special_tokens=True
+            )
             extra_artifacts["sample_generation"] = sample_str.split("\nUser:")[0].strip()
         except Exception:
             pass
     del reloaded_hf
+    if exec_device.type == "cuda":
+        torch.cuda.empty_cache()
 
     ref_zoo_embs = None
     if "reference_zoo_embeddings" in ckpt_meta:
@@ -795,12 +912,15 @@ def _vend_hf_autoconfig_model(
 
     verification_report: dict[str, Any] | None = None
     if verify:
+        if bridge is None:
+            bridge = get_theta_bridge(model_id=theta_model, device=str(exec_device))
         verifier = ThetaVerifier(bridge)
         verification_report = verifier.verify(
-            decoded_sd,
+            save_sd,
             pad_to_window=False,
             reference_zoo_embeddings=ref_zoo_embs,
         )
+        verification_report["tangent_theta_tokens"] = int(prep_tan.n_valid_tokens)
         if morph_report is not None:
             verification_report["theseus_morph"] = morph_report.to_dict()
         (out_dir / "verification.json").write_text(
@@ -831,7 +951,7 @@ def _vend_hf_autoconfig_model(
             verification=verification_report,
         )
         if atlas_png_path is not None:
-            extra_artifacts["theta_atlas_png"] = str(atlas_png_path)
+            extra_artifacts["theta_atlas_png"] = "theta_atlas.png"
     except Exception:
         pass
 
@@ -845,12 +965,14 @@ def _vend_hf_autoconfig_model(
         "topology": topology_dict,
         "n_params": n_total_params,
         "n_theta_tokens": n_valid_tokens,
+        "n_tangent_theta_tokens": int(prep_tan.n_valid_tokens),
         "theseus_morph": morph_report.to_dict() if morph_report is not None else None,
         "extra_artifacts": extra_artifacts,
         "provenance": {
             "generator_mode": generator_mode,
-            "generator_checkpoint": str(resolved_ckpt) if resolved_ckpt else None,
+            "generator_checkpoint": _format_checkpoint_provenance(resolved_ckpt),
             "theta_model": theta_model,
+            "prompt_encoder": prompt_enc.model_id if prompt_enc is not None else None,
             "flow_steps": steps if generator is not None else 0,
             "cfg_scale": cfg_scale if generator is not None else 0.0,
             "morph_steps": morph_steps if plan.needs_morph else 0,
@@ -861,7 +983,7 @@ def _vend_hf_autoconfig_model(
     }
     meta_path = out_dir / "mvm_metadata.json"
     meta_path.write_text(json.dumps(metadata_payload, indent=2) + "\n", encoding="utf-8")
-    extra_artifacts["mvm_metadata_json"] = str(meta_path)
+    extra_artifacts["mvm_metadata_json"] = "mvm_metadata.json"
 
     summary: dict[str, Any] = {
         "out_dir": str(out_dir),
@@ -911,21 +1033,33 @@ def _vend_hf_autoconfig_model(
     }
 
 
-def load_vended_model(model_dir: str | Path) -> tuple[torch.nn.Module, dict[str, Any]]:
+def _resolve_weights_safetensors_path(directory: Path) -> Path:
+    for name in ("model.safetensors", "adapter_model.safetensors"):
+        p = directory / name
+        if p.is_file():
+            return p
+    raise FileNotFoundError(
+        f"Neither 'model.safetensors' nor 'adapter_model.safetensors' found in {directory}"
+    )
+
+
+def load_vended_model(model_dir: str | Path) -> tuple[Any, dict[str, Any]]:
     directory = Path(model_dir)
+    if (directory / "adapter_config.json").is_file() and not (directory / "mvm_metadata.json").is_file():
+        adapter_cfg = json.loads((directory / "adapter_config.json").read_text(encoding="utf-8"))
+        config = (
+            json.loads((directory / "config.json").read_text(encoding="utf-8"))
+            if (directory / "config.json").is_file()
+            else {}
+        )
+        sd = load_file(_resolve_weights_safetensors_path(directory))
+        return sd, {**config, "adapter_config": adapter_cfg}
     config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
     if (directory / "mvm_metadata.json").is_file() or (
         "model_type" in config and "blueprint" not in config
     ):
         return load_hf_auto_dir(directory)
-    model = build_blueprint_model(
-        config["blueprint"],
-        num_outputs=int(config["num_outputs"]),
-        **config.get("arch_kwargs", {}),
-    ).eval()
-    sd = load_file(directory / "model.safetensors")
-    model.load_state_dict(sd, strict=True)
-    return model, config
+    return load_hf_auto_dir(directory)
 
 
 def verify_model_directory(
@@ -934,7 +1068,7 @@ def verify_model_directory(
     device: str = "auto",
 ) -> dict[str, Any]:
     directory = Path(model_dir)
-    sd = load_file(directory / "model.safetensors")
+    sd = load_file(_resolve_weights_safetensors_path(directory))
     bridge = get_theta_bridge(model_id=theta_model, device=device)
     verifier = ThetaVerifier(bridge)
     prev_ver_path = directory / "verification.json"

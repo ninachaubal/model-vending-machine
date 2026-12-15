@@ -14,23 +14,26 @@ os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mvm",
-        description="Model Vending Machine (mvm): zero-shot synthetic weights from a prompt via Theta-3B.",
+        description=(
+            "Model Vending Machine (mvm v0.6): zero-data prompt & 8K markdown spec-to-weights "
+            "generator for 1B-class Hugging Face AutoModels and universal PEFT AutoLoRAs."
+        ),
     )
     prompt_group = parser.add_mutually_exclusive_group(required=False)
     prompt_group.add_argument(
         "--prompt",
         type=str,
-        help="Natural-language prompt describing the desired model and capabilities.",
+        help="Natural-language prompt describing the desired model, behavior, or classes.",
     )
     prompt_group.add_argument(
         "--prompt-file",
         type=Path,
-        help="Path to a text/markdown file containing the model prompt.",
+        help="Path to a text or markdown specification file (up to 8,192 tokens via EmbeddingGemma 2).",
     )
     parser.add_argument(
         "--out",
         type=Path,
-        help="Output directory for model.safetensors, config.json, and verification.json.",
+        help="Output directory for standard Hugging Face AutoModel or PEFT LoRA artifacts.",
     )
     parser.add_argument(
         "--verify-dir",
@@ -40,101 +43,99 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--list-menu",
         action="store_true",
-        help="Print the unified continuous model menu (50K -> 133M+ params across 11 slots and HF AutoConfig families) and exit.",
-    )
-    parser.add_argument(
-        "--size",
-        type=str,
-        default="auto",
-        choices=["auto", "micro", "mini", "small", "compact"],
-        help="Optional legacy scale-band preset; default 'auto' routes continuously from prompt / --params / --layers across 50K -> 133M+.",
+        help="Print the mvm v0.6 model & AutoLoRA menu (86M -> 1.5B+ standalone AutoModels + Universal AutoLoRA) and exit.",
     )
     parser.add_argument(
         "--slot",
         type=str,
         default="auto",
-        choices=[
-            "auto",
-            "vision",
-            "audio",
-            "text",
-            "timeseries",
-            "tabular",
-            "rl",
-            "embed",
-            "diffusion",
-            "tiny_lm",
-            "lora",
-            "fusion",
-        ],
-        help="Modality blueprint slot (default: auto-detected from prompt).",
+        choices=["auto", "llm", "vision", "text", "audio", "lora", "tiny_lm"],
+        help="Modality slot: auto (default), llm, vision, text, audio, or lora.",
     )
     parser.add_argument(
-        "--modalities",
+        "--arch",
         type=str,
         default=None,
-        help="Comma-separated modalities for multimodal fusion cartridges (e.g. vision,audio,text).",
+        help="Standalone Hugging Face AutoModel family: auto, llama, gemma, qwen, olmo, vit, modernbert (or bert), whisper.",
     )
     parser.add_argument(
-        "--blueprint",
+        "--params",
         type=str,
         default=None,
-        help="Explicit blueprint name (overrides --slot default blueprint).",
+        help="Optional target parameter budget (e.g. '90M', '600M', '1B', '1.5B'); slides blocks or morphs via Network of Theseus.",
+    )
+    parser.add_argument(
+        "--layers",
+        type=int,
+        default=None,
+        help="Optional target layer/block count (e.g. 8, 12, 16, 20, 28); slides repeater blocks directly in Theta latent space.",
+    )
+    parser.add_argument(
+        "--hidden-size",
+        type=int,
+        default=None,
+        help="Optional target hidden_size / d_model (morphs topology via zero-data Network of Theseus CKA).",
     )
     parser.add_argument(
         "--num-outputs",
         type=int,
         default=None,
-        help="Explicit number of output classes/actions (default: inferred from prompt).",
+        help="Explicit number of output classes for vision/text/audio classifiers (default: inferred from prompt).",
     )
     parser.add_argument(
         "--labels",
         type=str,
         default=None,
-        help="Comma-separated output class/action labels (optional).",
+        help="Comma-separated output class labels for vision/text/audio classifiers.",
+    )
+    parser.add_argument(
+        "--lora",
+        action="store_true",
+        help="Dispense a standard Hugging Face PEFT LoRA adapter (adapter_config.json + adapter_model.safetensors).",
+    )
+    parser.add_argument(
+        "--base-model",
+        type=str,
+        default=None,
+        help="Target Hugging Face base CausalLM repo ID or local path for AutoLoRA (implies --lora).",
+    )
+    parser.add_argument(
+        "--lora-rank",
+        type=int,
+        default=None,
+        help="LoRA rank r for universal AutoLoRA (default: 4).",
+    )
+    parser.add_argument(
+        "--blueprint",
+        type=str,
+        default=None,
+        help="Optional explicit family anchor ID (retained for CLI compatibility).",
+    )
+    parser.add_argument(
+        "--size",
+        type=str,
+        default="auto",
+        choices=["auto", "micro", "mini", "small", "base", "compact"],
+        help="Optional scale preset (retained for CLI compatibility; default 'auto').",
     )
     parser.add_argument(
         "--hf-auto",
         "--no-blueprint",
         dest="hf_auto",
         action="store_true",
-        help="Dispense a blueprint-free native Hugging Face AutoConfig/AutoModel directory (trust_remote_code=False).",
-    )
-    parser.add_argument(
-        "--arch",
-        type=str,
-        default=None,
-        help="Native Hugging Face AutoConfig family: auto, vit, convnextv2, bert, whisper, or llama (implies --hf-auto).",
-    )
-    parser.add_argument(
-        "--params",
-        type=str,
-        default=None,
-        help="Continuous target parameter budget from 50K to 133M+ (e.g. '600K', '4M', '19M', '50M'); auto-picks nearest anchor, slides blocks, or morphs via Network of Theseus.",
-    )
-    parser.add_argument(
-        "--layers",
-        type=int,
-        default=None,
-        help="Target layer/block count (e.g. 3, 8, 12, 16); slides repeater blocks directly in Theta latent space or morphs via Network of Theseus.",
-    )
-    parser.add_argument(
-        "--hidden-size",
-        type=int,
-        default=None,
-        help="Target hidden size / d_model for AutoConfig synthesis (implies --hf-auto).",
+        help="Dispense a standard Hugging Face AutoConfig/AutoModel directory (default for all standalone slots in v0.6).",
     )
     parser.add_argument(
         "--morph-from",
         type=str,
         default=None,
-        help="Optional guide family for cross-operator Network-of-Theseus morphing (e.g. --arch convnextv2 --morph-from vit).",
+        help="Optional guide family for Network-of-Theseus morphing.",
     )
     parser.add_argument(
         "--morph-steps",
         type=int,
-        default=32,
-        help="Network-of-Theseus stage-wise CKA steps per stage when morphing to a custom topology (default: 32).",
+        default=24,
+        help="Network-of-Theseus stage-wise CKA steps per stage when morphing width/topology (default: 24).",
     )
     parser.add_argument(
         "--checkpoint",
@@ -152,7 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--steps",
         type=int,
         default=32,
-        help="Flow-matching ODE integration steps (default: 32).",
+        help="Flow-matching ODE steps (or AutoLoRA compile steps; default: 32).",
     )
     parser.add_argument(
         "--cfg-scale",
@@ -201,6 +202,11 @@ def main(argv: list[str] | None = None) -> int:
         message=r".*Efficient attention on Current AMD GPU is still experimental.*",
         category=UserWarning,
     )
+    warnings.filterwarnings(
+        "ignore",
+        message=r".*Using AOTriton backend for Efficient Attention forward.*",
+        category=UserWarning,
+    )
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -229,11 +235,6 @@ def main(argv: list[str] | None = None) -> int:
 
     prompt_text = resolve_prompt(args)
     labels = [s.strip() for s in args.labels.split(",") if s.strip()] if args.labels else None
-    modalities = (
-        [s.strip().lower() for s in args.modalities.split(",") if s.strip()]
-        if args.modalities
-        else None
-    )
 
     from .engine import vend_model
 
@@ -245,12 +246,14 @@ def main(argv: list[str] | None = None) -> int:
         blueprint_name=args.blueprint,
         num_outputs=args.num_outputs,
         labels=labels,
-        modalities=modalities,
         hf_auto=args.hf_auto,
         arch=args.arch,
         params=args.params,
         layers=args.layers,
         hidden_size=args.hidden_size,
+        lora=args.lora,
+        base_model=args.base_model,
+        lora_rank=args.lora_rank,
         morph_from=args.morph_from,
         morph_steps=args.morph_steps,
         checkpoint_path=args.checkpoint,

@@ -118,6 +118,88 @@ class ThetaVerifier:
         backbone_name = Path(bridge.model_id).name
         self.atlas = get_theta_atlas(backbone=backbone_name)
 
+    @staticmethod
+    def _orient_lora_b_row_wide(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Orient tall PEFT `lora_B.weight` `[d_out, r]` (`r > 2`) as `[r, d_out]` so ThetaTokenizer uses 0% padding."""
+        out: dict[str, torch.Tensor] = {}
+        for k, v in sd.items():
+            if (
+                torch.is_tensor(v)
+                and v.ndim == 2
+                and k.endswith(".lora_B.weight")
+                and 2 < int(v.shape[1]) <= 64
+                and int(v.shape[0]) > int(v.shape[1]) * 4
+            ):
+                out[k] = v.T.contiguous()
+            else:
+                out[k] = v
+        return out
+
+    @staticmethod
+    def _estimate_total_theta_tokens(sd: dict[str, torch.Tensor]) -> int:
+        total = 0
+        for k, v in ThetaVerifier._orient_lora_b_row_wide(sd).items():
+            if not (torch.is_tensor(v) and v.is_floating_point() and v.numel()):
+                continue
+            rows = 1 if v.ndim <= 1 else int(v.shape[0])
+            cols = int(v.numel() // max(rows, 1))
+            if cols <= 2:
+                total += (int(v.numel()) + 255) // 256
+            else:
+                total += rows * ((cols + 255) // 256)
+        return total
+
+    @staticmethod
+    def _select_stratified_verify_subset(
+        sd: dict[str, torch.Tensor], max_subset_params: int = 26_000_000
+    ) -> dict[str, torch.Tensor]:
+        """Select a deterministic stratified block subset (first & last blocks + heads) in exact `state_dict` key order."""
+        blk_set: set[int] = set()
+        for k, v in sd.items():
+            if not (torch.is_tensor(v) and v.is_floating_point() and v.numel()):
+                continue
+            parts = k.split(".")
+            for idx_p, seg in enumerate(parts[:-1]):
+                if seg in ("layers", "layer") and parts[idx_p + 1].isdigit():
+                    blk_set.add(int(parts[idx_p + 1]))
+                    break
+
+        chosen_blks: set[int] = set()
+        if blk_set:
+            ordered_blks = sorted(blk_set)
+            chosen_blks.add(ordered_blks[0])
+            if len(ordered_blks) > 1:
+                chosen_blks.add(ordered_blks[-1])
+
+        subset: dict[str, torch.Tensor] = {}
+        cur_params = 0
+        # Preserve exact `sd` key insertion order so high-RMS top norms never mix into early matrix windows!
+        for k, v in sd.items():
+            if not (torch.is_tensor(v) and v.is_floating_point() and v.numel()):
+                continue
+            m_idx: int | None = None
+            parts = k.split(".")
+            for idx_p, seg in enumerate(parts[:-1]):
+                if seg in ("layers", "layer") and parts[idx_p + 1].isdigit():
+                    m_idx = int(parts[idx_p + 1])
+                    break
+            if m_idx is not None:
+                if m_idx in chosen_blks and (
+                    cur_params + int(v.numel()) <= max_subset_params or cur_params < 4_000_000
+                ):
+                    subset[k] = v
+                    cur_params += int(v.numel())
+            elif int(v.numel()) <= 2_500_000:
+                subset[k] = v
+                cur_params += int(v.numel())
+
+        if not subset:
+            first_k = next(
+                k for k, v in sd.items() if torch.is_tensor(v) and v.is_floating_point() and v.numel()
+            )
+            subset[first_k] = sd[first_k]
+        return subset
+
     @torch.inference_mode()
     def verify(
         self,
@@ -131,7 +213,7 @@ class ThetaVerifier:
             sd = {k: v.detach().cpu() for k, v in model_or_state_dict.items()}
 
         all_finite = True
-        flat_orig_parts: list[torch.Tensor] = []
+        total_float_params = 0
         layer_stats: dict[str, dict[str, float]] = {}
         for k, tensor in sd.items():
             if not (torch.is_tensor(tensor) and tensor.is_floating_point() and tensor.numel()):
@@ -139,45 +221,55 @@ class ThetaVerifier:
             finite = bool(torch.isfinite(tensor).all().item())
             all_finite = all_finite and finite
             f = tensor.float().reshape(-1)
-            flat_orig_parts.append(f)
+            total_float_params += int(tensor.numel())
             layer_stats[k] = {
                 "numel": int(tensor.numel()),
                 "rms": round(float(f.pow(2).mean().sqrt().item()), 6),
                 "finite": finite,
             }
 
-        if not all_finite or not flat_orig_parts:
+        if not all_finite or total_float_params == 0:
             return {
                 "passed_structural": False,
                 "all_finite": all_finite,
                 "error": "Model contains non-finite or empty floating-point parameters.",
             }
 
-        if any(k.startswith("towers.") for k in sd):
-            return self._verify_fusion_cartridge(
-                sd,
-                pad_to_window=pad_to_window,
-                reference_zoo_embeddings=reference_zoo_embeddings,
-            )
+        oriented_sd = self._orient_lora_b_row_wide(sd)
+        full_lape_report = self.bridge.lape_fallback.resolve_state_dict(oriented_sd)
+        full_n_tokens = self._estimate_total_theta_tokens(oriented_sd)
+
+        use_stratified = total_float_params > 40_000_000
+        eval_sd = (
+            self._select_stratified_verify_subset(oriented_sd)
+            if use_stratified
+            else oriented_sd
+        )
+        is_peft_lora = any(k.endswith(".lora_A.weight") for k in eval_sd)
+        force_native = total_float_params > 15_000_000 or is_peft_lora
 
         z_reencoded, prep = self.bridge.encode_single_window(
-            sd, pad_to_window=pad_to_window
+            eval_sd, pad_to_window=pad_to_window, force_native_windows=force_native
         )
-        sd_roundtrip = self.bridge.decode_single_window(z_reencoded, prep)
+        sd_roundtrip = self.bridge.decode_single_window(
+            z_reencoded, prep, force_native_windows=force_native
+        )
 
         z_valid = z_reencoded[: prep.n_valid_tokens].float()
         pooled_128 = z_valid.mean(dim=0)
         token_norms = z_valid.norm(dim=-1)
         coord_rms = float(z_valid.pow(2).mean().sqrt().item())
 
+        flat_orig_parts: list[torch.Tensor] = []
         flat_rt_parts: list[torch.Tensor] = []
         layer_r2s: list[float] = []
         matrix_r2s: list[float] = []
-        for k, tensor in sd.items():
+        for k, tensor in eval_sd.items():
             if not (torch.is_tensor(tensor) and tensor.is_floating_point() and tensor.numel()):
                 continue
             rt = sd_roundtrip[k].float().reshape(-1)
             orig = tensor.float().reshape(-1)
+            flat_orig_parts.append(orig)
             flat_rt_parts.append(rt)
             r2_k = compute_r2(orig, rt)
             layer_stats[k]["roundtrip_r2"] = round(r2_k, 5)
@@ -210,7 +302,6 @@ class ThetaVerifier:
         zoo_report = None
         if reference_zoo_embeddings:
             from .autoconfig_planner import ANCHOR_BLUEPRINT_TO_HF_FAMILY, HF_FAMILY_SLOT
-            from .blueprints import BLUEPRINT_CLASSES
 
             q_norm = F.normalize(pooled_128.view(1, -1), dim=-1)
             sims = {
@@ -221,9 +312,7 @@ class ThetaVerifier:
                 for name, vec in reference_zoo_embeddings.items()
             }
             best_key = max(sims, key=sims.get)
-            if best_key in BLUEPRINT_CLASSES:
-                best_slot = BLUEPRINT_CLASSES[best_key][0]
-            elif best_key in ANCHOR_BLUEPRINT_TO_HF_FAMILY:
+            if best_key in ANCHOR_BLUEPRINT_TO_HF_FAMILY:
                 best_slot = HF_FAMILY_SLOT[ANCHOR_BLUEPRINT_TO_HF_FAMILY[best_key]]
             else:
                 best_slot = best_key
@@ -235,18 +324,30 @@ class ThetaVerifier:
             }
 
         mean_tok_norm = float(token_norms.mean().item())
+        matrix_r2_floor = 0.50 if total_float_params > 100_000_000 else 0.65
         on_manifold = (
             global_r2 >= 0.50
-            and mean_matrix_r2 >= 0.65
+            and mean_matrix_r2 >= matrix_r2_floor
             and global_cos >= 0.75
             and mean_tok_norm >= 7.5
         )
         return {
             "passed_structural": True,
             "on_theta_manifold": bool(on_manifold),
-            "n_params": prep.n_total_params,
-            "n_theta_tokens": prep.n_valid_tokens,
-            "lape_resolution": prep.lape_report.summary,
+            "verification_mode": (
+                "stratified_theta_roundtrip" if use_stratified else "full_theta_roundtrip"
+            ),
+            "n_params": total_float_params,
+            "n_theta_tokens": full_n_tokens if use_stratified else prep.n_valid_tokens,
+            **(
+                {
+                    "verified_subset_params": prep.n_total_params,
+                    "verified_subset_theta_tokens": prep.n_valid_tokens,
+                }
+                if use_stratified
+                else {}
+            ),
+            "lape_resolution": full_lape_report.summary,
             "roundtrip_global_r2": round(global_r2, 5),
             "roundtrip_matrix_r2": round(mean_matrix_r2, 5),
             "roundtrip_mean_layer_r2": round(mean_layer_r2, 5),

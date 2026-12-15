@@ -15,8 +15,8 @@ def main() -> int:
     parser.add_argument(
         "--checkpoint-dir",
         type=Path,
-        default=ROOT / "checkpoints" / "mvm-theta3b-v0.5",
-        help="Local checkpoint directory containing config.json, *.safetensors, and README.md.",
+        default=ROOT / "checkpoints" / "mvm-theta3b-v0.6",
+        help="Local checkpoint directory containing config.json, *.safetensors, bases/*.safetensors, and README.md.",
     )
     parser.add_argument(
         "--repo-id",
@@ -50,7 +50,7 @@ def main() -> int:
     parser.add_argument(
         "--commit-message",
         type=str,
-        default="Upload mvm-theta3b v0.5 (26 families / 1,072 models: AutoConfig + Network of Theseus + 25M-50.35M sliding-window)",
+        default="Upload mvm-theta3b v0.6.0 (1B AutoModel tangent manifolds + EmbeddingGemma 2 8K spec compiler + Depth Sliding + Theseus + Universal AutoLoRA)",
         help="Commit message on Hugging Face Hub.",
     )
     parser.add_argument(
@@ -66,7 +66,7 @@ def main() -> int:
     if not (ckpt_dir / "README.md").is_file():
         raise FileNotFoundError(f"Missing README.md model card in {ckpt_dir}")
 
-    files = sorted(p for p in ckpt_dir.iterdir() if p.is_file())
+    files = sorted(p for p in ckpt_dir.rglob("*") if p.is_file())
     total_mib = sum(p.stat().st_size for p in files) / (1024**2)
 
     api = HfApi()
@@ -74,7 +74,8 @@ def main() -> int:
     print(f"Authenticated HF user: {who.get('name')} | target repo: {args.repo_id} (private={args.private})")
     print(f"Staged directory: {ckpt_dir} ({total_mib:.2f} MiB across {len(files)} files):")
     for f in files:
-        print(f"  {f.name:40s} {f.stat().st_size / (1024**2):6.2f} MiB")
+        rel = str(f.relative_to(ckpt_dir))
+        print(f"  {rel:44s} {f.stat().st_size / (1024**2):6.2f} MiB")
 
     if args.dry_run:
         print(
@@ -116,7 +117,7 @@ def main() -> int:
         repo_type="model",
         folder_path=str(ckpt_dir),
         commit_message=args.commit_message,
-        delete_patterns=["prior_bank-*.safetensors", "flow-*.safetensors"],
+        delete_patterns=["prior_bank-*.safetensors", "flow-*.safetensors", "bases/*.safetensors"],
     )
     print(f"Uploaded to https://huggingface.co/{args.repo_id} ({commit_info.oid})")
     if args.tag_new:

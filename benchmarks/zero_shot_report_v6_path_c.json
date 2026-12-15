@@ -1,0 +1,327 @@
+{
+  "version": "0.6.0",
+  "checkpoint": "ninachaubal/mvm-theta3b (mvm-theta3b-v0.6)",
+  "zero_target_task_data": true,
+  "prompt_encoder": "google/embeddinggemma-2",
+  "pillars": {
+    "standalone_1b_llms": {
+      "models": {
+        "llama_1b_tool_agent": {
+          "family": "llama",
+          "n_params": 1235814400,
+          "total_seconds": 39.984,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.9527,
+          "nll": {
+            "tool_json": 3.4089,
+            "code_python": 1.3487,
+            "science_prose": 3.8095
+          },
+          "sample_reply": "To get the current water temperature at buoy HI-09, I'll use the available tool. Here's what I found:\n\n```json\n{\n  \"name\": \"read_buoy\",\n  \"parameters\": {\n    \"buoy_id\": \"HI-09\",\n    \"metric\": \"temperature\"\n  }\n}\n```\n\nThis should give me the current water temperature reading from buoy HI-09.\n\nIf you'd like to retrieve"
+        },
+        "llama_1b_natural_science": {
+          "family": "llama",
+          "n_params": 1235814400,
+          "total_seconds": 31.87,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.95267,
+          "nll": {
+            "tool_json": 3.3804,
+            "code_python": 1.3223,
+            "science_prose": 3.7801
+          },
+          "sample_reply": "Coral reefs and rainforests are indeed remarkable ecosystems that have evolved to thrive in environments with limited nutrients. Here's why:\n\n**Coral Reefs:**\n\n1. **Symbiotic relationships**: Corals form symbiotic relationships with algae, which provide them with essential nutrients through photosynthesis. This relationship is mutually beneficial, as corals receive the necessary nutrients for growth while the algae benefit from a stable environment.\n2. **Microbial"
+        },
+        "gemma_1b_deductive": {
+          "family": "gemma",
+          "n_params": 999885952,
+          "total_seconds": 36.692,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.93003,
+          "nll": {
+            "tool_json": 3.9071,
+            "code_python": 1.626,
+            "science_prose": 5.435
+          },
+          "sample_reply": "MTU mismatch caused the packet drops.\n\nThis is a concise and accurate summary of the original statement."
+        },
+        "qwen_0p6b_code": {
+          "family": "qwen",
+          "n_params": 596049920,
+          "total_seconds": 26.161,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.97244,
+          "nll": {
+            "tool_json": 2.9821,
+            "code_python": 1.1685,
+            "science_prose": 3.8271
+          },
+          "sample_reply": "Let's think about this problem. The user wants to write a Python function called is_palindrome that takes a string s as input and returns True if it's a palindrome when all non-alphanumeric characters are ignored and the case is ignored. \n\nFirst, I need to process the input string to remove any non-alphanumeric characters. Then, convert the remaining characters to lowercase (or uppercase) to ignore case differences. Finally, check if the"
+        },
+        "olmo_1b_research": {
+          "family": "olmo",
+          "n_params": 1484916736,
+          "total_seconds": 33.536,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.94235,
+          "nll": {
+            "tool_json": 3.3308,
+            "code_python": 1.3813,
+            "science_prose": 3.3091
+          },
+          "sample_reply": "When benchmarking a zero-shot weight generator, it's important to consider the following essential controls:\n1. Ensure that the dataset used for training and testing is representative of the target domain.\n2. Use a variety of models to compare performance across different architectures and hyperparameters.\n3. Validate the model's performance on unseen data to ensure generalizability and robustness."
+        }
+      },
+      "llama_1b_spec_l2_distance": 1.9317
+    },
+    "topology_freedom": {
+      "llama_slid_12L_1p0B": {
+        "layers": 12,
+        "n_params": 992528384,
+        "generator_mode": "lape_flow_matching+tangent_theta3b+sliding_blocks_12L",
+        "on_theta_manifold": true,
+        "nll": {
+          "science_prose": 6.7621
+        },
+        "sample_reply": "\"I love how I have to use the right tool for me, and that is a TIE. But sometimes, we just need to be patient with ourselves when it comes to the TOWPs.\n\n### Problem 1:\nTide's first season was a year of passion, but as the days get old, our TIEs (TALeAKs) gets more efficient at handling customer base. We've customers who"
+      },
+      "llama_slid_20L_1p5B": {
+        "layers": 20,
+        "n_params": 1479100416,
+        "generator_mode": "lape_flow_matching+tangent_theta3b+sliding_blocks_20L",
+        "on_theta_manifold": true,
+        "nll": {
+          "science_prose": 4.0542
+        },
+        "sample_reply": "Tidepools are resilient ecosystems because they can survive for months or even years without the disturbance of waves and tides, allowing them to adapt to changing environmental conditions. The constant exposure to varying water levels and currents helps to maintain their unique ecosystem structure and promote biodiversity, making them a remarkable example of how an ecosystem can thrive in an ever-changing environment."
+      },
+      "vit_morphed_d512_8L": {
+        "n_params": 25716739,
+        "generator_mode": "lape_flow_matching+tangent_theta3b+theseus_cka",
+        "theseus_morph": {
+          "method": "network_of_theseus_zero_data_cka",
+          "data_free": true,
+          "real_task_gradient_steps": 0,
+          "guide_family": "vit",
+          "target_family": "vit",
+          "cross_operator_morph": false,
+          "guide_topology": {
+            "model_type": "vit",
+            "layers": 12,
+            "hidden_size": 768,
+            "num_attention_heads": 12,
+            "intermediate_size": 3072
+          },
+          "target_topology": {
+            "model_type": "vit",
+            "layers": 8,
+            "hidden_size": 512,
+            "num_attention_heads": 8,
+            "intermediate_size": 2048
+          },
+          "guide_params": 85800963,
+          "target_params": 25716739,
+          "param_ratio": 0.2997,
+          "num_stages": 4,
+          "steps_per_stage": 20,
+          "polish_steps": 25,
+          "num_synthetic_probes": 48,
+          "stage_cka_before": [
+            0.72759,
+            0.11537,
+            0.0322,
+            0.12144
+          ],
+          "stage_cka_after": [
+            0.78807,
+            0.29489,
+            0.24298,
+            0.27363
+          ],
+          "mean_cka_before": 0.24915,
+          "mean_cka_after": 0.39989,
+          "output_kl_before": 0.01941,
+          "output_kl_after": 0.01082,
+          "top1_agreement_before": 0.5625,
+          "top1_agreement_after": 0.5625,
+          "morph_seconds": 7.647
+        },
+        "on_theta_manifold": true
+      }
+    },
+    "zero_shot_classifiers": {
+      "vit": {
+        "vit_cat_vs_dog": {
+          "labels": [
+            "cat",
+            "dog"
+          ],
+          "accuracy_pct": 58.75,
+          "random_chance_pct": 50.0
+        },
+        "vit_dog_vs_cat_flipped": {
+          "labels": [
+            "dog",
+            "cat"
+          ],
+          "accuracy_pct": 63.75,
+          "random_chance_pct": 50.0
+        },
+        "vit_3way_vehicles": {
+          "labels": [
+            "airplane",
+            "ship",
+            "truck"
+          ],
+          "accuracy_pct": 97.78,
+          "random_chance_pct": 33.33
+        },
+        "vit_4way_wildlife": {
+          "labels": [
+            "bird",
+            "deer",
+            "frog",
+            "horse"
+          ],
+          "accuracy_pct": 98.75,
+          "random_chance_pct": 25.0
+        }
+      },
+      "modernbert": {
+        "mbert_joy_vs_sadness": {
+          "labels": [
+            "joy",
+            "sadness"
+          ],
+          "accuracy_pct": 57.75,
+          "random_chance_pct": 50.0
+        },
+        "mbert_sadness_vs_joy_flipped": {
+          "labels": [
+            "sadness",
+            "joy"
+          ],
+          "accuracy_pct": 55.0,
+          "random_chance_pct": 50.0
+        },
+        "mbert_3way_affect": {
+          "labels": [
+            "joy",
+            "anger",
+            "fear"
+          ],
+          "accuracy_pct": 38.33,
+          "random_chance_pct": 33.33
+        },
+        "mbert_4way_emotions": {
+          "labels": [
+            "joy",
+            "sadness",
+            "anger",
+            "love"
+          ],
+          "accuracy_pct": 33.73,
+          "random_chance_pct": 25.0
+        }
+      },
+      "whisper": {
+        "whisper_yes_vs_no": {
+          "labels": [
+            "yes",
+            "no"
+          ],
+          "oracle_agreement_pct": 48.44,
+          "random_chance_pct": 50.0
+        },
+        "whisper_no_vs_yes_flipped": {
+          "labels": [
+            "no",
+            "yes"
+          ],
+          "oracle_agreement_pct": 48.44,
+          "random_chance_pct": 50.0
+        },
+        "whisper_3way_gtzan": {
+          "labels": [
+            "classical",
+            "jazz",
+            "metal"
+          ],
+          "oracle_agreement_pct": 43.75,
+          "random_chance_pct": 33.33
+        }
+      }
+    },
+    "autolora": {
+      "autolora_llama_1b_r4": {
+        "autolora": {
+          "tier": "universal_hf_autolora",
+          "method": "zero_data_spec_context_distillation_lora",
+          "data_free": true,
+          "real_task_gradient_steps": 0,
+          "base_model": "unsloth/Llama-3.2-1B-Instruct",
+          "rank": 4,
+          "lora_alpha": 2.277176,
+          "target_modules": [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj"
+          ],
+          "num_adapted_Linears": 112,
+          "n_lora_params": 2818048,
+          "num_synthetic_probes": 16,
+          "compile_steps": 24,
+          "spec_kl_before": 1.60836,
+          "spec_kl_after": 0.19405,
+          "spec_nll_before": 2.24139,
+          "spec_nll_after": 0.36008,
+          "compile_seconds": 39.224
+        },
+        "n_params": 2818048,
+        "total_seconds": 44.773,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.82682,
+        "has_peft_files": true
+      },
+      "autolora_qwen3_0p6b_r4": {
+        "autolora": {
+          "tier": "universal_hf_autolora",
+          "method": "zero_data_spec_context_distillation_lora",
+          "data_free": true,
+          "real_task_gradient_steps": 0,
+          "base_model": "Qwen/Qwen3-0.6B",
+          "rank": 4,
+          "lora_alpha": 3.146953,
+          "target_modules": [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj"
+          ],
+          "num_adapted_Linears": 196,
+          "n_lora_params": 2523136,
+          "num_synthetic_probes": 16,
+          "compile_steps": 24,
+          "spec_kl_before": 0.70966,
+          "spec_kl_after": 0.07898,
+          "spec_nll_before": 0.85174,
+          "spec_nll_after": 0.16311,
+          "compile_seconds": 26.766
+        },
+        "n_params": 2523136,
+        "total_seconds": 31.63,
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.82675,
+        "has_peft_files": true
+      }
+    }
+  },
+  "total_eval_seconds": 202.52
+}
