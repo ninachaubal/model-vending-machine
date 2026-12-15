@@ -25,7 +25,7 @@ peft = ["peft>=0.14"]
 dev = ["pytest>=8.0", "peft>=0.14"]
 
 [project.urls]
-Repository = "https://github.com/ninachaubal/model-vending-machine"
+Repository = "https://github.com/ninachaubal/mvm"
 HuggingFace = "https://huggingface.co/ninachaubal/mvm-theta3b"
 
 [project.scripts]

@@ -18,8 +18,8 @@ Every output directory also includes a static **50,000-model `Theta-3B` latent-s
 **Requirements:** Python `>= 3.11` and a CUDA or ROCm GPU with **`>= 10 GB` VRAM** (`Theta-3B` and `EmbeddingGemma 2` run in `bfloat16`; CPU fallback works via `--device cpu` with `~16 GB` RAM).
 
 ```bash
-git clone https://github.com/ninachaubal/model-vending-machine.git
-cd model-vending-machine
+git clone https://github.com/ninachaubal/mvm.git
+cd mvm
 python3 -m venv .venv
 source .venv/bin/activate
 
