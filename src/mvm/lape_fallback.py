@@ -92,27 +92,30 @@ class OfflineLAPEFallback:
     def __init__(self, store: LAPEStore) -> None:
         self.store = store
         self._by_name: dict[str, list[tuple[tuple[int, ...], int]]] | None = None
-        self._by_role: dict[tuple[str, int], list[tuple[frozenset[str], tuple[int, ...], int]]] | None = None
+        self._by_role: dict[tuple[str, int], list[tuple[tuple[str, ...], tuple[int, ...], int]]] | None = None
         self._memo: dict[tuple[str, tuple[int, ...]], tuple[torch.Tensor, str]] = {}
 
     def _ensure_indexed(self) -> None:
         if self._by_name is not None:
             return
-        repo_cache = Path(__file__).resolve().parents[2] / "data" / "lape_fallback_index.pt"
+        repo_cache = Path(__file__).resolve().parents[2] / "data" / "lape_fallback_index_v2.pt"
         user_cache = (
             Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
             / "mvm"
-            / "lape_fallback_index.pt"
+            / "lape_fallback_index_v2.pt"
         )
         for cand_cache in (repo_cache, user_cache):
             if cand_cache.is_file():
-                cached = torch.load(cand_cache, map_location="cpu", weights_only=False)
-                self._by_name = cached["by_name"]
-                self._by_role = cached["by_role"]
-                return
+                try:
+                    cached = torch.load(cand_cache, map_location="cpu", weights_only=True)
+                    self._by_name = cached["by_name"]
+                    self._by_role = cached["by_role"]
+                    return
+                except Exception:
+                    continue
         cache_path = user_cache
         by_name: dict[str, list[tuple[tuple[int, ...], int]]] = {}
-        by_role: dict[tuple[str, int], list[tuple[frozenset[str], tuple[int, ...], int]]] = {}
+        by_role: dict[tuple[str, int], list[tuple[tuple[str, ...], tuple[int, ...], int]]] = {}
         for text, row_idx in self.store.index.items():
             if not text.startswith("name: ") or ", shape: (" not in text:
                 continue
@@ -127,7 +130,7 @@ class OfflineLAPEFallback:
             bucket = (suffix, len(shape))
             bucket_list = by_role.setdefault(bucket, [])
             if len(bucket_list) < 4096:
-                bucket_list.append((roles, shape, row_idx))
+                bucket_list.append((tuple(sorted(roles)), shape, row_idx))
         self._by_name = by_name
         self._by_role = by_role
         try:
@@ -216,8 +219,9 @@ class OfflineLAPEFallback:
 
             scored_roles: list[tuple[float, int]] = []
             for roles, shp, row in role_candidates:
-                overlap = len(target_roles & roles)
-                union = max(len(target_roles | roles), 1)
+                role_set = set(roles)
+                overlap = len(target_roles & role_set)
+                union = max(len(target_roles | role_set), 1)
                 role_penalty = (1.0 - overlap / union) * 3.0
                 dist = role_penalty + _log_shape_distance(target_shape, shp)
                 scored_roles.append((dist, row))

@@ -226,7 +226,7 @@ def load_gemma4_31b(
     dev = torch.device(device)
     assert_mem_headroom(22.0, "before Gemma-4-31B load")
     snap = resolve_hf_snapshot(repo_id)
-    tok = AutoTokenizer.from_pretrained(str(snap), local_files_only=True)
+    tok = AutoTokenizer.from_pretrained(str(snap), local_files_only=True, trust_remote_code=False)
     raw_cfg = json.loads((snap / "config.json").read_text(encoding="utf-8"))
     tcfg = Gemma4TextConfig(**raw_cfg.get("text_config", raw_cfg))
     tcfg.use_cache = not enable_grad_ckpt
@@ -552,7 +552,7 @@ def load_inkling2_mini(
     dev = torch.device(device)
     assert_mem_headroom(18.0, "before Inkling-2-Mini load")
     snap = resolve_hf_snapshot(repo_id)
-    tok = AutoTokenizer.from_pretrained(str(snap), local_files_only=True)
+    tok = AutoTokenizer.from_pretrained(str(snap), local_files_only=True, trust_remote_code=False)
     raw_cfg = json.loads((snap / "config.json").read_text(encoding="utf-8"))
     tcfg = Inkling2LoopTextConfig(**raw_cfg.get("text_config", raw_cfg))
     tcfg.use_cache = not enable_grad_ckpt
@@ -848,7 +848,9 @@ def load_qwen4_35b(
     assert_mem_headroom(24.0, "before Qwen4-35B-A3B load")
     snap = resolve_hf_snapshot(repo_id)
     tok_dir = snap / "tokenizer-compat" if (snap / "tokenizer-compat").is_dir() else snap
-    tok = AutoTokenizer.from_pretrained(str(tok_dir), local_files_only=True)
+    tok = AutoTokenizer.from_pretrained(
+        str(tok_dir), local_files_only=True, trust_remote_code=False
+    )
 
     raw_cfg = json.loads((snap / "config.json").read_text(encoding="utf-8"))
     tcfg = Qwen4MoeTextConfig(**raw_cfg.get("text_config", raw_cfg))

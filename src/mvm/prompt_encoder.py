@@ -88,37 +88,55 @@ class PromptEncoder:
             # Never load EmbeddingGemma 2 in float16 (activations overflow); bfloat16 on GPU, float32 on CPU
             dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
             try:
-                cfg = AutoConfig.from_pretrained(self.model_id, local_files_only=True)
+                cfg = AutoConfig.from_pretrained(
+                    self.model_id, local_files_only=True, trust_remote_code=False
+                )
                 cfg.vision_config = None
                 cfg.audio_config = None
-                tok = AutoTokenizer.from_pretrained(self.model_id, local_files_only=True)
+                tok = AutoTokenizer.from_pretrained(
+                    self.model_id, local_files_only=True, trust_remote_code=False
+                )
                 model = EmbeddingGemma2Model.from_pretrained(
                     self.model_id,
                     config=cfg,
                     dtype=dtype,
                     local_files_only=True,
+                    trust_remote_code=False,
                 )
             except Exception:
-                cfg = AutoConfig.from_pretrained(self.model_id, local_files_only=False)
+                cfg = AutoConfig.from_pretrained(
+                    self.model_id, local_files_only=False, trust_remote_code=False
+                )
                 cfg.vision_config = None
                 cfg.audio_config = None
-                tok = AutoTokenizer.from_pretrained(self.model_id, local_files_only=False)
+                tok = AutoTokenizer.from_pretrained(
+                    self.model_id, local_files_only=False, trust_remote_code=False
+                )
                 model = EmbeddingGemma2Model.from_pretrained(
                     self.model_id,
                     config=cfg,
                     dtype=dtype,
                     local_files_only=False,
+                    trust_remote_code=False,
                 )
             model = model.eval().to(device=self.device, dtype=dtype)
         else:
             from transformers import AutoModel, AutoTokenizer
 
             try:
-                tok = AutoTokenizer.from_pretrained(self.model_id, local_files_only=True)
-                model = AutoModel.from_pretrained(self.model_id, local_files_only=True)
+                tok = AutoTokenizer.from_pretrained(
+                    self.model_id, local_files_only=True, trust_remote_code=False
+                )
+                model = AutoModel.from_pretrained(
+                    self.model_id, local_files_only=True, trust_remote_code=False
+                )
             except Exception:
-                tok = AutoTokenizer.from_pretrained(self.model_id, local_files_only=False)
-                model = AutoModel.from_pretrained(self.model_id, local_files_only=False)
+                tok = AutoTokenizer.from_pretrained(
+                    self.model_id, local_files_only=False, trust_remote_code=False
+                )
+                model = AutoModel.from_pretrained(
+                    self.model_id, local_files_only=False, trust_remote_code=False
+                )
             model = model.eval().to(self.device)
 
         model.requires_grad_(False)

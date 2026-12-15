@@ -1840,7 +1840,7 @@ class LapeFlowTransformer(nn.Module):
             model = model.to(device).eval()
             return model, manifest_payload.get("metadata", {})
 
-        payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
         raw_cfg = dict(payload.get("config") or {})
         valid_cfg_keys = {f.name for f in fields(FlowGeneratorConfig)}
         cfg = FlowGeneratorConfig(**{k: v for k, v in raw_cfg.items() if k in valid_cfg_keys})

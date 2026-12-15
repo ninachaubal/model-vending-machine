@@ -109,7 +109,7 @@ def load_atlas_2d_file(path: Path) -> dict[str, Any]:
             fams = torch.from_numpy(zf["family_ids"].astype(np.uint8))
             families = json.loads(str(zf["families_json"].item()))
         return {"coords_01": coords, "family_ids": fams, "families": families}
-    return torch.load(path, map_location="cpu", weights_only=False)
+    return torch.load(path, map_location="cpu", weights_only=True)
 
 
 def compute_and_save_atlas_2d(

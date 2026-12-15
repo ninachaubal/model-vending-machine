@@ -83,7 +83,8 @@
         "nll": {
           "science_prose": 6.7621
         },
-        "sample_reply": "\"I love how I have to use the right tool for me, and that is a TIE. But sometimes, we just need to be patient with ourselves when it comes to the TOWPs.\n\n### Problem 1:\nTide's first season was a year of passion, but as the days get old, our TIEs (TALeAKs) gets more efficient at handling customer base. We've customers who"
+        "sample_reply": "\"I love how I have to use the right tool for me, and that is a TIE. But sometimes, we just need to be patient with ourselves when it comes to the TOWPs.\n\n### Problem 1:\nTide's first season was a year of passion, but as the days get old, our TIEs (TALeAKs) gets more efficient at handling customer base. We've customers who",
+        "roundtrip_r2": 0.95216
       },
       "llama_slid_20L_1p5B": {
         "layers": 20,
@@ -93,7 +94,8 @@
         "nll": {
           "science_prose": 4.0542
         },
-        "sample_reply": "Tidepools are resilient ecosystems because they can survive for months or even years without the disturbance of waves and tides, allowing them to adapt to changing environmental conditions. The constant exposure to varying water levels and currents helps to maintain their unique ecosystem structure and promote biodiversity, making them a remarkable example of how an ecosystem can thrive in an ever-changing environment."
+        "sample_reply": "Tidepools are resilient ecosystems because they can survive for months or even years without the disturbance of waves and tides, allowing them to adapt to changing environmental conditions. The constant exposure to varying water levels and currents helps to maintain their unique ecosystem structure and promote biodiversity, making them a remarkable example of how an ecosystem can thrive in an ever-changing environment.",
+        "roundtrip_r2": 0.95264
       },
       "vit_morphed_d512_8L": {
         "n_params": 25716739,
@@ -146,7 +148,8 @@
           "top1_agreement_after": 0.5625,
           "morph_seconds": 7.647
         },
-        "on_theta_manifold": true
+        "on_theta_manifold": true,
+        "roundtrip_r2": 0.85435
       }
     },
     "zero_shot_classifiers": {
@@ -157,7 +160,9 @@
             "dog"
           ],
           "accuracy_pct": 58.75,
-          "random_chance_pct": 50.0
+          "random_chance_pct": 50.0,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.93144
         },
         "vit_dog_vs_cat_flipped": {
           "labels": [
@@ -165,7 +170,9 @@
             "cat"
           ],
           "accuracy_pct": 63.75,
-          "random_chance_pct": 50.0
+          "random_chance_pct": 50.0,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.93137
         },
         "vit_3way_vehicles": {
           "labels": [
@@ -174,7 +181,9 @@
             "truck"
           ],
           "accuracy_pct": 97.78,
-          "random_chance_pct": 33.33
+          "random_chance_pct": 33.33,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.93125
         },
         "vit_4way_wildlife": {
           "labels": [
@@ -184,7 +193,9 @@
             "horse"
           ],
           "accuracy_pct": 98.75,
-          "random_chance_pct": 25.0
+          "random_chance_pct": 25.0,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.93126
         }
       },
       "modernbert": {
@@ -194,7 +205,9 @@
             "sadness"
           ],
           "accuracy_pct": 57.75,
-          "random_chance_pct": 50.0
+          "random_chance_pct": 50.0,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.86777
         },
         "mbert_sadness_vs_joy_flipped": {
           "labels": [
@@ -202,7 +215,9 @@
             "joy"
           ],
           "accuracy_pct": 55.0,
-          "random_chance_pct": 50.0
+          "random_chance_pct": 50.0,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.86775
         },
         "mbert_3way_affect": {
           "labels": [
@@ -211,7 +226,9 @@
             "fear"
           ],
           "accuracy_pct": 38.33,
-          "random_chance_pct": 33.33
+          "random_chance_pct": 33.33,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.86771
         },
         "mbert_4way_emotions": {
           "labels": [
@@ -221,7 +238,9 @@
             "love"
           ],
           "accuracy_pct": 33.73,
-          "random_chance_pct": 25.0
+          "random_chance_pct": 25.0,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.86783
         }
       },
       "whisper": {
@@ -231,7 +250,10 @@
             "no"
           ],
           "oracle_agreement_pct": 48.44,
-          "random_chance_pct": 50.0
+          "random_chance_pct": 50.0,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.94268,
+          "synthetic_mel_probes": 64
         },
         "whisper_no_vs_yes_flipped": {
           "labels": [
@@ -239,7 +261,10 @@
             "yes"
           ],
           "oracle_agreement_pct": 48.44,
-          "random_chance_pct": 50.0
+          "random_chance_pct": 50.0,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.94292,
+          "synthetic_mel_probes": 64
         },
         "whisper_3way_gtzan": {
           "labels": [
@@ -248,7 +273,10 @@
             "metal"
           ],
           "oracle_agreement_pct": 43.75,
-          "random_chance_pct": 33.33
+          "random_chance_pct": 33.33,
+          "on_theta_manifold": true,
+          "roundtrip_r2": 0.94277,
+          "synthetic_mel_probes": 64
         }
       }
     },

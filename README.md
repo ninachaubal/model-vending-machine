@@ -1,15 +1,21 @@
 # Model Vending Machine (`mvm`)
 
-**Model Vending Machine (`mvm`)** synthesizes standalone `1B`-class language models, multimodal classifiers, and PEFT LoRA adapters directly from a natural-language prompt or an **`8,192`-token Markdown specification** — with **zero target-task training data ($K=0$)** — on top of Weight Space Labs' [**Theta-3B**](https://huggingface.co/weightspacelabs/theta-3B) weight-space autoencoder.
+[![Version: v0.6.0](https://img.shields.io/badge/version-v0.6.0-2a6fdb)](CHANGELOG.md)
+[![HF Checkpoint](https://img.shields.io/badge/%F0%9F%A4%97%20weights-ninachaubal%2Fmvm--theta3b-ffb000)](https://huggingface.co/ninachaubal/mvm-theta3b)
+[![License: MIT](https://img.shields.io/badge/license-MIT-4b8b3b)](LICENSE)
+
+> **Experimental Research Prototype:** `mvm` is an early research project exploring direct prompt- and specification-to-weight synthesis in neural weight space. Expect rough edges, evolving interfaces, and active iteration across releases.
+
+**Model Vending Machine (`mvm`)** synthesizes standalone `1B`-class language models, multimodal classifiers, and PEFT LoRA adapters directly from a natural-language prompt or an **`8,192`-token Markdown specification** — with **zero external training dataset** — on top of Weight Space Labs' [**Theta-3B**](https://huggingface.co/weightspacelabs/theta-3B) weight-space autoencoder.
 
 ![Model Vending Machine (mvm) Architecture](assets/mvm_architecture.png)
 
 Pass a one-line `--prompt` or a multi-page `--prompt-file spec.md` (compiled in a single native forward pass by [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2)), and `mvm` dispenses standard Hugging Face `transformers` or `peft` directories ready to run anywhere without `mvm` installed:
 
 - **Custom `1B`-class causal language models (`AutoModelForCausalLM`, `trust_remote_code=False`):** Synthesizes standalone **`Llama-3.2-1B`** (`1.24B`), **`Gemma-3-1B`** (`1.00B`), **`Qwen3-0.6B`** (`0.60B`), and **`OLMo-2-1B`** (`1.48B`) checkpoints with official tokenizers (`100K – 262K` BPE vocabularies).
-- **Production vision, text, and audio classifiers (`AutoModelFor*Classification`, `trust_remote_code=False`):** Synthesizes `224×224` **`ViT-Base`** (`85.8M`), `8,192`-context **`ModernBERT-Base`** (`149.6M`), and `16kHz` **`Whisper-Small`** (`88.4M`) classifiers across arbitrary unseen class lists (`--labels`).
-- **Continuous layer sliding & bidirectional topology morphing (`--layers`, `--params`, `--hidden-size`):** Slides transformer repeater blocks across arbitrary layer counts in `Theta-3B` latent space (`SlidingBlockFlowNet`), or **expands and shrinks hidden width** (`1.24B → 1.85B+` / `2.19B` isometric up-cycling or compact edge compression) via zero-data **Network of Theseus** CKA replacement.
-- **Universal `AutoLoRA` (`--lora --base-model <any-hf-repo>`):** Auto-discovers linear projections on any Hugging Face CausalLM (from `0.6B–1B` models up to `26.4B–35B` dense, looped-MoE, and hybrid DeltaNet+MoE models on a single `< 36 GiB` GPU), compiles your prompt or `8K` spec into rank-`r` PEFT weights via zero-data context distillation, and writes standard `adapter_config.json` + `adapter_model.safetensors`.
+- **Production vision, text, and audio classifiers (`AutoModelFor*Classification`, `trust_remote_code=False`):** Synthesizes `224×224` **`ViT-Base`** (`85.8M`), `8,192`-context **`ModernBERT-Base`** (`149.6M`), and `16kHz` **`Whisper-Small`** (`88.4M`) classifiers across custom arbitrary-$K$ class lists (`--labels`).
+- **Continuous layer sliding & bidirectional topology morphing (`--layers`, `--params`, `--hidden-size`):** Slides transformer repeater blocks across arbitrary layer counts in `Theta-3B` latent space (`SlidingBlockFlowNet`), or **expands and shrinks hidden width** (`1.24B → 1.85B+` / `2.19B` isometric up-cycling or compact edge compression) via data-free **Network of Theseus** CKA replacement.
+- **Universal `AutoLoRA` (`--lora --base-model <any-hf-repo>`):** Auto-discovers linear projections on any Hugging Face CausalLM (from `0.6B–1B` models up to `26.4B–35B` dense, looped-MoE, and hybrid DeltaNet+MoE models on a single `< 36 GiB` GPU), compiles your prompt or `8K` spec into rank-`r` PEFT weights via self-supervised spec context distillation (using only your spec and model self-rollouts, with zero external dataset), and writes standard `adapter_config.json` + `adapter_model.safetensors`.
 
 Every output directory also includes a static **50,000-model `Theta-3B` latent-space map (`theta_atlas.png`)** marking where the synthesized weights landed relative to 50,000 public Hugging Face models.
 
@@ -75,19 +81,19 @@ See **[RECIPES.md](RECIPES.md)** for full CLI & Python recipes (`8K` Markdown sp
 - `theta_atlas.png` — static 50,000-model `Theta-3B` t-SNE map highlighting the vended model and its nearest public neighbors
 - `verification.json` — `Theta-3B` round-trip manifold audit (`on_theta_manifold`, `roundtrip_global_r2`, `roundtrip_matrix_r2`, 128-d fingerprint, and 50k neighbor lineage)
 
-## Zero-Shot Capabilities & Evaluation ($K=0$)
+## Spec-Only Capabilities & Evaluation (Zero External Dataset)
 
-Metrics below are measured on held-out multi-kilotoken specifications and unseen class subsets excluded from generator training, running vended checkpoints directly with **zero target-task fine-tuning ($K=0$)**:
+Metrics below are measured from specifications alone (zero external target-task dataset). For the `1B` causal LMs, NLL is evaluated on held-out Python code, JSON tool-call, and scientific prose test suites disjoint from the specification text; for `ViT`, `ModernBERT`, and `Whisper`, probes test arbitrary-$K$ class-subset extraction and binary polarity flips (`[cat, dog]` vs `[dog, cat]`) from label vocabularies present in the 40-model generator roster; for `AutoLoRA`, KL drop measures in-compilation context-distillation fit across `16` spec/synthetic probes:
 
-| Family / Mode | `transformers` / `peft` Loader | Params | Held-Out Zero-Shot Performance ($K=0$) | Manifold $R^2$ |
+| Family / Mode | `transformers` / `peft` Loader | Params | Spec-Only Evaluation & Compilation Metrics | Manifold $R^2$ |
 | --- | --- | ---: | --- | ---: |
-| **`Llama-3.2-1B`** (`16L`, `128K` vocab) | `AutoModelForCausalLM` | `1.24B` | **`1.32` Python code NLL / `3.38` JSON-tool NLL**, fluent tool JSON & prose, `L2 = 1.93` weight separation across distinct `8K` specs | **0.953** |
-| **`Gemma-3-1B`** (`26L`, `262K` vocab) | `AutoModelForCausalLM` | `1.00B` | **`1.63` Python code NLL / `3.91` JSON-tool NLL**, sharp single-sentence editorial rewrites | **0.930** |
-| **`Qwen3-0.6B`** (`28L`, `152K` vocab) | `AutoModelForCausalLM` | `0.60B` | **`1.17` Python code NLL / `2.98` JSON-tool NLL**, structured step-by-step algorithm planning | **0.972** |
-| **`OLMo-2-1B`** (`16L`, `100K` vocab) | `AutoModelForCausalLM` | `1.48B` | **`1.38` Python code NLL / `3.31` scientific prose NLL**, numbered experimental design replies | **0.942** |
-| **Slid & Morphed Topologies** | `AutoModel*` (`--layers`, `--hidden-size`) | `25.7M – 2.19B` | `0`-step `20L` slid `1.48B` `Llama` (**`4.05` science NLL**); axis-split isometric `Theseus` width up-cycling ($P^\top P = I$, **`95.8%–100.0%` step-0 top-1 agreement**, `CKA >= 0.999`); `0.30×` morphed `25.7M` `ViT` (stem CKA `0.728 → 0.788`, output KL `0.0194 → 0.0108`) | **0.918 – 0.951** |
-| **`ViT-Base`, `ModernBERT`, `Whisper`** | `AutoModelFor*Classification` | `85.8M – 149.6M` | Unseen `224×224` `ViT` 3-way **`97.8%`** (vs `33.3%`) & 4-way **`98.8%`** (vs `25%`), flipped binary **`58.8–63.8%`**; `ModernBERT` emotion **`55.0–57.8%`** (`K=4` **`33.7%`** vs `25%`); `Whisper` 3-way GTZAN **`43.8%`** (vs `33.3%`) | **0.968 – 0.981** |
-| **Universal `AutoLoRA`** | `PeftModel.from_pretrained` (`r=4`) | `2.52M – 11.25M` | Zero-data spec context-distillation KL drop **`8.29×`** (`Llama-3.2-1B`, `1.608 → 0.194`) & **`8.99×`** (`Qwen3-0.6B`, `0.710 → 0.079`); `< 36 GiB` single-GPU loaders + exact PEFT gauge equilibration up to `26.4B–35B` | **0.822 – 0.829** |
+| **`Llama-3.2-1B`** (`16L`, `128K` vocab) | `AutoModelForCausalLM` | `1.24B` | **`1.32` held-out Python code NLL / `3.38` JSON-tool NLL**, fluent tool JSON & prose, `L2 = 1.93` weight separation across distinct `8K` specs | **0.953** |
+| **`Gemma-3-1B`** (`26L`, `262K` vocab) | `AutoModelForCausalLM` | `1.00B` | **`1.63` held-out Python code NLL / `3.91` JSON-tool NLL**, sharp single-sentence editorial rewrites | **0.930** |
+| **`Qwen3-0.6B`** (`28L`, `152K` vocab) | `AutoModelForCausalLM` | `0.60B` | **`1.17` held-out Python code NLL / `2.98` JSON-tool NLL**, structured step-by-step algorithm planning | **0.972** |
+| **`OLMo-2-1B`** (`16L`, `100K` vocab) | `AutoModelForCausalLM` | `1.48B` | **`1.38` held-out Python code NLL / `3.31` scientific prose NLL**, numbered experimental design replies | **0.942** |
+| **Slid & Morphed Topologies** | `AutoModel*` (`--layers`, `--hidden-size`) | `25.7M – 2.19B` | `0`-step `20L` slid `1.48B` `Llama` (**`4.05` held-out science NLL**, $R^2 = \mathbf{0.953}$); axis-split isometric `Theseus` width up-cycling ($P^\top P = I$, **`95.8%–100.0%` step-0 top-1 agreement**, `CKA >= 0.999`, $R^2 = \mathbf{0.909–0.914}$); `0.30×` morphed `25.7M` `ViT` (stem CKA `0.728 → 0.788`, synthetic KL `0.0194 → 0.0108`, $R^2 = \mathbf{0.854}$) | **0.854 – 0.953** |
+| **`ViT-Base`, `ModernBERT`, `Whisper`** | `AutoModelFor*Classification` | `85.8M – 149.6M` | Arbitrary-$K$ subset & polarity-flip probes: `224×224` `ViT` ($R^2 = \mathbf{0.931}$) 3-way **`97.8%`** (vs `33.3%`), 4-way **`98.8%`** (vs `25%`), flipped binary **`58.8–63.8%`**; `ModernBERT` ($R^2 = \mathbf{0.868}$) emotion **`55.0–57.8%`** (`K=4` **`33.7%`** vs `25%`); `Whisper` ($R^2 = \mathbf{0.943}$) oracle agreement on `64` synthetic harmonic mels: 3-way GTZAN **`43.8%`** (vs `33.3%`), binary commands **`48.4%`** (at `50%` chance) | **0.868 – 0.943** |
+| **Universal `AutoLoRA`** | `PeftModel.from_pretrained` (`r=4`) | `2.52M – 11.25M` | In-compilation spec context-distillation KL fit (`16` probes): **`8.29×` drop** on `Llama-3.2-1B` (`1.608 → 0.194`) & **`8.99×` drop** on `Qwen3-0.6B` (`0.710 → 0.079`); `< 36 GiB` single-GPU loaders + exact PEFT gauge equilibration up to `26.4B–35B` | **0.827** (`0.822 – 0.829`) |
 
 Release history and benchmark tables from `v0.1` through `v0.6` are in **[CHANGELOG.md](CHANGELOG.md)**, raw JSON reports are in [`benchmarks/`](benchmarks/), and lab logs are in **[JOURNAL.md](JOURNAL.md)**.
 
@@ -103,12 +109,16 @@ Release history and benchmark tables from `v0.1` through `v0.6` are in **[CHANGE
    - Custom `--params` / `--hidden-size` requests warm-start via **axis-split isometric up-cycling** ($P^\top P = I$ when expanding width, e.g. `d = 2048 → 2560` up to `1.85B–2.19B` with exact `RMSNorm` & GQA group equivariance) or **semi-orthogonal SVD truncation** ($P P^\top = I$ when compressing width), then align stage representations with Linear CKA + sparse top-64 vocabulary KL on procedural synthetic probes ($K=0$).
    - `--lora` auto-discovers linear projections inside any Hugging Face CausalLM (including `< 36 GiB` single-GPU loaders for `26.4B` looped-MoE `Inkling-2-Mini`, `31B` Int8-streamed `Gemma-4-31B-it`, and `35B` OS-`mmap` PLE + Int8 MoE `Qwen4-35B-A3B`), distills inline calibration anchors + self-sampled synthetic rollouts into rank-`r` `(lora_A, lora_B)` matrices ($K=0$), and applies exact thin-QR SVD + PEFT gauge equilibration $(c B, c A, \alpha / c^2)$ so every adapter tensor lands at `Theta-3B`'s `0.030` manifold amplitude with bit-identical `(alpha / r) B @ A` forward behavior.
 
-## Verification
+## Verification & Security
 
-Every dispense (or `mvm --verify-dir <path>`) runs an automatic data-free audit saved to `verification.json` and `theta_atlas.png`:
+Every dispense (or `mvm --verify-dir <path>`) runs an automatic data-free audit saved to `verification.json` and `theta_atlas.png`, with remote code execution disabled by default (`USE_HUB_KERNELS=0`, `trust_remote_code=False` across all `transformers` loaders, and pickle-free `safetensors` Hub checkpoints):
 - **Native `transformers` Reload & Smoke Generation:** Reloads every standalone model strictly via `AutoConfig` + `AutoModel*.from_pretrained(out_dir, trust_remote_code=False)` (checking 100% parameter finiteness and running a live sample completion on causal LMs).
 - **Stratified & Full `Theta-3B` Round-Trip (`ŵ → z' → w̃`):** Checks 100% `LAPE` store resolution across every tensor and runs a full (`≤ 40M` params) or key-order-preserving first/last-block stratified (`> 40M` params, `< 8s` on `1.24B` `Llama`) `Theta-3B` encode-decode round-trip, verifying `roundtrip_global_r2`, `roundtrip_matrix_r2`, `roundtrip_weight_cosine`, and `latent_token_norm_mean` near `Theta-3B`'s $\sqrt{128} \approx 11.31$ shell.
 - **50,000-Model Atlas Projection:** Queries the pooled 128-d fingerprint against Weight Space Labs' 50,000-model `theta-embeddings` corpus and renders the neighborhood beacon in `theta_atlas.png`.
+
+## Upstream Attribution & Derivative Model Licenses
+
+`mvm`'s source code and `LapeFlowTransformer` generator architecture are MIT-licensed. Canonical family trunks are downloaded separately from their upstream Hugging Face repositories on demand (`weightspacelabs/theta-3B`, `google/embeddinggemma-2`, Meta `Llama 3.2`, Google `Gemma 3`, Alibaba `Qwen3`, AI2 `OLMo 2`, Google `ViT`, Answer.AI `ModernBERT`, and OpenAI `Whisper`). Standalone models or adapters vended onto `Llama 3.2` or `Gemma 3` trunks inherit the upstream **Meta Llama 3.2 Community License** (including its `"Llama"` prefix naming rule for distributed derivatives) or **Google Gemma Terms of Use**, respectively.
 
 ## References
 

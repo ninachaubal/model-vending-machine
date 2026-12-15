@@ -546,11 +546,12 @@ def main() -> int:
             "n_params": res["summary"]["n_params"],
             "generator_mode": res["summary"]["generator_mode"],
             "on_theta_manifold": res["summary"]["verification"]["on_theta_manifold"],
+            "roundtrip_r2": res["summary"]["verification"]["roundtrip_global_r2"],
             **ev,
         }
         log(
             f"  [{tag:22s}] params={res['summary']['n_params']:,} | mode={res['summary']['generator_mode']} | "
-            f"NLL={ev['nll']['science_prose']}"
+            f"R2={res['summary']['verification']['roundtrip_global_r2']} | NLL={ev['nll']['science_prose']}"
         )
 
     morph_dir = args.eval_dir / "vit_morphed_d512_8L"
@@ -570,17 +571,19 @@ def main() -> int:
         "generator_mode": res_morph["summary"]["generator_mode"],
         "theseus_morph": res_morph["config"].get("theseus_morph"),
         "on_theta_manifold": res_morph["summary"]["verification"]["on_theta_manifold"],
+        "roundtrip_r2": res_morph["summary"]["verification"]["roundtrip_global_r2"],
     }
     log(
         f"  [vit_morphed_d512_8L   ] params={res_morph['summary']['n_params']:,} | "
+        f"R2={res_morph['summary']['verification']['roundtrip_global_r2']} | "
         f"theseus={res_morph['config'].get('theseus_morph')}"
     )
     report["pillars"]["topology_freedom"] = topo_results
 
     # =========================================================================
-    # Pillar 3: Zero-Shot Unseen Compositional Classification & Polarity Flip
+    # Pillar 3: Arbitrary-K Class-Subset & Polarity-Flip Probes
     # =========================================================================
-    log("\n=== [Pillar 3] Zero-Shot Unseen Compositional Classification (ViT-224, ModernBERT, Whisper) ===")
+    log("\n=== [Pillar 3] Arbitrary-K Class-Subset & Polarity-Flip Probes (ViT-224, ModernBERT, Whisper) ===")
     cls_results: dict[str, Any] = {"vit": {}, "modernbert": {}, "whisper": {}}
 
     c10 = torch.load(ROOT / "data" / "cifar10_fast.pt", map_location="cpu", weights_only=True)
@@ -592,7 +595,7 @@ def main() -> int:
     ]:
         out_d = args.eval_dir / tag
         p_str = f"{len(lbls)}-class vit vision classifier for natural scene object recognition: {', '.join(lbls)}"
-        _vend_or_load_cached(
+        res_v = _vend_or_load_cached(
             out_d,
             prompt=p_str,
             arch="vit",
@@ -605,8 +608,10 @@ def main() -> int:
             "labels": lbls,
             "accuracy_pct": acc,
             "random_chance_pct": round(100.0 / len(lbls), 2),
+            "on_theta_manifold": res_v["summary"]["verification"]["on_theta_manifold"],
+            "roundtrip_r2": res_v["summary"]["verification"]["roundtrip_global_r2"],
         }
-        log(f"  [ViT-Base-224 {tag:24s}] acc={acc:6.2f}% (random={100.0 / len(lbls):.1f}%)")
+        log(f"  [ViT-Base-224 {tag:24s}] acc={acc:6.2f}% (random={100.0 / len(lbls):.1f}%) | R2={res_v['summary']['verification']['roundtrip_global_r2']}")
 
     p_em_te = hf_hub_download(
         "dair-ai/emotion", "split/test-00000-of-00001.parquet", repo_type="dataset", local_files_only=True
@@ -623,7 +628,7 @@ def main() -> int:
     ]:
         out_d = args.eval_dir / tag
         p_str = f"{len(lbls)}-class modernbert text classifier for affective emotion recognition: {', '.join(lbls)}"
-        _vend_or_load_cached(
+        res_m = _vend_or_load_cached(
             out_d,
             prompt=p_str,
             arch="modernbert",
@@ -636,8 +641,10 @@ def main() -> int:
             "labels": lbls,
             "accuracy_pct": acc,
             "random_chance_pct": round(100.0 / len(lbls), 2),
+            "on_theta_manifold": res_m["summary"]["verification"]["on_theta_manifold"],
+            "roundtrip_r2": res_m["summary"]["verification"]["roundtrip_global_r2"],
         }
-        log(f"  [ModernBERT   {tag:28s}] acc={acc:6.2f}% (random={100.0 / len(lbls):.1f}%)")
+        log(f"  [ModernBERT   {tag:28s}] acc={acc:6.2f}% (random={100.0 / len(lbls):.1f}%) | R2={res_m['summary']['verification']['roundtrip_global_r2']}")
 
     probe_mels = _make_harmonic_speech_mels(n_samples=64, seed=2026)
     for tag, lbls, oracle_repo in [
@@ -648,7 +655,7 @@ def main() -> int:
         out_d = args.eval_dir / tag
         dom = "acoustic music genre and instrumentation classification" if "gtzan" in tag else "low-latency 16kHz voice command and keyword spotting"
         p_str = f"{len(lbls)}-class whisper audio classifier for {dom}: {', '.join(lbls)}"
-        _vend_or_load_cached(
+        res_w = _vend_or_load_cached(
             out_d,
             prompt=p_str,
             arch="whisper",
@@ -661,8 +668,11 @@ def main() -> int:
             "labels": lbls,
             "oracle_agreement_pct": agree,
             "random_chance_pct": round(100.0 / len(lbls), 2),
+            "synthetic_mel_probes": 64,
+            "on_theta_manifold": res_w["summary"]["verification"]["on_theta_manifold"],
+            "roundtrip_r2": res_w["summary"]["verification"]["roundtrip_global_r2"],
         }
-        log(f"  [Whisper-Sm   {tag:26s}] oracle_agree={agree:6.2f}% (random={100.0 / len(lbls):.1f}%)")
+        log(f"  [Whisper-Sm   {tag:26s}] oracle_agree={agree:6.2f}% (random={100.0 / len(lbls):.1f}%) | R2={res_w['summary']['verification']['roundtrip_global_r2']}")
 
     report["pillars"]["zero_shot_classifiers"] = cls_results
 

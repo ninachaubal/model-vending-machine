@@ -864,3 +864,38 @@ def test_qwen3_and_gemma3_isometric_width_expansion_parity() -> None:
         lt_g = gm_t(input_ids=x).logits
     assert float((lg_g.argmax(-1) == lt_g.argmax(-1)).float().mean().item()) >= 0.95
     assert float(torch.nn.functional.cosine_similarity(lg_g.flatten(), lt_g.flatten(), dim=0).item()) > 0.999
+
+
+def test_security_invariants_and_whisper_stratified_subset() -> None:
+    import os
+    from transformers.integrations.hub_kernels import _kernels_enabled
+    from mvm.engine import _download_hf_checkpoint
+    from mvm.verifier import ThetaVerifier
+
+    # 1. Remote Hub kernel fetching disabled at package import
+    assert os.environ.get("USE_HUB_KERNELS") == "0"
+    assert _kernels_enabled() is False
+
+    # 2. Remote Hub pickle checkpoint downloads rejected
+    for bad_spec in ("org/repo:best.pt", "org/repo/weights.pth", "hf://org/repo:model.bin"):
+        with pytest.raises(ValueError, match="Refusing to download pickle checkpoint"):
+            _download_hf_checkpoint(bad_spec)
+
+    # 3. Zero weights_only=False anywhere in src/mvm/
+    src_dir = Path(__file__).resolve().parents[1] / "src" / "mvm"
+    for py_file in src_dir.rglob("*.py"):
+        txt = py_file.read_text(encoding="utf-8")
+        assert "weights_only=False" not in txt, f"Found weights_only=False in {py_file}"
+
+    # 4. Stratified subset skips fixed sinusoidal embed_positions.weight
+    sd = {
+        "encoder.conv1.weight": torch.randn(16, 16),
+        "encoder.embed_positions.weight": torch.randn(1500, 768),
+        "encoder.layers.0.self_attn.q_proj.weight": torch.randn(32, 32),
+        "encoder.layers.5.self_attn.q_proj.weight": torch.randn(32, 32),
+        "classifier.weight": torch.randn(3, 16),
+    }
+    sub = ThetaVerifier._select_stratified_verify_subset(sd)
+    assert "encoder.embed_positions.weight" not in sub
+    assert "encoder.layers.0.self_attn.q_proj.weight" in sub
+    assert "encoder.layers.5.self_attn.q_proj.weight" in sub

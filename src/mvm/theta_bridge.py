@@ -109,6 +109,7 @@ class ThetaBridge:
                 self.pipeline = WeightSpacePipeline.from_pretrained(
                     model_id,
                     local_files_only=True,
+                    trust_remote_code=False,
                     use_amp=use_bf16,
                     amp_dtype="bfloat16",
                 )
@@ -116,6 +117,7 @@ class ThetaBridge:
                 self.pipeline = WeightSpacePipeline.from_pretrained(
                     model_id,
                     local_files_only=False,
+                    trust_remote_code=False,
                     use_amp=use_bf16,
                     amp_dtype="bfloat16",
                 )
@@ -123,6 +125,7 @@ class ThetaBridge:
             self.pipeline = WeightSpacePipeline.from_pretrained(
                 model_id,
                 local_files_only=local_files_only,
+                trust_remote_code=False,
                 use_amp=use_bf16,
                 amp_dtype="bfloat16",
             )

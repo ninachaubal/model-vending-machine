@@ -177,6 +177,9 @@ class ThetaVerifier:
         for k, v in sd.items():
             if not (torch.is_tensor(v) and v.is_floating_point() and v.numel()):
                 continue
+            if k.endswith("embed_positions.weight"):
+                # Skip deterministic sinusoidal positional tables (e.g., Whisper) so learned layers are verified.
+                continue
             m_idx: int | None = None
             parts = k.split(".")
             for idx_p, seg in enumerate(parts[:-1]):
@@ -324,7 +327,7 @@ class ThetaVerifier:
             }
 
         mean_tok_norm = float(token_norms.mean().item())
-        matrix_r2_floor = 0.50 if total_float_params > 100_000_000 else 0.65
+        matrix_r2_floor = 0.50 if use_stratified else 0.65
         on_manifold = (
             global_r2 >= 0.50
             and mean_matrix_r2 >= matrix_r2_floor

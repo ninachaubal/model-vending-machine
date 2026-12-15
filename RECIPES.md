@@ -60,7 +60,7 @@ print(tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True
 Dispenses standalone `AutoModelForImageClassification`, `AutoModelForSequenceClassification`, and `AutoModelForAudioClassification` directories with `id2label`, `label2id`, and official `tokenizer.json` or `preprocessor_config.json`:
 
 ```bash
-# 224x224 ViT-Base (85.8M params) on any unseen class list:
+# 224x224 ViT-Base (85.8M params) on any custom class list:
 mvm --arch vit --labels "airplane,ship,truck" \
   --prompt "3-class vision classifier for aerial and maritime vehicles: airplane, ship, truck" \
   --out ./runs/my-vit
@@ -145,8 +145,8 @@ from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 base_id = "unsloth/Llama-3.2-1B-Instruct"
-tok = AutoTokenizer.from_pretrained(base_id)
-base = AutoModelForCausalLM.from_pretrained(base_id, device_map="auto")
+tok = AutoTokenizer.from_pretrained(base_id, trust_remote_code=False)
+base = AutoModelForCausalLM.from_pretrained(base_id, device_map="auto", trust_remote_code=False)
 model = PeftModel.from_pretrained(base, "./runs/lora-llama-1b")
 ```
 

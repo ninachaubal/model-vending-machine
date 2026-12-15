@@ -134,6 +134,11 @@ def _download_hf_checkpoint(spec: str) -> Path:
             repo_id = "/".join(parts[:2]) if len(parts) >= 2 else cleaned
 
     if explicit_file is not None:
+        if explicit_file.lower().endswith((".pt", ".pth", ".bin", ".pkl", ".pickle")):
+            raise ValueError(
+                f"Refusing to download pickle checkpoint {explicit_file!r} from Hugging Face Hub; "
+                "use a safetensors checkpoint directory containing config.json."
+            )
         try:
             local = hf_hub_download(
                 repo_id=repo_id, filename=explicit_file, revision=revision, local_files_only=True
@@ -179,11 +184,9 @@ def _download_hf_checkpoint(spec: str) -> Path:
         if _is_checkpoint_dir(nested):
             _CKPT_HF_ORIGIN[nested.resolve()] = (repo_id, revision)
             return nested
-    try:
-        local = hf_hub_download(repo_id=repo_id, filename="best.pt", revision=revision, local_files_only=True)
-    except Exception:
-        local = hf_hub_download(repo_id=repo_id, filename="best.pt", revision=revision, local_files_only=False)
-    return Path(local)
+    raise FileNotFoundError(
+        f"No safetensors checkpoint directory (config.json) found in Hugging Face repo {repo_id!r}."
+    )
 
 
 def resolve_checkpoint_path(
