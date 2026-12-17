@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -117,6 +118,22 @@ class ThetaBridge:
                 self.pipeline = WeightSpacePipeline.from_pretrained(
                     model_id,
                     local_files_only=False,
+                    trust_remote_code=False,
+                    use_amp=use_bf16,
+                    amp_dtype="bfloat16",
+                )
+            if self.pipeline.lape_resolver.store is None and not Path(model_id).is_dir():
+                # Work around upstream `wsl-theta` skipping `lape.safetensors` when `lape_index.json` is already cached.
+                from huggingface_hub import hf_hub_download
+
+                for lape_fn in ("preprocessing/lape_index.json", "preprocessing/lape.safetensors"):
+                    try:
+                        hf_hub_download(repo_id=model_id, filename=lape_fn, local_files_only=True)
+                    except Exception:
+                        hf_hub_download(repo_id=model_id, filename=lape_fn, local_files_only=False)
+                self.pipeline = WeightSpacePipeline.from_pretrained(
+                    model_id,
+                    local_files_only=True,
                     trust_remote_code=False,
                     use_amp=use_bf16,
                     amp_dtype="bfloat16",

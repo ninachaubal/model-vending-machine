@@ -7,4 +7,4 @@ os.environ.setdefault("USE_HUB_KERNELS", "0")
 # Enable ROCm AOTriton experimental SDPA automatically on AMD GPUs (no-op on CUDA/CPU).
 os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"

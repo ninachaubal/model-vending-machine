@@ -15,7 +15,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mvm",
         description=(
-            "Model Vending Machine (mvm v0.7): eval-steered & subspace-outpainted spec-to-weights "
+            "Model Vending Machine (mvm v0.7.1): eval-steered & subspace-outpainted spec-to-weights "
             "compiler for 1B-class Hugging Face AutoModels and universal PEFT AutoLoRAs."
         ),
     )
@@ -205,20 +205,23 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         const="auto",
         default=None,
-        help="Run validation + locked-test rubric evaluation (pass a rubric.json/yaml/spec.md path, or omit value to parse '## Eval' from --prompt-file).",
+        help=(
+            "Run rubric evaluation on --eval-split (default: 'val' so locked 'test' stays hidden during tuning; "
+            "pass a rubric.json/yaml/spec.md path, or omit value to parse '## Eval' from --prompt-file)."
+        ),
     )
     parser.add_argument(
         "--eval-dir",
         type=Path,
         default=None,
-        help="Evaluate an existing vended model or AutoLoRA directory against --eval (on 'val' or 'test') and exit.",
+        help="Evaluate an existing vended model or AutoLoRA directory against --eval (on 'val', 'test', or 'both') and exit.",
     )
     parser.add_argument(
         "--eval-split",
         type=str,
         default="val",
-        choices=["val", "test"],
-        help="Evaluation split for --eval-dir (default: 'val'; use 'test' for single final locked-test audit).",
+        choices=["val", "test", "both"],
+        help="Evaluation split for --eval and --eval-dir (default: 'val'; use 'test' once for final locked-test audit, or 'both').",
     )
     parser.add_argument(
         "--candidates",
@@ -284,12 +287,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.eval_dir is not None:
-        from .eval_harness import evaluate_vended_directory, parse_eval_rubric
+        from .eval_harness import (
+            evaluate_vended_directory,
+            evaluate_vended_directory_splits,
+            parse_eval_rubric,
+        )
 
         rub = parse_eval_rubric(args.eval_spec) if args.eval_spec not in (None, "auto") else None
-        rep = evaluate_vended_directory(
-            args.eval_dir, rubric=rub, split=args.eval_split, device=args.device
-        )
+        if args.eval_split == "both":
+            split_reps = evaluate_vended_directory_splits(
+                args.eval_dir, rubric=rub, splits=("val", "test"), device=args.device
+            )
+            rep: dict[str, object] = {"val": split_reps["val"], "locked_test": split_reps["test"]}
+        else:
+            rep = evaluate_vended_directory(
+                args.eval_dir, rubric=rub, split=args.eval_split, device=args.device
+            )
         print(json.dumps(rep, indent=2))
         return 0
 
@@ -333,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
         docs=args.docs,
         pure_flow=args.pure_flow,
         eval_spec=args.eval_spec,
+        eval_split=args.eval_split,
         candidates=args.candidates,
     )
     print(json.dumps(result["summary"], indent=2))

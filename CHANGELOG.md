@@ -4,6 +4,13 @@ Release history and full benchmark tables across `mvm` versions. Chronological l
 
 ---
 
+## `v0.7.1` — Coding-Agent `SKILL.md` Overhaul & `val`-Only Default Tuning Hygiene
+
+- **Coding-Agent Skill Rewrite (`skills/mvm/SKILL.md`):** Rewrote `SKILL.md` in plain, skimmable prose with preflight installation & hardware checks, a per-family starting depth/width baseline table (preventing `--arch auto` runs on 28-layer `Qwen3` or 26-layer `Gemma-3` from accidentally shrinking layers), explicit `---` / heading example-closing rules, native-width `--docs` usage, classifier (`ViT`, `ModernBERT`, `Whisper`) flags & `accuracy` gates, rubric defaults (`probe_pass_rate_min = 100.0`, `max_regression_pct = 4.0`, `(0, 1]` fraction gate parsing), and a bounded 3–4 run `val` iteration loop.
+- **Hidden Locked-`test` Split During Tuning (`src/mvm/cli.py`, `src/mvm/engine.py`, `src/mvm/theta_bridge.py`, `--eval-split {val,test,both}`):** `--eval` and `--candidates N` now evaluate only `split="val"` by default so iterative agent loops neither spend GPU time on nor see locked `test` scores until running the one-time final audit (`mvm --eval-dir <dir> --eval-split test`, or `--eval-split both`). Patch-version cache checks now compare `(major, minor)` so `0.7.x` updates reuse cached `mvm-theta3b` weights offline, and `ThetaBridge` automatically completes partial `weightspacelabs/theta-3B` Hub cache snapshots missing `preprocessing/lape.safetensors`.
+
+---
+
 ## `v0.7.0` — Eval-Steered Latent Flow, Subspace-Locked Orthogonal Outpainting (`--docs`), & Zero-Roster-Overlap Eval Engine
 
 - **Built-In `val`/`test`-Isolated Eval Engine & Zero-Roster-Overlap Benchmarks (`src/mvm/eval_harness.py`, `--eval`, `--eval-dir`, `--pure-flow`):** Added deterministic `val` (even-indexed) vs. locked `test` (odd-indexed) benchmark suites across `ARC-Easy`/`ARC-Challenge`/`PIQA`/`HellaSwag`, `MBPP-Sanitized` (`pass@1`), `GSM8K` (strict `####` + exact match + token conciseness), `40`-scenario active/abstention `Tool-JSON`, `60`-item `24`-rule `google/IFEval`, custom `## Eval` Markdown/JSON/YAML rubrics with unit probes, `--pure-flow` (`0`-gradient-step latent-flow ablation), and **zero-roster-overlap** classifier & real-WAV audio benchmarks (`timm/eurosat-rgb` for `ViT`, `mteb/banking77` for `ModernBERT`, and uncompressed `16kHz` RIFF WAV `ashraq/esc50` for `Whisper`).

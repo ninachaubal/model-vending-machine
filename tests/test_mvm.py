@@ -1536,4 +1536,21 @@ def test_best_of_n_candidate_search_preserves_existing_out_dir_files(
     assert (keep_dir / "HEAD").is_file()
     assert not any(p.name.startswith(".mvm_candidate_") for p in tmp_path.iterdir())
     assert res_bon["eval"]["best_candidate_index"] == 1
+    assert "locked_test" not in res_bon["eval"]
+    assert "passed_locked_test" not in res_bon["summary"]["eval"]
+
+    res_both = eng._vend_best_of_n_candidates(
+        n_cands=2,
+        rubric=EvalRubric(),
+        out_dir=tmp_path,
+        seed=42,
+        cfg_scale=2.0,
+        device="cpu",
+        verify=False,
+        eval_split="both",
+        prompt="test",
+    )
+    assert "locked_test" in res_both["eval"]
+    assert "passed_locked_test" in res_both["summary"]["eval"]
+
 

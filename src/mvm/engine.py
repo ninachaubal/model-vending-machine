@@ -182,7 +182,7 @@ def _download_hf_checkpoint(spec: str) -> Path:
         if revision is None and _is_checkpoint_dir(snap):
             cached_v = parse_semver_tuple(_read_ckpt_dir_version(snap))
             code_v = parse_semver_tuple(__version__)
-            if cached_v is not None and code_v is not None and cached_v < code_v:
+            if cached_v is not None and code_v is not None and cached_v[:2] < code_v[:2]:
                 try:
                     snap = Path(
                         snapshot_download(
@@ -354,8 +354,12 @@ def vend_model(
     pure_flow: bool = False,
     eval_spec: str | Path | dict[str, Any] | None = None,
     candidates: int = 1,
+    eval_split: str = "val",
 ) -> dict[str, Any]:
     out_dir = Path(out_dir)
+    norm_eval_split = str(eval_split or "val").strip().lower()
+    if norm_eval_split not in ("val", "test", "both"):
+        raise ValueError(f"Unsupported eval_split={eval_split!r}; expected 'val', 'test', or 'both'.")
     has_embedded_eval = bool(
         re.search(r"^#{2,}\s+Eval(?:uation|s| Rubric)?\b", prompt, flags=re.MULTILINE | re.IGNORECASE)
     )
@@ -405,6 +409,7 @@ def vend_model(
             optimize_for=optimize_for,
             docs=docs,
             pure_flow=pure_flow,
+            eval_split=norm_eval_split,
         )
 
     res = _vend_single_candidate(
@@ -439,35 +444,45 @@ def vend_model(
         rubric=meta_rubric,
     )
     if run_eval_requested and rubric is not None:
-        _progress_err("Evaluating vended checkpoint on split='val' and locked split='test' (single model load)...")
+        req_splits: tuple[str, ...] = (
+            ("val", "test") if norm_eval_split == "both" else (norm_eval_split,)
+        )
+        _progress_err(f"Evaluating vended checkpoint on split={req_splits!r}...")
         trunk_base = _lookup_trunk_baseline_dict(res)
         split_reps = evaluate_vended_directory_splits(
             out_dir,
             rubric=rubric,
-            splits=("val", "test"),
+            splits=req_splits,
             trunk_baseline=trunk_base,
             trunk_baseline_is_fast_val_profile=(trunk_base is not None),
             device=device,
         )
-        val_rep = split_reps["val"]
-        test_rep = split_reps["test"]
-        eval_payload = {"val": val_rep, "locked_test": test_rep}
+        eval_payload: dict[str, Any] = {}
+        summary_eval: dict[str, Any] = {}
+        if "val" in split_reps:
+            val_rep = split_reps["val"]
+            eval_payload["val"] = val_rep
+            summary_eval["passed_val"] = val_rep["passed"]
+            summary_eval["val_composite"] = val_rep["composite_score"]
+            summary_eval["val_metrics"] = val_rep["metrics"]
+            summary_eval["failed_gates"] = val_rep["failed_gates"]
+            summary_eval["trunk_regression_deltas"] = val_rep["trunk_regression_deltas"]
+            summary_eval["recommendations"] = val_rep["recommendations"]
+        if "test" in split_reps:
+            test_rep = split_reps["test"]
+            eval_payload["locked_test"] = test_rep
+            summary_eval["passed_locked_test"] = test_rep["passed"]
+            summary_eval["locked_test_composite"] = test_rep["composite_score"]
+            summary_eval["locked_test_metrics"] = test_rep["metrics"]
+            if "val" not in split_reps:
+                summary_eval["failed_gates"] = test_rep["failed_gates"]
+                summary_eval["recommendations"] = test_rep["recommendations"]
+        summary_eval["eval_report"] = str(out_dir / "eval_report.json")
         (out_dir / "eval_report.json").write_text(
             json.dumps(eval_payload, indent=2) + "\n", encoding="utf-8"
         )
         res["eval"] = eval_payload
-        res["summary"]["eval"] = {
-            "passed_val": val_rep["passed"],
-            "passed_locked_test": test_rep["passed"],
-            "val_composite": val_rep["composite_score"],
-            "locked_test_composite": test_rep["composite_score"],
-            "val_metrics": val_rep["metrics"],
-            "locked_test_metrics": test_rep["metrics"],
-            "failed_gates": val_rep["failed_gates"],
-            "trunk_regression_deltas": val_rep["trunk_regression_deltas"],
-            "recommendations": val_rep["recommendations"],
-            "eval_report": str(out_dir / "eval_report.json"),
-        }
+        res["summary"]["eval"] = summary_eval
     return res
 
 
@@ -524,9 +539,10 @@ def _vend_best_of_n_candidates(
     cfg_scale: float,
     device: str,
     verify: bool,
+    eval_split: str = "val",
     **common_kw: Any,
 ) -> dict[str, Any]:
-    """Sample `N` candidates, score strictly on `val`, dispense the Pareto winner, and run locked `test` once."""
+    """Sample `N` candidates, score strictly on `val`, dispense the Pareto winner, and optionally audit locked `test`."""
     t0 = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg_multipliers = (1.0, 1.25, 0.85, 1.40, 1.10, 0.75)
@@ -658,40 +674,44 @@ def _vend_best_of_n_candidates(
 
     t_base = _lookup_trunk_baseline_dict(win_res)
     val_win = cand_val_reports[best_idx]
-    test_win = evaluate_vended_directory(
-        out_dir,
-        rubric=rubric,
-        split="test",
-        trunk_baseline=t_base,
-        trunk_baseline_is_fast_val_profile=(t_base is not None),
-        device=device,
-    )
-    eval_payload = {
+    norm_eval_split = str(eval_split or "val").strip().lower()
+    run_locked_test = norm_eval_split in ("test", "both")
+    eval_payload: dict[str, Any] = {
         "best_candidate_index": best_idx,
         "num_candidates_evaluated": len(cand_records),
         "candidates_val_trace": cand_records,
         "val": val_win,
-        "locked_test": test_win,
         "search_seconds": round(time.time() - t0, 2),
     }
+    summary_eval: dict[str, Any] = {
+        "best_candidate_index": best_idx,
+        "num_candidates_evaluated": len(cand_records),
+        "passed_val": val_win["passed"],
+        "val_composite": val_win["composite_score"],
+        "val_metrics": val_win["metrics"],
+        "failed_gates": val_win["failed_gates"],
+        "trunk_regression_deltas": val_win["trunk_regression_deltas"],
+        "recommendations": val_win["recommendations"],
+    }
+    if run_locked_test:
+        test_win = evaluate_vended_directory(
+            out_dir,
+            rubric=rubric,
+            split="test",
+            trunk_baseline=t_base,
+            trunk_baseline_is_fast_val_profile=(t_base is not None),
+            device=device,
+        )
+        eval_payload["locked_test"] = test_win
+        summary_eval["passed_locked_test"] = test_win["passed"]
+        summary_eval["locked_test_composite"] = test_win["composite_score"]
+        summary_eval["locked_test_metrics"] = test_win["metrics"]
+    summary_eval["eval_report"] = str(out_dir / "eval_report.json")
     (out_dir / "eval_report.json").write_text(
         json.dumps(eval_payload, indent=2) + "\n", encoding="utf-8"
     )
     win_res["eval"] = eval_payload
-    win_res["summary"]["eval"] = {
-        "best_candidate_index": best_idx,
-        "num_candidates_evaluated": len(cand_records),
-        "passed_val": val_win["passed"],
-        "passed_locked_test": test_win["passed"],
-        "val_composite": val_win["composite_score"],
-        "locked_test_composite": test_win["composite_score"],
-        "val_metrics": val_win["metrics"],
-        "locked_test_metrics": test_win["metrics"],
-        "failed_gates": val_win["failed_gates"],
-        "trunk_regression_deltas": val_win["trunk_regression_deltas"],
-        "recommendations": val_win["recommendations"],
-        "eval_report": str(out_dir / "eval_report.json"),
-    }
+    win_res["summary"]["eval"] = summary_eval
     return win_res
 
 
