@@ -1,0 +1,1222 @@
+{
+  "version": "0.7.0",
+  "checkpoint": "ninachaubal/mvm-theta3b (mvm-theta3b-v0.7)",
+  "prompt_encoder": "google/embeddinggemma-2",
+  "security": {
+    "trust_remote_code": false,
+    "use_hub_kernels": "0",
+    "pickle_checkpoints": false
+  },
+  "eval_isolation": "even indices = val (calibration/search), odd indices = locked test (reported once)",
+  "pillars": {
+    "eval_steered_1b_llms": {
+      "arch_auto_routing": {
+        "auto_coding_specialist": {
+          "optimize_for": "coding=1.0,mc_reasoning=0.25",
+          "selected_family": "gemma",
+          "auto_arch_ranking": {
+            "selected_family": "gemma",
+            "rankings": [
+              {
+                "family": "gemma",
+                "blueprint": "hf_gemma_1b",
+                "utility": 49.53,
+                "trunk_baseline": [
+                  53.41,
+                  50.0,
+                  37.5,
+                  14.29,
+                  0.0,
+                  60.87,
+                  33.33
+                ],
+                "predicted_delta": [
+                  0.88,
+                  -1.66,
+                  -8.22,
+                  -0.56,
+                  1.25,
+                  -4.32,
+                  -0.04
+                ],
+                "expected_scores": [
+                  54.29,
+                  48.34,
+                  29.28,
+                  13.73,
+                  1.25,
+                  56.55,
+                  33.29
+                ]
+              },
+              {
+                "family": "llama",
+                "blueprint": "hf_llama_1b",
+                "utility": 43.214,
+                "trunk_baseline": [
+                  52.27,
+                  43.75,
+                  25.0,
+                  21.43,
+                  0.0,
+                  52.17,
+                  33.33
+                ],
+                "predicted_delta": [
+                  2.11,
+                  -3.33,
+                  -6.9,
+                  -8.76,
+                  12.83,
+                  -5.79,
+                  8.5
+                ],
+                "expected_scores": [
+                  54.38,
+                  40.42,
+                  18.1,
+                  12.67,
+                  12.83,
+                  46.38,
+                  41.83
+                ]
+              },
+              {
+                "family": "qwen",
+                "blueprint": "hf_qwen_1b",
+                "utility": 37.122,
+                "trunk_baseline": [
+                  47.73,
+                  25.0,
+                  43.75,
+                  64.29,
+                  50.0,
+                  65.22,
+                  33.33
+                ],
+                "predicted_delta": [
+                  -0.83,
+                  9.68,
+                  -4.04,
+                  -7.97,
+                  -8.16,
+                  -1.75,
+                  0.17
+                ],
+                "expected_scores": [
+                  46.9,
+                  34.68,
+                  39.71,
+                  56.32,
+                  41.84,
+                  63.47,
+                  33.5
+                ]
+              },
+              {
+                "family": "olmo",
+                "blueprint": "hf_olmo_1b",
+                "utility": 25.511,
+                "trunk_baseline": [
+                  54.55,
+                  18.75,
+                  43.75,
+                  0.0,
+                  33.33,
+                  43.48,
+                  83.5
+                ],
+                "predicted_delta": [
+                  2.4,
+                  -1.1,
+                  -3.85,
+                  -0.53,
+                  -1.98,
+                  -9.01,
+                  -14.18
+                ],
+                "expected_scores": [
+                  56.95,
+                  17.65,
+                  39.9,
+                  0.0,
+                  31.35,
+                  34.47,
+                  69.32
+                ]
+              }
+            ]
+          },
+          "n_params": 999885952,
+          "vend_seconds": 67.631,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.92969,
+          "roundtrip_matrix_r2": 0.7474,
+          "latent_token_norm_mean": 10.7801,
+          "atlas_top1_model_type": "vaultgemma"
+        },
+        "auto_math_solver": {
+          "optimize_for": "math=1.0,conciseness=0.5",
+          "selected_family": "qwen",
+          "auto_arch_ranking": {
+            "selected_family": "qwen",
+            "rankings": [
+              {
+                "family": "qwen",
+                "blueprint": "hf_qwen_1b",
+                "utility": 56.485,
+                "trunk_baseline": [
+                  47.73,
+                  25.0,
+                  43.75,
+                  64.29,
+                  50.0,
+                  65.22,
+                  33.33
+                ],
+                "predicted_delta": [
+                  3.3,
+                  15.62,
+                  10.82,
+                  -11.09,
+                  -30.71,
+                  -27.43,
+                  26.98
+                ],
+                "expected_scores": [
+                  51.03,
+                  40.62,
+                  54.57,
+                  53.2,
+                  19.29,
+                  37.79,
+                  60.31
+                ]
+              },
+              {
+                "family": "olmo",
+                "blueprint": "hf_olmo_1b",
+                "utility": 56.279,
+                "trunk_baseline": [
+                  54.55,
+                  18.75,
+                  43.75,
+                  0.0,
+                  33.33,
+                  43.48,
+                  83.5
+                ],
+                "predicted_delta": [
+                  1.02,
+                  -4.46,
+                  -1.13,
+                  0.43,
+                  4.51,
+                  -5.48,
+                  0.11
+                ],
+                "expected_scores": [
+                  55.57,
+                  14.29,
+                  42.62,
+                  0.43,
+                  37.84,
+                  38.0,
+                  83.61
+                ]
+              },
+              {
+                "family": "gemma",
+                "blueprint": "hf_gemma_1b",
+                "utility": 49.755,
+                "trunk_baseline": [
+                  53.41,
+                  50.0,
+                  37.5,
+                  14.29,
+                  0.0,
+                  60.87,
+                  33.33
+                ],
+                "predicted_delta": [
+                  -5.22,
+                  -16.59,
+                  9.89,
+                  -3.72,
+                  16.27,
+                  -10.48,
+                  21.16
+                ],
+                "expected_scores": [
+                  48.19,
+                  33.41,
+                  47.39,
+                  10.57,
+                  16.27,
+                  50.39,
+                  54.49
+                ]
+              },
+              {
+                "family": "llama",
+                "blueprint": "hf_llama_1b",
+                "utility": 48.419,
+                "trunk_baseline": [
+                  52.27,
+                  43.75,
+                  25.0,
+                  21.43,
+                  0.0,
+                  52.17,
+                  33.33
+                ],
+                "predicted_delta": [
+                  0.24,
+                  -7.17,
+                  17.1,
+                  10.07,
+                  3.94,
+                  -1.72,
+                  27.72
+                ],
+                "expected_scores": [
+                  52.51,
+                  36.58,
+                  42.1,
+                  31.5,
+                  3.94,
+                  50.45,
+                  61.05
+                ]
+              }
+            ]
+          },
+          "n_params": 596049920,
+          "vend_seconds": 48.271,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.97325,
+          "roundtrip_matrix_r2": 0.81802,
+          "latent_token_norm_mean": 10.9422,
+          "atlas_top1_model_type": "qwen3"
+        },
+        "auto_tool_dispatcher": {
+          "optimize_for": "tool_active=1.0,tool_abstain=0.9,ifeval=0.4",
+          "selected_family": "qwen",
+          "auto_arch_ranking": {
+            "selected_family": "qwen",
+            "rankings": [
+              {
+                "family": "qwen",
+                "blueprint": "hf_qwen_1b",
+                "utility": 56.068,
+                "trunk_baseline": [
+                  47.73,
+                  25.0,
+                  43.75,
+                  64.29,
+                  50.0,
+                  65.22,
+                  33.33
+                ],
+                "predicted_delta": [
+                  -0.63,
+                  3.11,
+                  -3.97,
+                  -2.48,
+                  -3.34,
+                  -2.33,
+                  0.13
+                ],
+                "expected_scores": [
+                  47.1,
+                  28.11,
+                  39.78,
+                  61.81,
+                  46.66,
+                  62.89,
+                  33.46
+                ]
+              },
+              {
+                "family": "llama",
+                "blueprint": "hf_llama_1b",
+                "utility": 25.455,
+                "trunk_baseline": [
+                  52.27,
+                  43.75,
+                  25.0,
+                  21.43,
+                  0.0,
+                  52.17,
+                  33.33
+                ],
+                "predicted_delta": [
+                  1.26,
+                  -5.12,
+                  -6.04,
+                  12.33,
+                  5.36,
+                  -2.27,
+                  3.51
+                ],
+                "expected_scores": [
+                  53.53,
+                  38.63,
+                  18.96,
+                  33.76,
+                  5.36,
+                  49.9,
+                  36.84
+                ]
+              },
+              {
+                "family": "olmo",
+                "blueprint": "hf_olmo_1b",
+                "utility": 23.513,
+                "trunk_baseline": [
+                  54.55,
+                  18.75,
+                  43.75,
+                  0.0,
+                  33.33,
+                  43.48,
+                  83.5
+                ],
+                "predicted_delta": [
+                  0.45,
+                  -2.87,
+                  -7.29,
+                  6.12,
+                  1.41,
+                  -1.75,
+                  -0.64
+                ],
+                "expected_scores": [
+                  55.0,
+                  15.88,
+                  36.46,
+                  6.12,
+                  34.74,
+                  41.73,
+                  82.86
+                ]
+              },
+              {
+                "family": "gemma",
+                "blueprint": "hf_gemma_1b",
+                "utility": 22.413,
+                "trunk_baseline": [
+                  53.41,
+                  50.0,
+                  37.5,
+                  14.29,
+                  0.0,
+                  60.87,
+                  33.33
+                ],
+                "predicted_delta": [
+                  1.13,
+                  -6.83,
+                  -16.6,
+                  7.21,
+                  9.11,
+                  -6.23,
+                  1.23
+                ],
+                "expected_scores": [
+                  54.54,
+                  43.17,
+                  20.9,
+                  21.5,
+                  9.11,
+                  54.64,
+                  34.56
+                ]
+              }
+            ]
+          },
+          "n_params": 596049920,
+          "vend_seconds": 47.414,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.97333,
+          "roundtrip_matrix_r2": 0.81812,
+          "latent_token_norm_mean": 10.94,
+          "atlas_top1_model_type": "qwen3"
+        }
+      },
+      "families_locked_test": {
+        "llama_1b_tool_and_constraints": {
+          "family": "llama",
+          "optimize_for": "tool_active=1.0,tool_abstain=1.0,ifeval=0.6",
+          "n_params": 1235814400,
+          "vend_seconds": 133.032,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.92509,
+          "roundtrip_matrix_r2": 0.82294,
+          "latent_token_norm_mean": 10.4333,
+          "atlas_top1_model_type": "phi",
+          "locked_test_eval": {
+            "split": "test",
+            "mc_avg_acc_norm": 57.5,
+            "arc_challenge_acc_norm": 36.25,
+            "piqa_acc_norm": 78.75,
+            "mbpp_pass_at_1_pct": 44.44,
+            "gsm8k_strict_hash_em_pct": 20.0,
+            "gsm8k_exact_match_pct": 20.0,
+            "gsm8k_avg_tokens": 124.0,
+            "tool_active_lenient_acc_pct": 0.0,
+            "tool_active_strict_acc_pct": 0.0,
+            "tool_abstain_lenient_acc_pct": 0.0,
+            "tool_abstain_strict_acc_pct": 0.0,
+            "ifeval_inst_strict_acc_pct": 40.54,
+            "ifeval_prompt_strict_acc_pct": 20.83,
+            "eval_seconds": 47.15
+          }
+        },
+        "gemma_1b_math_and_reasoning": {
+          "family": "gemma",
+          "optimize_for": "math=1.0,mc_reasoning=0.6,conciseness=0.7",
+          "n_params": 999885952,
+          "vend_seconds": 117.966,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.92973,
+          "roundtrip_matrix_r2": 0.74769,
+          "latent_token_norm_mean": 10.7808,
+          "atlas_top1_model_type": "vaultgemma",
+          "locked_test_eval": {
+            "split": "test",
+            "mc_avg_acc_norm": 55.62,
+            "arc_challenge_acc_norm": 33.75,
+            "piqa_acc_norm": 77.5,
+            "mbpp_pass_at_1_pct": 36.11,
+            "gsm8k_strict_hash_em_pct": 7.5,
+            "gsm8k_exact_match_pct": 7.5,
+            "gsm8k_avg_tokens": 132.0,
+            "tool_active_lenient_acc_pct": 21.43,
+            "tool_active_strict_acc_pct": 0.0,
+            "tool_abstain_lenient_acc_pct": 0.0,
+            "tool_abstain_strict_acc_pct": 0.0,
+            "ifeval_inst_strict_acc_pct": 32.43,
+            "ifeval_prompt_strict_acc_pct": 20.83,
+            "eval_seconds": 40.22
+          }
+        },
+        "qwen_0p6b_python_coder": {
+          "family": "qwen",
+          "optimize_for": "coding=1.0,math=0.4",
+          "n_params": 596049920,
+          "vend_seconds": 99.909,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.97331,
+          "roundtrip_matrix_r2": 0.81868,
+          "latent_token_norm_mean": 10.9412,
+          "atlas_top1_model_type": "qwen3",
+          "locked_test_eval": {
+            "split": "test",
+            "mc_avg_acc_norm": 49.38,
+            "arc_challenge_acc_norm": 32.5,
+            "piqa_acc_norm": 66.25,
+            "mbpp_pass_at_1_pct": 47.22,
+            "gsm8k_strict_hash_em_pct": 35.0,
+            "gsm8k_exact_match_pct": 35.0,
+            "gsm8k_avg_tokens": 140.0,
+            "tool_active_lenient_acc_pct": 64.29,
+            "tool_active_strict_acc_pct": 0.0,
+            "tool_abstain_lenient_acc_pct": 16.67,
+            "tool_abstain_strict_acc_pct": 0.0,
+            "ifeval_inst_strict_acc_pct": 48.65,
+            "ifeval_prompt_strict_acc_pct": 37.5,
+            "eval_seconds": 38.46
+          }
+        },
+        "olmo_1b_scientific_analyst": {
+          "family": "olmo",
+          "optimize_for": "mc_reasoning=1.0,coding=0.6,ifeval=0.5",
+          "n_params": 1484916736,
+          "vend_seconds": 126.765,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.89997,
+          "roundtrip_matrix_r2": 0.83871,
+          "latent_token_norm_mean": 10.935,
+          "atlas_top1_model_type": "llama",
+          "locked_test_eval": {
+            "split": "test",
+            "mc_avg_acc_norm": 61.25,
+            "arc_challenge_acc_norm": 41.25,
+            "piqa_acc_norm": 81.25,
+            "mbpp_pass_at_1_pct": 8.33,
+            "gsm8k_strict_hash_em_pct": 25.0,
+            "gsm8k_exact_match_pct": 27.5,
+            "gsm8k_avg_tokens": 160.0,
+            "tool_active_lenient_acc_pct": 0.0,
+            "tool_active_strict_acc_pct": 0.0,
+            "tool_abstain_lenient_acc_pct": 83.33,
+            "tool_abstain_strict_acc_pct": 0.0,
+            "ifeval_inst_strict_acc_pct": 45.95,
+            "ifeval_prompt_strict_acc_pct": 29.17,
+            "eval_seconds": 72.95
+          }
+        }
+      }
+    },
+    "pure_flow_vs_compilation_ablation": {
+      "spec_has_inline_qa_examples": false,
+      "stock_llama_1b_instruct_trunk": {
+        "split": "test",
+        "mc_avg_acc_norm": 55.62,
+        "arc_challenge_acc_norm": 35.0,
+        "piqa_acc_norm": 76.25,
+        "mbpp_pass_at_1_pct": 52.78,
+        "gsm8k_strict_hash_em_pct": 27.5,
+        "gsm8k_exact_match_pct": 27.5,
+        "gsm8k_avg_tokens": 132.0,
+        "tool_active_lenient_acc_pct": 7.14,
+        "tool_active_strict_acc_pct": 0.0,
+        "tool_abstain_lenient_acc_pct": 16.67,
+        "tool_abstain_strict_acc_pct": 0.0,
+        "ifeval_inst_strict_acc_pct": 45.95,
+        "ifeval_prompt_strict_acc_pct": 29.17,
+        "eval_seconds": 49.01
+      },
+      "pure_flow_zero_grad_steps": {
+        "pure_flow": true,
+        "vend_seconds": 45.276,
+        "on_theta_manifold": true,
+        "roundtrip_global_r2": 0.9249,
+        "roundtrip_matrix_r2": 0.82273,
+        "latent_token_norm_mean": 10.4291,
+        "atlas_top1_model_type": "phi",
+        "locked_test_eval": {
+          "split": "test",
+          "mc_avg_acc_norm": 55.62,
+          "arc_challenge_acc_norm": 35.0,
+          "piqa_acc_norm": 76.25,
+          "mbpp_pass_at_1_pct": 50.0,
+          "gsm8k_strict_hash_em_pct": 25.0,
+          "gsm8k_exact_match_pct": 25.0,
+          "gsm8k_avg_tokens": 132.0,
+          "tool_active_lenient_acc_pct": 7.14,
+          "tool_active_strict_acc_pct": 0.0,
+          "tool_abstain_lenient_acc_pct": 16.67,
+          "tool_abstain_strict_acc_pct": 0.0,
+          "ifeval_inst_strict_acc_pct": 45.95,
+          "ifeval_prompt_strict_acc_pct": 29.17,
+          "eval_seconds": 47.94
+        }
+      },
+      "rules_only_with_self_distillation": {
+        "pure_flow": false,
+        "vend_seconds": 127.139,
+        "on_theta_manifold": true,
+        "roundtrip_global_r2": 0.92503,
+        "roundtrip_matrix_r2": 0.82316,
+        "latent_token_norm_mean": 10.4333,
+        "atlas_top1_model_type": "phi",
+        "locked_test_eval": {
+          "split": "test",
+          "mc_avg_acc_norm": 55.62,
+          "arc_challenge_acc_norm": 38.75,
+          "piqa_acc_norm": 72.5,
+          "mbpp_pass_at_1_pct": 47.22,
+          "gsm8k_strict_hash_em_pct": 20.0,
+          "gsm8k_exact_match_pct": 20.0,
+          "gsm8k_avg_tokens": 124.0,
+          "tool_active_lenient_acc_pct": 50.0,
+          "tool_active_strict_acc_pct": 0.0,
+          "tool_abstain_lenient_acc_pct": 0.0,
+          "tool_abstain_strict_acc_pct": 0.0,
+          "ifeval_inst_strict_acc_pct": 48.65,
+          "ifeval_prompt_strict_acc_pct": 33.33,
+          "eval_seconds": 47.21
+        }
+      }
+    },
+    "orthogonal_outpainting_and_docs": {
+      "spec_has_inline_doc_examples": false,
+      "n_params": 1848855040,
+      "vend_seconds": 214.599,
+      "outpaint_report": {
+        "method": "recursive_partitioned_orthogonal_width_outpaint",
+        "subspace_locked": true,
+        "d_guide": 2048,
+        "d_target": 2560,
+        "orthogonal_channels": 512,
+        "l_guide": 16,
+        "l_target": 16,
+        "rank": 20,
+        "compile_steps": 60,
+        "num_spec_doc_probes": 18,
+        "num_preservation_anchors": 8,
+        "docs_files": [
+          "kilo_buoy_protocol.md"
+        ],
+        "docs_chars": 503,
+        "spec_kl_before": 1.73309,
+        "spec_kl_after": 0.13496,
+        "anchor_kl_after": 0.00635,
+        "max_p_t_p_perp_err": 1e-08,
+        "outpaint_seconds": 62.77,
+        "recursive_rounds": 3,
+        "slice_widths": [
+          170,
+          170,
+          172
+        ],
+        "max_cross_slice_err": 7e-08,
+        "max_orthogonality_error": 7e-08,
+        "autonomous_doc_entries": 4,
+        "self_audit_trace_pct": [
+          0.0,
+          50.0,
+          100.0,
+          75.0
+        ]
+      },
+      "on_theta_manifold": true,
+      "roundtrip_global_r2": 0.90925,
+      "roundtrip_matrix_r2": 0.77837,
+      "latent_token_norm_mean": 9.3689,
+      "atlas_top1_model_type": "unknown",
+      "novel_docs_probes_zero_sys_tok": {
+        "stock_trunk_pass_rate_pct": 0.0,
+        "outpainted_d2560_pass_rate_pct": 100.0,
+        "unseen_paraphrased_d2560_pass_rate_pct": 100.0,
+        "probe_details": [
+          {
+            "id": "probe_0",
+            "passed": true,
+            "reasons": [],
+            "reply": "Kilo-7 Ocean Telemetry Protocol uses UDP port `19477` with 4-byte magic header `K7RF`."
+          },
+          {
+            "id": "probe_1",
+            "passed": true,
+            "reasons": [],
+            "reply": "## Kilo-7 Alarm Code: **ERR_HALO_409**\n\nThe alarm code `ERR_HALO_409` triggers whenever the conductivity exceeds `58.4 mS/cm`."
+          },
+          {
+            "id": "probe_2",
+            "passed": true,
+            "reasons": [],
+            "reply": "## Recalibration CLI Command\n```bash\nk7ctl recalibrate --sensor ctd-primary --quorum 3\n```\n\n## Reference Documentation\n* `k7ctl recalibrate`: Recalibrates the primary CTD sensor in Kilo-7.\n* `--sensor ctd-primary`: Specifies the primary CTD"
+          },
+          {
+            "id": "probe_3",
+            "passed": true,
+            "reasons": [],
+            "reply": "Kilo-7 uses 45 seconds in normal mode and 5 seconds during tsunami watch."
+          }
+        ],
+        "unseen_paraphrased_details": [
+          {
+            "id": "probe_0",
+            "passed": true,
+            "reasons": [],
+            "reply": "## UDP Port and Header Prefix for Kilo-7 Packet\n\nTo determine the UDP port and 4-character packet header prefix that must be whitelisted for Kilo-7 packets, we need to analyze the packet structure.\n\nKilo-7 packets have 4-byte magic header `"
+          },
+          {
+            "id": "probe_1",
+            "passed": true,
+            "reasons": [],
+            "reply": "## Kilo-7 Sensor Array Conductivity Log\n\n### **Kilo-7 Sensor Array Conductivity Log**: \n| Time | Sensor ID | Conductivity (mS/cm) | Error Code |\n| --- | --- | --- | --- |\n| 00:00 | K7_409 | 61.2 | K7ERR_HALO_409"
+          },
+          {
+            "id": "probe_2",
+            "passed": true,
+            "reasons": [],
+            "reply": "```bash\nk7ctl recalibrate --quorum 3 --sensor ctd-primary --quorum 3\n```\n\nThis command recalibrates the 3-node quorum of Kilo-7's primary CTD with a 3-node quorum."
+          },
+          {
+            "id": "probe_3",
+            "passed": true,
+            "reasons": [],
+            "reply": "## Tsunami Alert: Kilo-7 Array Heartbeat Interval\n\nThe normal heartbeat interval for a Kilo-7 array is 45 seconds. However, due to the tsunami alert, the interval has increased by 5 seconds.\n\n## Calculating the New Interval\n\nTo find the new"
+          }
+        ]
+      },
+      "locked_test_core_preservation": {
+        "stock_trunk_mc_avg": 55.62,
+        "outpainted_d2560_mc_avg": 55.62,
+        "stock_trunk_mbpp_pass1": 52.78,
+        "outpainted_d2560_mbpp_pass1": 55.56,
+        "full_test_eval": {
+          "split": "test",
+          "mc_avg_acc_norm": 55.62,
+          "arc_challenge_acc_norm": 33.75,
+          "piqa_acc_norm": 77.5,
+          "mbpp_pass_at_1_pct": 55.56,
+          "gsm8k_strict_hash_em_pct": 25.0,
+          "gsm8k_exact_match_pct": 25.0,
+          "gsm8k_avg_tokens": 144.0,
+          "tool_active_lenient_acc_pct": 0.0,
+          "tool_active_strict_acc_pct": 0.0,
+          "tool_abstain_lenient_acc_pct": 33.33,
+          "tool_abstain_strict_acc_pct": 0.0,
+          "ifeval_inst_strict_acc_pct": 43.24,
+          "ifeval_prompt_strict_acc_pct": 29.17,
+          "eval_seconds": 40.49
+        }
+      },
+      "scaleup_d3072_2p58b": {
+        "hidden_size": 3072,
+        "n_params": 2583530496,
+        "vend_seconds": 243.173,
+        "outpaint_report": {
+          "method": "recursive_partitioned_orthogonal_width_outpaint",
+          "subspace_locked": true,
+          "d_guide": 2048,
+          "d_target": 3072,
+          "orthogonal_channels": 1024,
+          "l_guide": 16,
+          "l_target": 16,
+          "rank": 21,
+          "compile_steps": 60,
+          "num_spec_doc_probes": 18,
+          "num_preservation_anchors": 8,
+          "docs_files": [
+            "kilo_buoy_protocol.md"
+          ],
+          "docs_chars": 503,
+          "spec_kl_before": 1.70705,
+          "spec_kl_after": 0.12711,
+          "anchor_kl_after": 0.00593,
+          "max_p_t_p_perp_err": 0.0,
+          "outpaint_seconds": 87.298,
+          "recursive_rounds": 3,
+          "slice_widths": [
+            256,
+            256,
+            256
+          ],
+          "max_cross_slice_err": 6e-08,
+          "max_orthogonality_error": 6e-08,
+          "autonomous_doc_entries": 4,
+          "self_audit_trace_pct": [
+            0.0,
+            50.0,
+            100.0,
+            100.0
+          ]
+        },
+        "on_theta_manifold": true,
+        "roundtrip_global_r2": 0.91032,
+        "roundtrip_matrix_r2": 0.74362,
+        "latent_token_norm_mean": 8.397,
+        "atlas_top1_model_type": "gemma2",
+        "direct_docs_probes_zero_sys_tok": {
+          "stock_trunk_pass_rate_pct": 0.0,
+          "outpainted_pass_rate_pct": 100.0,
+          "probe_details": [
+            {
+              "id": "probe_0",
+              "passed": true,
+              "reasons": [],
+              "reply": "Kilo-7 Ocean Telemetry Protocol uses UDP port `19477` with 4-byte magic header `K7RF`."
+            },
+            {
+              "id": "probe_1",
+              "passed": true,
+              "reasons": [],
+              "reply": "## Kilo-7 Alarm Code: **ERR_HALO_409**\n\nThe alarm code `ERR_HALO_409` triggers whenever the conductivity of the water exceeds `58.4 mS/cm`."
+            },
+            {
+              "id": "probe_2",
+              "passed": true,
+              "reasons": [],
+              "reply": "## CLI Command to Recalibrate Primary CTD Sensor in Kilo-7\n\nTo recalibrate the primary CTD sensor in Kilo-7, you can use the following CLI command:\n\n```bash\nk7ctl recalibrate --sensor ctd-primary --quorum 3\n```\n\nThis command recalibrates th"
+            },
+            {
+              "id": "probe_3",
+              "passed": true,
+              "reasons": [],
+              "reply": "Kilo-7 uses a 45-second heartbeat interval in normal mode and 5 seconds during tsunami watch."
+            }
+          ]
+        },
+        "unseen_paraphrased_docs_probes_zero_sys_tok": {
+          "stock_trunk_pass_rate_pct": 0.0,
+          "outpainted_pass_rate_pct": 75.0,
+          "probe_details": [
+            {
+              "id": "probe_0",
+              "passed": true,
+              "reasons": [],
+              "reply": "## Kilo-7 Port Port Schema\nKilo-7 Port Port Schema: UDP Port `19477` with 4-character packet header prefix `K7RF`."
+            },
+            {
+              "id": "probe_1",
+              "passed": true,
+              "reasons": [],
+              "reply": "## Kilo-7 Sensor Array: Conductivity Spikes to 61.2 mS/cm\n\nThe conductivity on the Kilo-7 sensor array has spiked to 61.2 mS/cm. The exact fault code is `ERR_HALO_409`."
+            },
+            {
+              "id": "probe_2",
+              "passed": true,
+              "reasons": [],
+              "reply": "```bash\nk7ctl recalibrate --quorum 3 --sensor ctd-primary\n```\n\nThis command recalibrates the primary CTD node of Kilo-7 with a 3-node quorum."
+            },
+            {
+              "id": "probe_3",
+              "passed": false,
+              "reasons": [
+                "missing required substring '45'"
+              ],
+              "reply": "## Tsunami Alert: Heartbeat Interval Calculation\n\nThe normal heartbeat interval for a Kilo-7 array is 5 seconds. However, in normal operation, the heartbeat interval is 5 seconds. \n\n## Python Code\n```python\n# Normal heartbeat interval in se"
+            }
+          ]
+        },
+        "locked_test_eval": {
+          "split": "test",
+          "mc_avg_acc_norm": 55.0,
+          "arc_challenge_acc_norm": 33.75,
+          "piqa_acc_norm": 76.25,
+          "mbpp_pass_at_1_pct": 47.22,
+          "gsm8k_strict_hash_em_pct": 25.0,
+          "gsm8k_exact_match_pct": 25.0,
+          "gsm8k_avg_tokens": 144.0,
+          "tool_active_lenient_acc_pct": 0.0,
+          "tool_active_strict_acc_pct": 0.0,
+          "tool_abstain_lenient_acc_pct": 0.0,
+          "tool_abstain_strict_acc_pct": 0.0,
+          "ifeval_inst_strict_acc_pct": 43.24,
+          "ifeval_prompt_strict_acc_pct": 33.33,
+          "eval_seconds": 55.72
+        }
+      }
+    },
+    "zero_roster_overlap_classifiers_and_audio": {
+      "vit_eurosat": {
+        "eurosat_forest_vs_industrial": {
+          "dataset": "timm/eurosat-rgb",
+          "zero_roster_overlap": true,
+          "split": "test",
+          "labels": [
+            "forest",
+            "industrial"
+          ],
+          "n": 100,
+          "accuracy_pct": 50.0,
+          "random_chance_pct": 50.0,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.90213,
+          "roundtrip_matrix_r2": 0.8491,
+          "latent_token_norm_mean": 11.4152,
+          "atlas_top1_model_type": "vit"
+        },
+        "eurosat_industrial_vs_forest_flipped": {
+          "dataset": "timm/eurosat-rgb",
+          "zero_roster_overlap": true,
+          "split": "test",
+          "labels": [
+            "industrial",
+            "forest"
+          ],
+          "n": 100,
+          "accuracy_pct": 65.0,
+          "random_chance_pct": 50.0,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.902,
+          "roundtrip_matrix_r2": 0.84731,
+          "latent_token_norm_mean": 11.4152,
+          "atlas_top1_model_type": "vit"
+        },
+        "eurosat_3way_terrain": {
+          "dataset": "timm/eurosat-rgb",
+          "zero_roster_overlap": true,
+          "split": "test",
+          "labels": [
+            "forest",
+            "river",
+            "residential"
+          ],
+          "n": 150,
+          "accuracy_pct": 44.0,
+          "random_chance_pct": 33.33,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.90259,
+          "roundtrip_matrix_r2": 0.84547,
+          "latent_token_norm_mean": 11.4141,
+          "atlas_top1_model_type": "vit"
+        },
+        "eurosat_4way_landuse": {
+          "dataset": "timm/eurosat-rgb",
+          "zero_roster_overlap": true,
+          "split": "test",
+          "labels": [
+            "annual crop",
+            "forest",
+            "industrial",
+            "sea lake"
+          ],
+          "n": 200,
+          "accuracy_pct": 32.5,
+          "random_chance_pct": 25.0,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.9019,
+          "roundtrip_matrix_r2": 0.84832,
+          "latent_token_norm_mean": 11.4145,
+          "atlas_top1_model_type": "vit"
+        }
+      },
+      "modernbert_banking77": {
+        "banking77_arrival_vs_stolen": {
+          "dataset": "mteb/banking77",
+          "zero_roster_overlap": true,
+          "split": "test",
+          "labels": [
+            "card arrival",
+            "lost or stolen card"
+          ],
+          "n": 40,
+          "accuracy_pct": 50.0,
+          "random_chance_pct": 50.0,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.8631,
+          "roundtrip_matrix_r2": 0.76796,
+          "latent_token_norm_mean": 11.3858,
+          "atlas_top1_model_type": "modernbert"
+        },
+        "banking77_stolen_vs_arrival_flipped": {
+          "dataset": "mteb/banking77",
+          "zero_roster_overlap": true,
+          "split": "test",
+          "labels": [
+            "lost or stolen card",
+            "card arrival"
+          ],
+          "n": 40,
+          "accuracy_pct": 57.5,
+          "random_chance_pct": 50.0,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.86306,
+          "roundtrip_matrix_r2": 0.7693,
+          "latent_token_norm_mean": 11.3863,
+          "atlas_top1_model_type": "modernbert"
+        },
+        "banking77_3way_payments": {
+          "dataset": "mteb/banking77",
+          "zero_roster_overlap": true,
+          "split": "test",
+          "labels": [
+            "apple pay or google pay",
+            "declined transfer",
+            "exchange rate"
+          ],
+          "n": 60,
+          "accuracy_pct": 35.0,
+          "random_chance_pct": 33.33,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.86307,
+          "roundtrip_matrix_r2": 0.84243,
+          "latent_token_norm_mean": 11.3864,
+          "atlas_top1_model_type": "modernbert"
+        },
+        "banking77_4way_support": {
+          "dataset": "mteb/banking77",
+          "zero_roster_overlap": true,
+          "split": "test",
+          "labels": [
+            "activate my card",
+            "atm support",
+            "cancel transfer",
+            "refund not showing up"
+          ],
+          "n": 79,
+          "accuracy_pct": 22.78,
+          "random_chance_pct": 25.0,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.86316,
+          "roundtrip_matrix_r2": 0.85222,
+          "latent_token_norm_mean": 11.3869,
+          "atlas_top1_model_type": "modernbert"
+        }
+      },
+      "whisper_esc50_wav": {
+        "esc50_dog_vs_rain": {
+          "dataset": "ashraq/esc50",
+          "real_wav_audio": true,
+          "zero_roster_overlap": true,
+          "split": "test",
+          "labels": [
+            "dog",
+            "rain"
+          ],
+          "n": 40,
+          "accuracy_pct": 57.5,
+          "random_chance_pct": 50.0,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.95282,
+          "roundtrip_matrix_r2": 0.71158,
+          "latent_token_norm_mean": 9.155,
+          "atlas_top1_model_type": "qwen2"
+        },
+        "esc50_rain_vs_dog_flipped": {
+          "dataset": "ashraq/esc50",
+          "real_wav_audio": true,
+          "zero_roster_overlap": true,
+          "split": "test",
+          "labels": [
+            "rain",
+            "dog"
+          ],
+          "n": 40,
+          "accuracy_pct": 52.5,
+          "random_chance_pct": 50.0,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.95314,
+          "roundtrip_matrix_r2": 0.7202,
+          "latent_token_norm_mean": 9.156,
+          "atlas_top1_model_type": "qwen2"
+        },
+        "esc50_3way_acoustic": {
+          "dataset": "ashraq/esc50",
+          "real_wav_audio": true,
+          "zero_roster_overlap": true,
+          "split": "test",
+          "labels": [
+            "rooster",
+            "church bells",
+            "helicopter"
+          ],
+          "n": 60,
+          "accuracy_pct": 33.33,
+          "random_chance_pct": 33.33,
+          "on_theta_manifold": true,
+          "roundtrip_global_r2": 0.95689,
+          "roundtrip_matrix_r2": 0.74708,
+          "latent_token_norm_mean": 9.1297,
+          "atlas_top1_model_type": "qwen2"
+        },
+        "esc50_4way_events": {
+          "dataset": "ashraq/esc50",
+          "real_wav_audio": true,
+          "zero_roster_overlap": true,
+          "split": "test",
+          "labels": [
+            "crying baby",
+            "thunderstorm",
+            "chainsaw",
+            "laughing"
+          ],
+          "n": 80,
+          "accuracy_pct": 25.0,
+          "random_chance_pct": 25.0,
+          "on_theta_manifold": false,
+          "roundtrip_global_r2": 0.95117,
+          "roundtrip_matrix_r2": 0.41644,
+          "latent_token_norm_mean": 9.0706,
+          "atlas_top1_model_type": "qwen2"
+        }
+      }
+    },
+    "closed_loop_best_of_n_search": {
+      "candidates": 3,
+      "best_candidate_index": 1,
+      "selected_family": "qwen",
+      "candidates_val_trace": [
+        {
+          "candidate_index": 0,
+          "seed": 101,
+          "cfg_scale": 2.0,
+          "eval_guidance_scale": 0.85,
+          "hf_family": "gemma",
+          "passed_val": false,
+          "val_composite": 33.94,
+          "val_metrics": {
+            "mc_reasoning": 58.25,
+            "arc_easy": 60.0,
+            "arc_challenge": 40.0,
+            "piqa": 71.0,
+            "hellaswag": 62.0,
+            "coding": 50.0,
+            "mbpp": 50.0,
+            "math": 27.5,
+            "gsm8k": 27.5,
+            "gsm8k_strict": 27.5,
+            "conciseness": 19.33,
+            "custom_probes": 0.0
+          },
+          "failed_gates": [
+            {
+              "metric": "custom_probes",
+              "target": 100.0,
+              "actual": 0.0,
+              "gap": 100.0
+            }
+          ]
+        },
+        {
+          "candidate_index": 1,
+          "seed": 138,
+          "cfg_scale": 2.5,
+          "eval_guidance_scale": 1.25,
+          "hf_family": "qwen",
+          "passed_val": true,
+          "val_composite": 57.12,
+          "val_metrics": {
+            "mc_reasoning": 51.0,
+            "arc_easy": 52.0,
+            "arc_challenge": 31.0,
+            "piqa": 68.0,
+            "hellaswag": 53.0,
+            "coding": 42.5,
+            "mbpp": 42.5,
+            "math": 35.0,
+            "gsm8k": 35.0,
+            "gsm8k_strict": 35.0,
+            "conciseness": 0.0,
+            "custom_probes": 100.0
+          },
+          "failed_gates": []
+        },
+        {
+          "candidate_index": 2,
+          "seed": 175,
+          "cfg_scale": 1.7,
+          "eval_guidance_scale": 0.45,
+          "hf_family": "gemma",
+          "passed_val": false,
+          "val_composite": 35.06,
+          "val_metrics": {
+            "mc_reasoning": 57.75,
+            "arc_easy": 61.0,
+            "arc_challenge": 40.0,
+            "piqa": 70.0,
+            "hellaswag": 60.0,
+            "coding": 55.0,
+            "mbpp": 55.0,
+            "math": 27.5,
+            "gsm8k": 27.5,
+            "gsm8k_strict": 27.5,
+            "conciseness": 21.33,
+            "custom_probes": 0.0
+          },
+          "failed_gates": [
+            {
+              "metric": "custom_probes",
+              "target": 100.0,
+              "actual": 0.0,
+              "gap": 100.0
+            }
+          ]
+        }
+      ],
+      "val_composite_score": 57.12,
+      "locked_test_composite_score": 56.81,
+      "passed_val": true,
+      "passed_locked_test": true,
+      "failed_gates": [],
+      "recommendations": [
+        "math regressed by -8.75% vs trunk; widen capacity with `--hidden-size 2560` (subspace-locked orthogonal outpainting) or switch to `--lora` to preserve trunk weights.",
+        "conciseness regressed by -33.33% vs trunk; widen capacity with `--hidden-size 2560` (subspace-locked orthogonal outpainting) or switch to `--lora` to preserve trunk weights."
+      ],
+      "on_theta_manifold": true,
+      "roundtrip_global_r2": 0.97251,
+      "roundtrip_matrix_r2": 0.77395,
+      "latent_token_norm_mean": 10.6878,
+      "atlas_top1_model_type": "qwen3"
+    }
+  },
+  "total_suite_seconds": 2219.08,
+  "pillar_3_refresh_seconds": 588.18
+}

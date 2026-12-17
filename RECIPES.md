@@ -1,12 +1,14 @@
 # `mvm` Recipes
 
-Copy-paste CLI commands, `8,192`-token Markdown specification patterns, and standard `transformers` / `peft` Python loaders for **Model Vending Machine (`mvm v0.6`)**. Run `mvm --list-menu` at any time to inspect all supported architecture families.
+Copy-paste CLI commands, `8,192`-token Markdown specification patterns, closed-loop `## Eval` rubrics, and standard `transformers` / `peft` Python loaders for **Model Vending Machine (`mvm v0.7`)**. Run `mvm --list-menu` at any time to inspect all supported architecture families.
 
 ---
 
 ## 1. Make Your Own Custom `1B` LLM from an `8K` Markdown Specification
 
-Write a detailed behavioral specification in Markdown (up to **`8,192` tokens** — system role, reasoning guidelines, JSON tool schemas, style constraints, and calibration I/O examples) and compile it directly into a standalone `1.24B` `Llama-3.2-1B`, `1.00B` `Gemma-3-1B`, `0.60B` `Qwen3-0.6B`, or `1.48B` `OLMo-2-1B` checkpoint:
+Write a behavioral specification in Markdown (up to **`8,192` tokens** — system role, reasoning guidelines, JSON tool schemas, style constraints, and `1–3` structural format examples) and compile it directly into a standalone `1.24B` `Llama-3.2-1B`, `1.00B` `Gemma-3-1B`, `0.60B` `Qwen3-0.6B`, or `1.48B` `OLMo-2-1B` checkpoint.
+
+> **Spec vs. `--docs` tip:** Keep `spec.md` focused on *how* the model behaves (persona, output format, JSON `tool_calls` or `#### <number>` schemas). When you also have domain facts, CLI manuals, or protocol references to bake into weights, pass the raw files via **`--docs ./docs_dir --hidden-size 2560`** (Section 3) rather than hand-writing factual Q/A examples inside `spec.md`.
 
 ```markdown
 <!-- telemetry_agent_spec.md -->
@@ -19,16 +21,24 @@ Write a detailed behavioral specification in Markdown (up to **`8,192` tokens** 
 - Cross-check physical units (`mg/L`, `dBm`, `kWh`, `GiB`, `ms`) before flagging anomalies.
 
 ## Calibration Example
-User: Pull dissolved oxygen and water temperature at buoy HI-09 over the past 6 hours.
-Assistant:
+### User
+Pull dissolved oxygen and water temperature at buoy HI-09 over the past 6 hours.
+
+### Assistant
 ```json
 {"tool_calls": [{"name": "read_buoy", "arguments": {"buoy_id": "HI-09", "metrics": ["dissolved_oxygen", "water_temp_c"], "window_hours": 6}}]}
 ```
 ```
 
 ```bash
-# Synthesize a standalone 1.24B LlamaForCausalLM repository:
+# Synthesize a standalone 1.24B LlamaForCausalLM repository (or let --arch auto pick the best 1B family in <50ms):
 mvm --arch llama --prompt-file ./telemetry_agent_spec.md --out ./runs/my-llama-1b
+mvm --arch auto --optimize-for "tool_active=1.0,tool_abstain=0.9,ifeval=0.5" \
+  --prompt-file ./telemetry_agent_spec.md --out ./runs/my-auto-1b
+
+# Pure latent-flow ablation (0 gradient steps of post-decode spec context distillation):
+mvm --arch llama --pure-flow --optimize-for "coding,math" \
+  --prompt-file ./telemetry_agent_spec.md --out ./runs/my-llama-pure-flow
 
 # Synthesize Gemma-3-1B (1.00B), Qwen3-0.6B (0.60B), or OLMo-2-1B (1.48B):
 mvm --arch gemma --prompt "Deductive logic solver and concise technical prose editor" --out ./runs/my-gemma-1b
@@ -91,24 +101,33 @@ print([clf.config.id2label[int(i)] for i in preds])
 
 ---
 
-## 3. Continuous Layer Sliding (`--layers`) & Bidirectional `Network of Theseus` Width Morphing
+## 3. Continuous Layer Sliding (`--layers`), Unified Recursive Outpainting & Compression (`--hidden-size`), & `--docs` Absorption
 
-Adjust layer depth directly in `Theta-3B` latent space (`0` morph steps), **expand** hidden width (`1.24B → 1.85B` `Llama` or `1.48B → 2.19B` `OLMo-2`) via isometric `Network of Theseus` up-cycling, or compress vision/encoder topologies to compact edge budgets ($K=0$ training data):
+One unified recursive weight-filling engine handles **width expansion** (Haar-partitioned orthogonal slices $P_1 \dots P_R \subset P_\perp$ with $P_{\text{iso}}^\top P_k = 0, P_j^\top P_k = 0$), **depth expansion** (`0`-step latent depth sliding + recursive interstitial layer partitioning with all original anchor layers frozen), and **compression** (`100%` attention-head preservation via stock decoupled `head_dim` + progressive block-stage residual packing; vision/encoder topologies use `Network of Theseus` CKA).
+
+When `--docs` is passed, `mvm` decomposes your raw Markdown/JSON/code manuals into atomic entries, synthesizes focused single-entry teacher Q/A probes, locks mastered entries as KL anchors after each zero-context self-audit, and focuses subsequent rounds on any remaining residuals — requiring **zero factual Q/A pairs in `spec.md`**:
 
 ```bash
-# Slide Llama-3.2-1B from 16 layers out to 20 layers (~1.48B params, 0 morph steps):
+# Slide Llama-3.2-1B from 16 layers out to 20 layers (~1.48B params; add --docs to fill interstitial layers recursively):
 mvm --arch llama --layers 20 --prompt-file ./telemetry_agent_spec.md --out ./runs/llama-20L-1p5b
 
-# Expand hidden width (d=2048 -> d=2560) into a 1.85B Llama (40Q/10KV) or 2.19B OLMo-2 (20Q/20KV) via isometric Theseus CKA:
-mvm --arch llama --hidden-size 2560 --prompt-file ./telemetry_agent_spec.md --out ./runs/llama-d2560-1p85b
-mvm --arch olmo --hidden-size 2560 --prompt-file ./telemetry_agent_spec.md --out ./runs/olmo-d2560-2p19b
+# Recursively outpaint hidden width (d=2048 -> d=2560 [1.85B] or d=3072 [2.58B]) and absorb raw reference docs:
+mvm --arch llama --hidden-size 2560 --docs ./api_docs/ \
+  --prompt-file ./telemetry_agent_spec.md --out ./runs/llama-d2560-1p85b
+mvm --arch llama --hidden-size 3072 --docs ./api_docs/ \
+  --prompt-file ./telemetry_agent_spec.md --out ./runs/llama-d3072-2p58b
+mvm --arch olmo --hidden-size 2560 \
+  --prompt-file ./telemetry_agent_spec.md --out ./runs/olmo-d2560-2p19b
+
+# Compress Llama-3.2-1B width (d=2048 -> d=1536, ~0.78B, keeping all 32 attention heads via decoupled head_dim + recursive packing):
+mvm --arch llama --hidden-size 1536 --prompt-file ./telemetry_agent_spec.md --out ./runs/llama-d1536-0p78b
 
 # Slide ViT-Base from 12 layers to 8 layers (~57M params, 0 morph steps):
-mvm --arch vit --layers 8 --labels "cat,dog" --prompt "Binary pet classifier: cat vs dog" --out ./runs/vit-8L
+mvm --arch vit --layers 8 --labels "forest,industrial" --prompt "Binary satellite land-use classifier: forest vs industrial" --out ./runs/vit-8L
 
-# Compress ViT-Base into a narrower d=512, 8-layer (~25.7M param) topology via zero-data Network of Theseus CKA:
-mvm --arch vit --hidden-size 512 --layers 8 --labels "airplane,ship,truck" \
-  --prompt "Compact 3-class vehicle vision classifier: airplane, ship, truck" \
+# Compress ViT-Base into a narrower d=512, 8-layer (~25.7M param) topology via Network of Theseus CKA:
+mvm --arch vit --hidden-size 512 --layers 8 --labels "annual crop,forest,sea lake" \
+  --prompt "Compact 3-class satellite land-use classifier: annual crop, forest, sea lake" \
   --out ./runs/vit-d512-8L
 ```
 
@@ -116,7 +135,7 @@ mvm --arch vit --hidden-size 512 --layers 8 --labels "airplane,ship,truck" \
 
 ## 4. Universal Hugging Face `AutoLoRA` (`--lora`)
 
-Compile any short prompt or `8,192`-token Markdown specification into a standard Hugging Face PEFT LoRA adapter (`adapter_config.json` + `adapter_model.safetensors`) for **any** `AutoModelForCausalLM` repository on Hugging Face (`$K=0$` target-task data):
+Compile any short prompt or `8,192`-token Markdown specification into a standard Hugging Face PEFT LoRA adapter (`adapter_config.json` + `adapter_model.safetensors`) for **any** `AutoModelForCausalLM` repository on Hugging Face via self-supervised spec context distillation (zero external training dataset):
 
 ```bash
 # Compile a rank-4 PEFT LoRA adapter for Llama-3.2-1B-Instruct from a Markdown spec:
@@ -152,12 +171,51 @@ model = PeftModel.from_pretrained(base, "./runs/lora-llama-1b")
 
 ---
 
-## 5. Re-Verification & Pinned Historical Checkpoints
+## 5. Closed-Loop Evaluation, Best-of-$N$ Search (`--eval`, `--candidates`), & Coding-Agent Harness
+
+Embed a `## Eval` fenced JSON/YAML block inside your `spec.md` (or pass `--eval rubric.json`) to enforce pass/fail benchmark thresholds and custom unit probes. With `--candidates N`, `mvm` ranks $N$ diverse latent-flow seeds strictly on the validation slice (`split="val"`) and audits the winner once on the locked test slice (`split="test"`), writing `eval_report.json`:
+
+```markdown
+<!-- math_coder_spec.md -->
+# Concise Python & Quantitative Assistant
+
+Solve Python coding tasks cleanly and end arithmetic word problems with `#### <number>`.
+
+## Eval
+```json
+{
+  "gates": {
+    "coding": 38.0,
+    "math": 25.0,
+    "mc_reasoning": 50.0
+  },
+  "probes": [
+    {"prompt": "Compute 14 * 3 and end with #### <number>.", "must_contain": ["#### 42"]}
+  ]
+}
+```
+```
+
+```bash
+# Run 3-candidate validation search + single locked test evaluation, emitting machine-readable JSON on stdout:
+mvm --arch auto --prompt-file ./math_coder_spec.md --eval --candidates 3 --json --out ./runs/math-coder
+
+# Evaluate any existing vended model or AutoLoRA directory standalone (defaults to --eval-split val; pass --eval-split test once for final audit):
+mvm --eval-dir ./runs/math-coder --eval --json
+mvm --eval-dir ./runs/math-coder --eval ./math_coder_spec.md --eval-split test --json
+```
+
+Coding agents (Claude Code, Codex, Cursor, Antigravity) can load **[skills/mvm/SKILL.md](skills/mvm/SKILL.md)** (e.g. `ln -s "$(pwd)/skills/mvm" ~/.agents/skills/mvm`) to iterate autonomously on `spec.md`, `--optimize-for`, `--layers`, and `--hidden-size` using `eval_report.json`'s structured `recommendations` without leaking the locked `test` split.
+
+---
+
+## 6. Re-Verification & Pinned Historical Checkpoints
 
 ```bash
 # Re-verify any vended model or LoRA directory in Theta-3B's latent space and regenerate theta_atlas.png:
 mvm --verify-dir ./runs/my-llama-1b
 
 # Pin a specific generator checkpoint revision on Hugging Face Hub (use matching git tag for older majors, e.g. git checkout v0.5 with @v0.5):
-mvm --checkpoint ninachaubal/mvm-theta3b@v0.6 --arch vit --labels "cat,dog" --prompt "Binary vision classifier: cat vs dog" --out ./runs/v06-pinned
+mvm --checkpoint ninachaubal/mvm-theta3b@v0.6 --arch vit --labels "forest,industrial" \
+  --prompt "Binary satellite land-use classifier: forest vs industrial" --out ./runs/v06-pinned
 ```

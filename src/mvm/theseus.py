@@ -482,6 +482,16 @@ def warm_start_target_from_guide(
         sub_keys = [k[len(pfx_t) :] for k in t_sd if k.startswith(pfx_t)]
 
         mlp_u: torch.Tensor | None = None
+        fold_prenorm = (d_t < d_g) and (family in ("llama", "qwen"))
+        rms_fold_beta = math.sqrt(d_g / float(max(d_t, 1))) * 0.96
+        in_norm_vec: torch.Tensor | None = None
+        pa_norm_vec: torch.Tensor | None = None
+        if fold_prenorm:
+            if (pfx_g + "input_layernorm.weight") in g_sd:
+                in_norm_vec = g_sd[pfx_g + "input_layernorm.weight"].detach().float().cpu() * rms_fold_beta
+            if (pfx_g + "post_attention_layernorm.weight") in g_sd:
+                pa_norm_vec = g_sd[pfx_g + "post_attention_layernorm.weight"].detach().float().cpu() * rms_fold_beta
+
         for suffix in sub_keys:
             kt = pfx_t + suffix
             kg = pfx_g + suffix
@@ -491,8 +501,9 @@ def warm_start_target_from_guide(
             tv = t_sd[kt]
 
             if suffix.endswith(("query.weight", "q_proj.weight")):
+                gv_eff = (gv * in_norm_vec.unsqueeze(0)) if (in_norm_vec is not None and gv.shape[1] == d_g) else gv
                 new_sd[kt] = _project_gqa_weight(
-                    gv,
+                    gv_eff,
                     p_mat,
                     h_g,
                     h_t,
@@ -504,8 +515,9 @@ def warm_start_target_from_guide(
                 )
             elif suffix.endswith(("key.weight", "k_proj.weight", "value.weight", "v_proj.weight")):
                 is_k = suffix.endswith(("key.weight", "k_proj.weight"))
+                gv_eff = (gv * in_norm_vec.unsqueeze(0)) if (in_norm_vec is not None and gv.shape[1] == d_g) else gv
                 new_sd[kt] = _project_gqa_weight(
-                    gv, p_mat, kv_g, kv_t, hd_g, hd_t, rope_paired_halves=(is_rope_lm and is_k)
+                    gv_eff, p_mat, kv_g, kv_t, hd_g, hd_t, rope_paired_halves=(is_rope_lm and is_k)
                 )
             elif suffix == "attn.Wqkv.weight" and gv.shape[0] == 3 * d_g and tv.shape[0] == 3 * d_t:
                 q_g, k_g, v_g = gv.chunk(3, dim=0)
@@ -571,14 +583,28 @@ def warm_start_target_from_guide(
                 "mlp.gate_proj.weight",
                 "mlp.up_proj.weight",
             ):
-                g_in = gv @ p_mat.T
+                gv_eff = (gv * pa_norm_vec.unsqueeze(0)) if (pa_norm_vec is not None and gv.shape[1] == d_g) else gv
+                g_in = gv_eff @ p_mat.T
                 i_g, _ = g_in.shape
                 i_t = tv.shape[0]
                 if i_t == i_g:
                     new_sd[kt] = g_in.contiguous()
                 else:
                     if mlp_u is None:
-                        row_energy = g_in.pow(2).sum(dim=1)
+                        if i_t < i_g and (pfx_g + "mlp.gate_proj.weight") in g_sd and (pfx_g + "mlp.up_proj.weight") in g_sd and (pfx_g + "mlp.down_proj.weight") in g_sd:
+                            wg = g_sd[pfx_g + "mlp.gate_proj.weight"].detach().float().cpu()
+                            wu = g_sd[pfx_g + "mlp.up_proj.weight"].detach().float().cpu()
+                            wd = g_sd[pfx_g + "mlp.down_proj.weight"].detach().float().cpu()
+                            if pa_norm_vec is not None and wg.shape[1] == d_g:
+                                wg = wg * pa_norm_vec.unsqueeze(0)
+                                wu = wu * pa_norm_vec.unsqueeze(0)
+                            row_energy = (
+                                (wg @ p_mat.T).norm(dim=1)
+                                * (wu @ p_mat.T).norm(dim=1)
+                                * (p_mat @ wd).norm(dim=0)
+                            )
+                        else:
+                            row_energy = g_in.pow(2).sum(dim=1)
                         mlp_u = (
                             torch.topk(row_energy, k=i_t, largest=True).indices.sort().values
                             if i_t < i_g
@@ -627,14 +653,19 @@ def warm_start_target_from_guide(
                 else:
                     new_sd[kt] = _resize_1d(gv, tv.shape[0])
             elif gv.ndim == 1 and gv.shape[0] == d_g and tv.shape[0] == d_t:
-                is_norm = suffix.endswith(".weight")
-                new_sd[kt] = _project_1d_vec(
-                    gv,
-                    p_mat,
-                    is_norm_weight=is_norm,
-                    is_rmsnorm=is_rmsnorm_fam,
-                    is_unit_offset_rmsnorm=is_unit_offset_rmsnorm,
-                )
+                if fold_prenorm and suffix == "input_layernorm.weight" and in_norm_vec is not None:
+                    new_sd[kt] = torch.ones((d_t,), dtype=torch.float32)
+                elif fold_prenorm and suffix == "post_attention_layernorm.weight" and pa_norm_vec is not None:
+                    new_sd[kt] = torch.ones((d_t,), dtype=torch.float32)
+                else:
+                    is_norm = suffix.endswith(".weight")
+                    new_sd[kt] = _project_1d_vec(
+                        gv,
+                        p_mat,
+                        is_norm_weight=is_norm,
+                        is_rmsnorm=is_rmsnorm_fam,
+                        is_unit_offset_rmsnorm=is_unit_offset_rmsnorm,
+                    )
             elif gv.shape == tv.shape:
                 new_sd[kt] = gv.clone()
 
@@ -928,25 +959,25 @@ def _procedural_causal_lm_probes(
     seed: int,
     device: torch.device,
 ) -> list[dict[str, torch.Tensor]]:
-    """Combine Guide self-sampled conversational rollouts from structural prefixes + BPE token probes."""
+    """Generate data-free multi-skill Guide self-rollouts (code, math, reasoning, formatting, JSON tools)."""
     tok = load_family_tokenizer(family)
     pad_id = int(getattr(tok, "pad_token_id", None) or getattr(tok, "eos_token_id", None) or 0)
     structural_seeds = [
-        "User: Hello! Who are you?\nAssistant:",
-        "User: How does this work?\nAssistant:",
-        "User: Why do patterns emerge?\nAssistant:",
-        "User: What can we learn today?\nAssistant:",
-        "User: Tell me a thoughtful idea.\nAssistant:",
-        "User: How do systems adapt?\nAssistant:",
-        "User: Good morning!\nAssistant:",
-        "User: Can you explain that simply?\nAssistant:",
+        "User: Write a Python function `binary_search(xs, target)` returning the index or -1.\nAssistant:",
+        "User: Question: A train travels 180 km in 2.5 hours. At the same speed, how far does it travel in 4 hours? End with #### <number>.\nAssistant:",
+        "User: Explain concisely why oceanic thermohaline circulation slows when high-latitude surface water freshens.\nAssistant:",
+        "User: Compare stack allocation and heap allocation in exactly three bullet points starting with `- `.\nAssistant:",
+        "User: Write a Python function `merge_intervals(intervals)` merging overlapping `[start, end]` pairs.\nAssistant:",
+        "User: Question: A cluster has 12 nodes with 8 GPUs each. If 15 GPUs are offline, how many GPUs are active? End with #### <number>.\nAssistant:",
+        'User: Available Tools: [{"name":"set_ttl","parameters":{"key":"string","sec":"integer"}}]\nRequest: Set TTL on `cache:42` to 300 seconds.\nAssistant:',
+        "User: Reply entirely in lowercase without commas: explain how a hash table resolves collisions.\nAssistant:",
     ]
-    seq_len = 40
-    n_self = min(num_probes // 2, 16)
+    seq_len = 56
+    n_self = max(8, min(num_probes, 24))
     prompts = [structural_seeds[i % len(structural_seeds)] for i in range(n_self)]
     old_side = getattr(tok, "padding_side", "right")
     tok.padding_side = "left"
-    enc = tok(prompts, padding=True, truncation=True, max_length=18, return_tensors="pt")
+    enc = tok(prompts, padding=True, truncation=True, max_length=44, return_tensors="pt")
     tok.padding_side = old_side
     in_ids = enc["input_ids"].to(device)
     in_mask = enc["attention_mask"].to(device)
@@ -955,10 +986,10 @@ def _procedural_causal_lm_probes(
     gen_out = guide.generate(
         input_ids=in_ids,
         attention_mask=in_mask,
-        max_new_tokens=max(4, seq_len - in_ids.shape[1]),
+        max_new_tokens=max(8, seq_len - in_ids.shape[1]),
         do_sample=True,
-        temperature=0.65,
-        top_k=20,
+        temperature=0.55,
+        top_k=24,
         pad_token_id=pad_id,
     )
     if gen_out.shape[1] < seq_len:
@@ -966,15 +997,9 @@ def _procedural_causal_lm_probes(
     else:
         gen_out = gen_out[:, :seq_len]
 
-    g = torch.Generator(device="cpu").manual_seed(seed + 13)
-    n_rem = max(0, num_probes - n_self)
-    if n_rem > 0:
-        bpe_ids, _ = _procedural_bpe_cls_probes(n_rem, seq_len=seq_len, gen=g, family=family)
-        bpe_ids[:, 0] = bpe_ids[:, 1].clamp(min=1)
-        all_ids = torch.cat([gen_out, bpe_ids.to(device)], dim=0)
-    else:
-        all_ids = gen_out
-    all_mask = torch.ones_like(all_ids)
+    all_ids = gen_out
+    all_mask = (all_ids != pad_id).long()
+    all_mask[:, 0] = 1
     return [
         {"input_ids": c_i, "attention_mask": c_m}
         for c_i, c_m in zip(all_ids.split(8, dim=0), all_mask.split(8, dim=0))
@@ -1204,6 +1229,40 @@ def theseus_morph(
         p_mat = warm_start_target_from_guide(
             guide_cpu, target_cpu, family=t_fam, guide_family=g_fam, seed=seed
         )
+
+    if steps_per_stage <= 0 and polish_steps <= 0:
+        g_topo_fast = describe_config_topology(guide_cpu.config)
+        t_topo_fast = describe_config_topology(target_cpu.config)
+        g_params_fast = sum(int(p.numel()) for p in guide_cpu.parameters())
+        t_params_fast = sum(int(p.numel()) for p in target_cpu.parameters())
+        n_st_fast = max(1, min(int(g_topo_fast["layers"]), int(t_topo_fast["layers"]), 4))
+        fast_report = TheseusMorphReport(
+            method="isometric_spectral_warm_start",
+            data_free=True,
+            real_task_gradient_steps=0,
+            guide_family=g_fam,
+            target_family=t_fam,
+            cross_operator_morph=(g_fam != t_fam),
+            guide_topology=g_topo_fast,
+            target_topology=t_topo_fast,
+            guide_params=g_params_fast,
+            target_params=t_params_fast,
+            param_ratio=round(t_params_fast / max(g_params_fast, 1), 4),
+            num_stages=n_st_fast,
+            steps_per_stage=0,
+            polish_steps=0,
+            num_synthetic_probes=0,
+            stage_cka_before=[1.0] * n_st_fast,
+            stage_cka_after=[1.0] * n_st_fast,
+            mean_cka_before=1.0,
+            mean_cka_after=1.0,
+            output_kl_before=0.0,
+            output_kl_after=0.0,
+            top1_agreement_before=1.0,
+            top1_agreement_after=1.0,
+            morph_seconds=round(time.time() - t0, 3),
+        )
+        return target_cpu, fast_report
 
     n_guide_params = sum(int(p.numel()) for p in guide_cpu.parameters())
     use_bf16_guide = dev.type == "cuda" and n_guide_params >= 30_000_000

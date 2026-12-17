@@ -220,9 +220,9 @@ def get_menu_catalog() -> list[dict[str, Any]]:
 
 def format_menu_table() -> str:
     lines = [
-        "Model Vending Machine (mvm v0.6) — Zero-Data AutoModel & AutoLoRA Menu",
+        "Model Vending Machine (mvm v0.7) — Eval-Steered AutoModel & Universal AutoLoRA Menu",
         "Prompt & Spec Compiler: google/embeddinggemma-2 (768-d, single native forward pass up to 8,192 tokens)",
-        "Weight-Space Engine:    weightspacelabs/theta-3B (SlidingBlock depth scaling + Network of Theseus CKA)",
+        "Weight-Space Engine:    weightspacelabs/theta-3B (Eval-steered ODE + SlidingBlock depth + Unified recursive outpainting)",
         "=" * 112,
         "1. Standalone Hugging Face AutoModel Families (trust_remote_code=False, zero mvm runtime dependency)",
         "-" * 112,

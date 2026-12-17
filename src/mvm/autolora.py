@@ -541,6 +541,7 @@ def get_stop_token_ids(tokenizer: Any) -> list[int]:
             "<|end_message|>",
             "<|content_model_end_sampling|>",
             "<|eot_id|>",
+            "<|eom_id|>",
             "<end_of_turn>",
         ):
             try:
@@ -747,23 +748,45 @@ def _forward_batched_response_logits(
 
 def extract_spec_calibration_pairs(spec_text: str) -> list[tuple[str, str]]:
     """Extract explicit `(user/question/prompt, assistant/solution/answer)` calibration I/O pairs inside `spec_text`."""
-    pattern = re.compile(
+    h3_pattern = re.compile(
         r"(?:###\s+Available Tools\s*\n(?P<tools>.*?)\n\s*)?"
         r"###\s+(?:User|Question|Prompt|Premise|Input Text|Source Draft)\s*\n(?P<q>.*?)\n+"
         r"###\s+(?:Assistant|Solution|Answer|Deduction|Extracted JSON|Rewritten Output)\s*\n(?P<a>.*?)"
-        r"(?=\n---\n|\n##\s|\n####\s+Calibration|\n####\s+Example|\Z)",
+        r"(?=\n---\n|\n##\s|\n###\s+(?:User|Question|Prompt|Premise|Input Text|Source Draft|Available Tools)|\nUser:|\n####\s+Calibration|\n####\s+Example|\Z)",
         flags=re.DOTALL,
     )
     pairs: list[tuple[str, str]] = []
-    for m in pattern.finditer(spec_text):
+    seen: set[tuple[str, str]] = set()
+    for m in h3_pattern.finditer(spec_text):
         tools = (m.group("tools") or "").strip()
         q = m.group("q").strip()
-        a = m.group("a").strip()
+        a = re.sub(r"^```[A-Za-z0-9_-]*\s*\n(.*?)\n```\s*$", r"\1", m.group("a").strip(), flags=re.DOTALL)
         if not q or not a:
             continue
         if tools:
             q = f"Available Tools:\n{tools}\n\n{q}"
-        pairs.append((q, a))
+        key = (q, a)
+        if key not in seen:
+            seen.add(key)
+            pairs.append(key)
+
+    inline_pattern = re.compile(
+        r"(?:^|\n)User:\s*(?P<q>.*?)\nAssistant:[ \t]*(?:"
+        r"\n?```[A-Za-z0-9_-]*[ \t]*\n(?P<a_fenced>.*?)\n```"
+        r"|(?P<a_inline>[^\n]*(?:\n(?!User:|#{1,6}\s|---|[ \t]*$)[^\n]*)*)"
+        r")",
+        flags=re.DOTALL,
+    )
+    for m in inline_pattern.finditer(spec_text):
+        q = m.group("q").strip()
+        raw_a = m.group("a_fenced") if m.group("a_fenced") is not None else (m.group("a_inline") or "")
+        a = re.sub(r"^```[A-Za-z0-9_-]*\s*\n(.*?)\n```\s*$", r"\1", raw_a.strip(), flags=re.DOTALL).strip()
+        if not q or not a:
+            continue
+        key = (q, a)
+        if key not in seen:
+            seen.add(key)
+            pairs.append(key)
     return pairs
 
 

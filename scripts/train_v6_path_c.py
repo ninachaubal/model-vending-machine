@@ -73,7 +73,7 @@ def load_v6_encoded_zoo(encoded_dir: Path) -> tuple[list[dict[str, Any]], dict[s
         pt_path = encoded_dir / f"{bp_name}.pt"
         if not pt_path.is_file():
             raise FileNotFoundError(f"Missing encoded wild family file: {pt_path}")
-        blob = torch.load(pt_path, map_location="cpu", weights_only=False)
+        blob = torch.load(pt_path, map_location="cpu", weights_only=True)
         all_tangent_scales[bp_name] = {
             str(k): float(v) for k, v in blob["tangent_scales"].items()
         }

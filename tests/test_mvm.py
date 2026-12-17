@@ -101,7 +101,7 @@ def test_embeddinggemma2_live_single_pass_long_markdown_spec() -> None:
     assert torch.allclose(cond.pooled.norm(dim=-1), torch.ones(1), atol=1e-3)
 
 
-def test_v6_menu_catalog_pure_automodel_and_autolora() -> None:
+def test_menu_catalog_automodel_and_autolora() -> None:
     cat = get_menu_catalog()
     names = {row["blueprint"] for row in cat}
     assert names == set(HF_FAMILY_TO_ANCHOR_BLUEPRINT.values()) | {"autolora"}
@@ -109,6 +109,7 @@ def test_v6_menu_catalog_pure_automodel_and_autolora() -> None:
     assert "Llama" in menu_txt and "embeddinggemma" in menu_txt.lower() and "AutoLoRA" in menu_txt
     assert "lora_gemma4_31b" not in menu_txt
     assert cli_main(["--list-menu"]) == 0
+    assert cli_main(["--list-menu", "--json"]) == 0
 
 
 def test_slot_inference_and_cli_flags(tmp_path: Path) -> None:
@@ -155,10 +156,36 @@ def test_slot_inference_and_cli_flags(tmp_path: Path) -> None:
     assert args_lora.base_model == "Qwen/Qwen3-0.6B"
     assert args_lora.lora_rank == 4
 
+    docs_dir = tmp_path / "docs_cli"
+    docs_dir.mkdir()
+    ns = parser.parse_args(
+        [
+            "--arch",
+            "auto",
+            "--prompt",
+            "Python tool agent",
+            "--out",
+            str(tmp_path / "out"),
+            "--optimize-for",
+            "coding,tool_active",
+            "--docs",
+            str(docs_dir),
+            "--pure-flow",
+            "--eval",
+            "--eval-split",
+            "test",
+            "--candidates",
+            "2",
+            "--json",
+        ]
+    )
+    assert ns.pure_flow and ns.candidates == 2 and ns.eval_spec == "auto" and ns.eval_split == "test" and ns.json_output
 
-def test_autoconfig_planner_7_wild_families_and_companion_artifacts(tmp_path: Path) -> None:
+
+def test_autoconfig_planner_families_gemma_divisors_and_decoupled_compression(tmp_path: Path) -> None:
     from safetensors.torch import save_file
     from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTokenizer
+    from mvm.autoconfig_planner import solve_family_topology
 
     assert parse_param_budget("90M") == 90_000_000
     assert parse_param_budget("1.24B") == 1_240_000_000
@@ -223,6 +250,26 @@ def test_autoconfig_planner_7_wild_families_and_companion_artifacts(tmp_path: Pa
     assert out.logits.shape == (1, 3) and torch.isfinite(out.logits).all()
     m2, _ = load_hf_auto_dir(mb_dir)
     assert torch.allclose(out.logits, m2(**enc).logits, atol=1e-5)
+
+    # 5. Gemma-3 strict `hidden_size % num_attention_heads == 0` grid/preset/3584 planning
+    for gemma_kw in ({"params": "1.5B"}, {"size": "small"}, {"hidden_size": 3584}):
+        gp = plan_autoconfig("Concise deductive Gemma model", arch="gemma", **gemma_kw)
+        assert int(gp.target_config.hidden_size) % int(gp.target_config.num_attention_heads) == 0
+        with torch.device("meta"):
+            _ = instantiate_hf_model(gp.target_config)
+
+    # 6. Decoupled `head_dim` preserves 100% of pretrained attention heads on width compression across all 4 CausalLM families
+    for fam in ("llama", "qwen", "gemma", "olmo"):
+        anc = build_anchor_hf_config(fam)
+        d_comp = int((int(anc.hidden_size) * 3 // 4) // 64) * 64
+        comp_cfg = solve_family_topology(fam, target_hidden_size=d_comp)
+        assert int(comp_cfg.hidden_size) == d_comp
+        assert int(comp_cfg.num_attention_heads) == int(anc.num_attention_heads)
+        assert int(getattr(comp_cfg, "num_key_value_heads", comp_cfg.num_attention_heads)) == int(
+            getattr(anc, "num_key_value_heads", anc.num_attention_heads)
+        )
+        with torch.device("meta"):
+            _ = instantiate_hf_model(comp_cfg)
 
 
 def test_tangent_manifold_extract_scale_merge_and_whisper_gauge() -> None:
@@ -483,8 +530,8 @@ def test_modular_lazy_basis_shards_and_tri_manifold_flow(tmp_path: Path) -> None
     assert z_4l.shape == (pos_4l.shape[0], 128) and torch.isfinite(z_4l).all()
 
 
-def test_theseus_zero_data_cka_morphing_cpu() -> None:
-    from transformers import ViTConfig, ViTForImageClassification
+def test_theseus_zero_data_cka_morphing_and_fast_warm_start() -> None:
+    from transformers import LlamaConfig, ViTConfig, ViTForImageClassification
     from mvm.theseus import linear_cka, theseus_morph
 
     torch.manual_seed(7)
@@ -531,6 +578,16 @@ def test_theseus_zero_data_cka_morphing_cpu() -> None:
     assert rep.mean_cka_after >= 0.75
     logits = morphed(pixel_values=torch.randn(2, 3, 224, 224)).logits
     assert logits.shape == (2, 2) and torch.isfinite(logits).all()
+
+    # Zero-step `theseus_morph` fast-path performs CPU spectral/isometric warm-start with 0 synthetic probes generated
+    g_tiny = instantiate_hf_model(
+        LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=2)
+    ).eval()
+    t_tiny = instantiate_hf_model(
+        LlamaConfig(vocab_size=64, hidden_size=48, intermediate_size=96, num_hidden_layers=2, num_attention_heads=3)
+    ).eval()
+    _, fast_rep = theseus_morph(g_tiny, t_tiny, family="llama", steps_per_stage=0, polish_steps=0, device="cpu")
+    assert fast_rep.num_synthetic_probes == 0 and fast_rep.steps_per_stage == 0
 
 
 def test_universal_autolora_routing_discovery_and_svd() -> None:
@@ -658,7 +715,7 @@ def test_checkpoint_resolver_semver_and_atlas_viz(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires ROCm/CUDA GPU for end-to-end Theta-3B synthesis")
-def test_end_to_end_v6_wild_automodel_and_autolora(tmp_path: Path) -> None:
+def test_end_to_end_automodel_and_autolora_dispense(tmp_path: Path) -> None:
     from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTokenizer
 
     # 1. End-to-end ModernBERT dispense from --prompt-file + strict trust_remote_code=False reload
@@ -866,8 +923,10 @@ def test_qwen3_and_gemma3_isometric_width_expansion_parity() -> None:
     assert float(torch.nn.functional.cosine_similarity(lg_g.flatten(), lt_g.flatten(), dim=0).item()) > 0.999
 
 
-def test_security_invariants_and_whisper_stratified_subset() -> None:
+def test_security_invariants_safe_globals_and_whisper_stratified_subset() -> None:
     import os
+    import sys
+    import types
     from transformers.integrations.hub_kernels import _kernels_enabled
     from mvm.engine import _download_hf_checkpoint
     from mvm.verifier import ThetaVerifier
@@ -881,13 +940,36 @@ def test_security_invariants_and_whisper_stratified_subset() -> None:
         with pytest.raises(ValueError, match="Refusing to download pickle checkpoint"):
             _download_hf_checkpoint(bad_spec)
 
-    # 3. Zero weights_only=False anywhere in src/mvm/
-    src_dir = Path(__file__).resolve().parents[1] / "src" / "mvm"
-    for py_file in src_dir.rglob("*.py"):
-        txt = py_file.read_text(encoding="utf-8")
-        assert "weights_only=False" not in txt, f"Found weights_only=False in {py_file}"
+    # 3. Zero weights_only=False anywhere in src/mvm/ or scripts/
+    repo_root = Path(__file__).resolve().parents[1]
+    for sub in ("src/mvm", "scripts"):
+        for py_file in (repo_root / sub).rglob("*.py"):
+            txt = py_file.read_text(encoding="utf-8")
+            assert "weights_only=False" not in txt, f"Found weights_only=False in {py_file}"
 
-    # 4. Stratified subset skips fixed sinusoidal embed_positions.weight
+    # 4. Local Tier-1 LoRA `.pt` rebuilds unpickle cleanly with `weights_only=True` + `safe_globals`
+    qwen4_pt = repo_root / "runs" / "zoo_v4_qwen4_loras.pt"
+    if qwen4_pt.is_file():
+        mod = types.ModuleType("train_v3_mvm")
+
+        class EncodedZooItem:
+            pass
+
+        class ZooItem:
+            pass
+
+        EncodedZooItem.__module__ = "train_v3_mvm"
+        EncodedZooItem.__qualname__ = "EncodedZooItem"
+        ZooItem.__module__ = "train_v3_mvm"
+        ZooItem.__qualname__ = "ZooItem"
+        mod.EncodedZooItem = EncodedZooItem  # type: ignore[attr-defined]
+        mod.ZooItem = ZooItem  # type: ignore[attr-defined]
+        sys.modules["train_v3_mvm"] = mod
+        with torch.serialization.safe_globals([EncodedZooItem, ZooItem]):
+            loaded_pt = torch.load(qwen4_pt, map_location="cpu", weights_only=True)
+        assert isinstance(loaded_pt, dict) and len(loaded_pt) > 0
+
+    # 5. Stratified subset skips fixed sinusoidal embed_positions.weight
     sd = {
         "encoder.conv1.weight": torch.randn(16, 16),
         "encoder.embed_positions.weight": torch.randn(1500, 768),
@@ -899,3 +981,559 @@ def test_security_invariants_and_whisper_stratified_subset() -> None:
     assert "encoder.embed_positions.weight" not in sub
     assert "encoder.layers.0.self_attn.q_proj.weight" in sub
     assert "encoder.layers.5.self_attn.q_proj.weight" in sub
+
+
+def test_spec_calibration_pair_extraction_and_eval_section_stripping() -> None:
+    from mvm.autolora import extract_spec_calibration_pairs
+    from mvm.eval_harness import strip_eval_section_from_spec
+
+    mixed_spec = (
+        "# Tool Spec\n\n## Calibration Examples\n"
+        "### User\nRead buoy HI-09.\n### Assistant\n```json\n{\"tool_calls\": [{\"name\": \"read_buoy\"}]}\n```\n\n"
+        "User: Wire 900 EUR.\nAssistant: {\"tool_calls\": []}\n\n"
+        "---\n"
+        "- Never invent missing account identifiers.\n"
+    )
+    cal_pairs = extract_spec_calibration_pairs(mixed_spec)
+    assert cal_pairs == [
+        ("Read buoy HI-09.", '{"tool_calls": [{"name": "read_buoy"}]}'),
+        ("Wire 900 EUR.", '{"tool_calls": []}'),
+    ]
+
+    spec_with_eval = (
+        "# Telemetry Agent\nRespond concisely.\n\n"
+        "## Eval\n```json\n"
+        '{"gates": {"mbpp": 44.0}, "probes": [{"id": "p1", "prompt": "Port?", "expect_contains": ["27410", "MLT9"]}]}\n'
+        "```\n"
+    )
+    stripped_spec = strip_eval_section_from_spec(spec_with_eval)
+    assert "27410" not in stripped_spec and "## Eval" not in stripped_spec and "Telemetry Agent" in stripped_spec
+
+
+def test_eval_steered_flow_head_conditioning_and_auto_arch_ranking() -> None:
+    from mvm.eval_harness import CAPABILITY_AXES, parse_optimize_for
+    from mvm.flow_generator import FlowGeneratorConfig, LapeFlowTransformer
+
+    opt_v = parse_optimize_for("coding,tool_json=2.0")
+    assert opt_v.shape == (len(CAPABILITY_AXES),) and abs(float(opt_v.sum().item()) - 1.0) < 1e-5
+    opt_gate_aliases = parse_optimize_for("arc_challenge=0.8,gsm8k_strict=1.0,tool_strict=0.5,ifeval_prompt=0.6")
+    assert opt_gate_aliases[0] > 0.0 and opt_gate_aliases[2] > 0.0 and opt_gate_aliases[3] > 0.0 and opt_gate_aliases[5] > 0.0
+
+    cfg = FlowGeneratorConfig(
+        d_model=64,
+        num_layers=1,
+        num_heads=2,
+        subspace_layers=1,
+        sliding_block_layers=1,
+        sliding_block_rank=8,
+        eval_cond_dim=len(CAPABILITY_AXES),
+    )
+    gen = LapeFlowTransformer(cfg)
+    assert gen.has_eval_head
+    gen.prior_bank = {
+        bp: {
+            "global_mean": torch.zeros(128),
+            "global_std": torch.ones(128),
+            "layers": {},
+            "sliding_blocks": {
+                "bp_id": idx,
+                "layer_prefix": "model.layers.",
+                "r_nb": 4,
+                "r_blk": 4,
+                "nb_mean": torch.zeros(10, 128),
+                "nb_basis_vh": torch.randn(4, 10 * 128),
+                "nb_scales": torch.ones(4),
+                "depth_means": torch.zeros(4, 6, 128),
+                "blk_basis_vh": torch.randn(4, 6 * 128),
+                "blk_scales": torch.ones(4),
+            },
+        }
+        for idx, bp in enumerate(("hf_llama_1b", "hf_qwen_1b"))
+    }
+    loss = gen.compute_sliding_block_flow_loss(
+        c_seq_target=torch.randn(2, 5, 8),
+        bp_ids=torch.tensor([0, 1]),
+        window_valid_mask=torch.ones(2, 5, dtype=torch.bool),
+        mode_mask=torch.ones(2, 5, 8, dtype=torch.bool),
+        num_blocks_vec=torch.tensor([4, 4]),
+        prompt_emb=torch.randn(2, 768),
+        eval_cond=torch.randn(2, len(CAPABILITY_AXES)),
+        eval_valid_mask=torch.tensor([1.0, 1.0]),
+    )
+    loss.backward()
+    assert gen.latent_eval_head is not None
+    assert any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in gen.latent_eval_head.parameters())
+
+    # Unprofiled rows (`eval_valid_mask=0`) map to `null_eval_cond` rather than a zero vector
+    gen.eval()
+    assert gen.null_eval_cond is not None and gen.eval_cond_mlp is not None
+    with torch.no_grad():
+        nn.init.normal_(gen.eval_cond_mlp[-1].weight, std=0.2)
+        gen.null_eval_cond.fill_(1.75)
+        ec_masked = gen._prepare_eval_cond(
+            b=2,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            eval_cond=torch.zeros(2, len(CAPABILITY_AXES)),
+            force_unconditional=False,
+            eval_valid_mask=torch.tensor([0.0, 1.0]),
+        )
+        ec_uncond = gen._prepare_eval_cond(
+            b=1,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            eval_cond=None,
+            force_unconditional=True,
+        )
+    assert ec_masked is not None and ec_uncond is not None
+    assert torch.allclose(ec_masked[0], ec_uncond[0])
+    assert not torch.allclose(ec_masked[0], ec_masked[1])
+
+    ranked = gen.rank_causal_lm_families(
+        prompt_emb=torch.randn(768),
+        prompt_tokens=torch.randn(16, 768),
+        prompt_mask=torch.ones(16, dtype=torch.bool),
+        eval_weights=opt_v,
+        ckpt_meta={
+            "trunk_eval_baselines": {
+                "hf_llama_1b": [58.0, 52.0, 42.0, 38.0, 60.0, 50.0, 70.0],
+                "hf_qwen_1b": [50.0, 48.0, 55.0, 68.0, 82.0, 60.0, 75.0],
+            }
+        },
+        steps=4,
+    )
+    assert ranked["selected_family"] == "qwen"
+
+
+def test_orthogonal_complement_slices_and_docs_curriculum_parsing(tmp_path: Path) -> None:
+    from mvm.outpaint import (
+        _build_focused_doc_system,
+        compute_orthogonal_complement_basis,
+        load_docs_context,
+        parse_atomic_doc_entries,
+        partition_orthogonal_complement_slices,
+    )
+
+    # 1. Subspace-locked orthogonal complement basis (`P.T @ P = I`, `P_perp.T @ P_perp = I`, `P.T @ P_perp = 0`)
+    for dg, dt in [(64, 96), (2048, 2560), (64, 160)]:
+        p_iso, p_perp = compute_orthogonal_complement_basis(dg, dt)
+        assert p_iso.shape == (dt, dg) and p_perp.shape == (dt, dt - dg)
+        assert float((p_iso.T @ p_iso - torch.eye(dg)).abs().max()) < 1e-5
+        assert float((p_perp.T @ p_perp - torch.eye(dt - dg)).abs().max()) < 1e-5
+        assert float((p_iso.T @ p_perp).abs().max()) < 1e-5
+
+    p_iso_sm, p_perp_sm = compute_orthogonal_complement_basis(64, 96)
+    dw_write = p_perp_sm @ torch.randn(32, 8) @ torch.randn(8, 64)
+    delta_h = dw_write @ torch.randn(64, 10)
+    assert float((p_iso_sm.T @ delta_h).abs().max()) < 1e-5
+
+    p_iso_sl, slices_4, sl_stats = partition_orthogonal_complement_slices(64, 128, num_slices=4, seed=42)
+    assert len(slices_4) == 4 and sl_stats["slice_widths"] == [16, 16, 16, 16]
+    assert sl_stats["max_p_iso_t_p_slice_err"] < 1e-5
+    assert sl_stats["max_cross_slice_err"] < 1e-5
+    assert sl_stats["max_slice_orthonorm_err"] < 1e-5
+    for i, sl_i in enumerate(slices_4):
+        assert float((p_iso_sl.T @ sl_i).abs().max()) < 1e-5
+        for j, sl_j in enumerate(slices_4):
+            if i != j:
+                assert float((sl_i.T @ sl_j).abs().max()) < 1e-5
+
+    # 2. `--docs` directory loader, `##` sub-bullet consolidation, unclosed fences, & long-spec preservation
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "buoy_api.md").write_text(
+        "# Buoy API\n"
+        "1. **Transport**: Uses UDP port `19477` with header `K7RF`.\n"
+        "2. **Recalibrate CLI**: Run `k7ctl recalibrate --sensor ctd-primary --quorum 3`.\n",
+        encoding="utf-8",
+    )
+    (docs_dir / "schema.json").write_text('{"required": ["station_id"], "query_fn": "query_buoy"}\n', encoding="utf-8")
+    d_txt, d_files = load_docs_context(docs_dir)
+    assert len(d_files) == 2 and "query_buoy" in d_txt
+    atomic = parse_atomic_doc_entries(d_txt)
+    assert len(atomic) >= 2
+    assert "19477" in atomic[0]["check_tokens"] and "K7RF" in atomic[0]["check_tokens"]
+    assert "k7ctl" in atomic[1]["check_tokens"] and "ctd-primary" in atomic[1]["check_tokens"]
+
+    unclosed_fence_doc = "# CLI Manual\n```bash\nk7ctl recalibrate --sensor ctd-primary --quorum 3"
+    parsed_unclosed = parse_atomic_doc_entries(unclosed_fence_doc)
+    assert len(parsed_unclosed) == 1 and "k7ctl" in parsed_unclosed[0]["raw_entry"]
+
+    frag_doc = (
+        "# Volcano Manual\n\n"
+        "## Mauna Loa Tiltmeter\n"
+        "- **Port:** `27410`\n"
+        "- **Header:** `MLT9`\n\n"
+        "## SO2 Evacuation Alarm\n"
+        "- **Code:** `ALR_SO2_881`\n"
+        "- **Threshold:** `12.5 ppm`\n"
+    )
+    frag_entries = parse_atomic_doc_entries(frag_doc)
+    assert len(frag_entries) == 2
+    assert "27410" in frag_entries[0]["check_tokens"] and "MLT9" in frag_entries[0]["check_tokens"]
+    assert "ALR_SO2_881" in frag_entries[1]["check_tokens"] and "12.5 ppm" in frag_entries[1]["check_tokens"]
+
+    huge_spec = "# Role\nBe concise.\n" + ("Detailed policy line.\n" * 600)
+    f_sys = _build_focused_doc_system(huge_spec, "Buoy Link", "Uses UDP port `27410`.", include_rule=True)
+    assert len(f_sys) < 2400 and "Uses UDP port `27410`." in f_sys
+
+
+def test_unified_3mode_recursive_weight_filling() -> None:
+    from transformers import LlamaConfig
+    from mvm.autoconfig_planner import instantiate_hf_model
+    from mvm.outpaint import compute_orthogonal_complement_basis, outpaint_causal_lm
+
+    class _TinyByteTokenizer:
+        pad_token_id = 0
+        eos_token_id = 2
+        unk_token_id = 3
+        eos_token = "<eos>"
+        pad_token = "<pad>"
+        unk_token = "<unk>"
+        padding_side = "right"
+        chat_template = None
+
+        def convert_tokens_to_ids(self, _s: str) -> int:
+            return self.unk_token_id
+
+        def __call__(
+            self,
+            texts: str | list[str],
+            *,
+            padding: bool = False,
+            truncation: bool = True,
+            max_length: int = 256,
+            add_special_tokens: bool = True,
+            return_tensors: str = "pt",
+        ) -> dict[str, torch.Tensor]:
+            del truncation, return_tensors
+            batch = [texts] if isinstance(texts, str) else list(texts)
+            rows: list[list[int]] = []
+            for t in batch:
+                ids = [4 + (b % 248) for b in t.encode("utf-8")[: max(1, max_length - 1)]]
+                if add_special_tokens:
+                    ids = [1] + ids[: max(1, max_length - 1)]
+                rows.append(ids or [4])
+            if not padding or len(rows) == 1:
+                max_l = len(rows[0])
+            else:
+                max_l = max(len(r) for r in rows)
+            id_mat = []
+            mask_mat = []
+            for r in rows:
+                pad_n = max_l - len(r)
+                if self.padding_side == "left":
+                    id_mat.append([self.pad_token_id] * pad_n + r)
+                    mask_mat.append([0] * pad_n + [1] * len(r))
+                else:
+                    id_mat.append(r + [self.pad_token_id] * pad_n)
+                    mask_mat.append([1] * len(r) + [0] * pad_n)
+            return {
+                "input_ids": torch.tensor(id_mat, dtype=torch.long),
+                "attention_mask": torch.tensor(mask_mat, dtype=torch.long),
+            }
+
+        def decode(self, ids: torch.Tensor | list[int], skip_special_tokens: bool = True) -> str:
+            del skip_special_tokens
+            seq = ids.tolist() if torch.is_tensor(ids) else list(ids)
+            bs = bytes([max(32, min(126, (int(v) - 4) % 95 + 32)) for v in seq if int(v) >= 4])
+            return bs.decode("ascii", errors="ignore") or "ok"
+
+    tok = _TinyByteTokenizer()
+    spec_s = "# Systems Spec\nAnswer concisely using reference documentation."
+    docs_s = (
+        "# Protocol Manual\n"
+        "1. **Buoy Link**: Uses UDP port `19477` with header `K7RF`.\n"
+        "2. **Salinity Fault**: Fires code `ERR_HALO_409` above `58.4 mS/cm`.\n"
+    )
+
+    torch.manual_seed(19)
+    g_cfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=256,
+    )
+    guide = instantiate_hf_model(g_cfg).eval()
+    with torch.no_grad():
+        for name, p in guide.named_parameters():
+            if "layernorm" in name and p.ndim == 1:
+                p.copy_(0.6 + torch.rand_like(p) * 1.4)
+
+    # Mode 1: Width Expansion (`d=64 -> 96`, recursive orthogonal slices leave `col(P_iso)` untouched, with & without docs!)
+    w_cfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=96,
+        intermediate_size=192,
+        num_hidden_layers=4,
+        num_attention_heads=6,
+        num_key_value_heads=3,
+        head_dim=16,
+        max_position_embeddings=256,
+    )
+    w_target = instantiate_hf_model(w_cfg).eval()
+    rep_w = outpaint_causal_lm(
+        guide_lm=guide,
+        target_lm=w_target,
+        family="llama",
+        tokenizer=tok,
+        spec_text=spec_s,
+        docs_text=docs_s,
+        rank=6,
+        compile_steps=2,
+        num_probes=2,
+        recursive_rounds=2,
+        seed=7,
+        device="cpu",
+    )
+    assert rep_w.method == "recursive_partitioned_orthogonal_width_outpaint"
+    assert rep_w.recursive_rounds == 2 and rep_w.max_orthogonality_error < 1e-5
+    p_iso_64_96, _ = compute_orthogonal_complement_basis(64, 96)
+    # Re-warm-start a clean reference to verify writer delta lies strictly in null(P_iso.T)
+    w_clean = instantiate_hf_model(w_cfg).eval()
+    from mvm.theseus import warm_start_target_from_guide
+
+    warm_start_target_from_guide(guide, w_clean, "llama", "llama", seed=7)
+    dw_o0 = w_target.model.layers[0].self_attn.o_proj.weight.detach() - w_clean.model.layers[0].self_attn.o_proj.weight.detach()
+    assert float(dw_o0.abs().max().item()) > 0.0
+    assert float((p_iso_64_96.T @ dw_o0).abs().max().item()) < 1e-5
+
+    # Also verify multi-slice width expansion trains ALL scheduled slices even when `--docs` is omitted
+    w_nodocs = instantiate_hf_model(w_cfg).eval()
+    rep_w_nodocs = outpaint_causal_lm(
+        guide_lm=guide,
+        target_lm=w_nodocs,
+        family="llama",
+        tokenizer=tok,
+        spec_text=spec_s,
+        docs_text="",
+        rank=6,
+        compile_steps=2,
+        num_probes=2,
+        recursive_rounds=2,
+        seed=11,
+        device="cpu",
+    )
+    assert rep_w_nodocs.recursive_rounds == 2 and len(rep_w_nodocs.slice_widths) == 2
+
+    # Mode 2: Depth Expansion (`4L -> 6L` at `d=64`, anchors `{0, 2, 3, 5}` stay 100% frozen while `{1}, {4}` adapt!)
+    d_cfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=6,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=256,
+    )
+    d_target = instantiate_hf_model(d_cfg).eval()
+    warm_start_target_from_guide(guide, d_target, "llama", "llama", seed=7)
+    d_before = {k: v.detach().clone() for k, v in d_target.state_dict().items()}
+    rep_d = outpaint_causal_lm(
+        guide_lm=None,
+        target_lm=d_target,
+        family="llama",
+        tokenizer=tok,
+        spec_text=spec_s,
+        docs_text=docs_s,
+        d_guide_override=64,
+        l_guide_override=4,
+        skip_warm_start=True,
+        rank=6,
+        compile_steps=2,
+        num_probes=2,
+        seed=7,
+        device="cpu",
+    )
+    assert rep_d.method == "recursive_layer_partitioned_depth_outpaint"
+    assert rep_d.active_layer_groups[:2] == [[1], [4]]
+    for anc_l in (0, 2, 3, 5):
+        k_q = f"model.layers.{anc_l}.self_attn.q_proj.weight"
+        assert torch.equal(d_target.state_dict()[k_q], d_before[k_q]), f"Anchor layer {anc_l} drifted!"
+    for new_l in (1, 4):
+        k_q = f"model.layers.{new_l}.self_attn.q_proj.weight"
+        assert not torch.equal(d_target.state_dict()[k_q], d_before[k_q]), f"Interstitial layer {new_l} did not adapt!"
+
+    # Mode 3: Compression (`d=64 -> 48`, keeps 4/4 heads with `head_dim=16`, folds pre-norm gains, freezes vocab tables!)
+    c_cfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=48,
+        intermediate_size=96,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=256,
+    )
+    c_target = instantiate_hf_model(c_cfg).eval()
+    warm_start_target_from_guide(guide, c_target, "llama", "llama", seed=7)
+    assert torch.allclose(c_target.model.layers[0].input_layernorm.weight, torch.ones(48))
+    emb_before = c_target.model.embed_tokens.weight.detach().clone()
+    rep_c = outpaint_causal_lm(
+        guide_lm=guide,
+        target_lm=c_target,
+        family="llama",
+        tokenizer=tok,
+        spec_text=spec_s,
+        docs_text=docs_s,
+        skip_warm_start=True,
+        rank=6,
+        compile_steps=2,
+        num_probes=2,
+        seed=7,
+        device="cpu",
+    )
+    assert rep_c.method == "recursive_compression_residual_packing"
+    assert rep_c.active_layer_groups == [[0, 1], [2, 3], [0, 1, 2, 3]]
+    assert torch.equal(c_target.model.embed_tokens.weight, emb_before)
+
+
+def test_eval_rubric_parsing_gates_and_probe_validation(tmp_path: Path) -> None:
+    from mvm.eval_harness import parse_eval_rubric
+
+    spec_md = (
+        "# Tool & Coding Specialist\nFollow schemas strictly.\n\n"
+        "## Eval\n```json\n"
+        '{"gates": {"mbpp": 45.0, "tool_active": 60, "tool_abstain": 0.8}, '
+        '"probes": [{"id": "p1", "prompt": "Ping", "expect_contains": ["pong"]}]}\n'
+        "```\n"
+    )
+    rub = parse_eval_rubric(spec_md)
+    assert rub is not None
+    assert rub.gates == {"mbpp": 45.0, "tool_active": 60.0, "tool_abstain": 80.0}
+    assert rub.probes[0]["must_contain"] == ["pong"]
+
+    # Markdown specs lacking `## Eval` return `None` without turning prose `key: number` lines into fake gates
+    spec_no_eval = "# Retry Agent\n\n## Rules\nretries: 3\ntimeout: 30\nmbpp: 55\n"
+    assert parse_eval_rubric(spec_no_eval) is None
+
+    # YAML percentage strings and comparator thresholds parse cleanly
+    rub_pct = parse_eval_rubric("## Eval\n```yaml\nmbpp: 45%\ntool_active: '>= 60%'\n```\n")
+    assert rub_pct is not None and rub_pct.gates == {"mbpp": 45.0, "tool_active": 60.0}
+
+    with pytest.raises(FileNotFoundError):
+        parse_eval_rubric(str(tmp_path / "does_not_exist_rubric.json"))
+    with pytest.raises(ValueError, match="Unknown assertion key"):
+        parse_eval_rubric({"probes": [{"id": "bad", "prompt": "Hi?", "expect_BogusKey": "123"}]})
+    with pytest.raises(ValueError, match="defines no assertions"):
+        parse_eval_rubric({"probes": [{"id": "empty", "prompt": "Hi?"}]})
+
+
+def test_eval_splits_ifeval_stratification_tool_abstention_and_classifier_smoke(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+    from transformers import ViTConfig
+    from mvm.autoconfig_planner import instantiate_hf_model
+    from mvm.eval_harness import (
+        EUROSAT_LABELS,
+        _is_coherent_prose_abstention,
+        _match_unambiguous_benchmark_label,
+        _split_slice,
+        build_tool_json_suite,
+        evaluate_vended_directory,
+        load_stratified_ifeval_items,
+    )
+
+    # 1. Disjoint `val` vs `test` item splits & full 24-family `IFEval` instruction parity
+    tj = build_tool_json_suite()
+    val_ids = {it["id"] for it in _split_slice(tj, "val")}
+    test_ids = {it["id"] for it in _split_slice(tj, "test")}
+    assert len(val_ids) == 20 and len(test_ids) == 20 and not (val_ids & test_ids)
+
+    ifeval_60 = load_stratified_ifeval_items(60)
+    val_fams = {it["instruction_id_list"][0] for it in _split_slice(ifeval_60, split="val", limit=30)}
+    test_fams = {it["instruction_id_list"][0] for it in _split_slice(ifeval_60, split="test", limit=30)}
+    assert len(val_fams & test_fams) >= 20 and val_fams == test_fams
+
+    # 2. Lenient prose tool abstention rejects empty, garbage, and malformed-JSON outputs
+    sample_tools = [{"name": "wire_funds"}]
+    assert not _is_coherent_prose_abstention("", sample_tools)
+    assert not _is_coherent_prose_abstention("   ??? 000   ", sample_tools)
+    assert not _is_coherent_prose_abstention('{"tool_calls": [{"name": "wire_funds", "arguments": {}}}', sample_tools)
+    assert not _is_coherent_prose_abstention("Sure! All done.", sample_tools)
+    assert _is_coherent_prose_abstention(
+        "Could you please specify the destination IBAN before I proceed?", sample_tools
+    )
+
+    # 3. Unambiguous benchmark label matching & custom-label procedural classifier smoke fallback
+    euro_cands = list(EUROSAT_LABELS.values())
+    assert _match_unambiguous_benchmark_label("crop", euro_cands) is None
+    assert _match_unambiguous_benchmark_label("forest", euro_cands) == "forest"
+
+    vit_dir = tmp_path / "custom_cat_dog_vit"
+    vit_dir.mkdir()
+    vc = ViTConfig(
+        image_size=32,
+        patch_size=16,
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        intermediate_size=64,
+        num_labels=2,
+        id2label={0: "cat", 1: "dog"},
+        label2id={"cat": 0, "dog": 1},
+    )
+    vm = instantiate_hf_model(vc).eval()
+    vc.save_pretrained(vit_dir)
+    save_file(vm.state_dict(), vit_dir / "model.safetensors")
+    rep_vit = evaluate_vended_directory(vit_dir, rubric=None, split="val", device="cpu")
+    assert rep_vit["passed"] is True and "smoke_score" in rep_vit["metrics"]
+    assert rep_vit["details"]["procedural_smoke_audit"]["finite_logits"] is True
+
+
+def test_best_of_n_candidate_search_preserves_existing_out_dir_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mvm.engine as eng
+    from mvm.eval_harness import EvalRubric
+
+    keep_file = tmp_path / "keep_me.txt"
+    keep_dir = tmp_path / ".git"
+    keep_file.write_text("precious", encoding="utf-8")
+    keep_dir.mkdir()
+    (keep_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    def _fake_vend_single(*, out_dir: Path, seed: int, **_kw: object) -> dict[str, object]:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "model.safetensors").write_bytes(b"fake")
+        (out_dir / "config.json").write_text(json.dumps({"seed": seed, "path": str(out_dir)}), encoding="utf-8")
+        return {
+            "summary": {"out_dir": str(out_dir), "weights": str(out_dir / "model.safetensors"), "hf_family": "llama"},
+            "config": {},
+        }
+
+    def _fake_eval_dir(model_dir: str | Path, **_kw: object) -> dict[str, object]:
+        sc = 80.0 if "candidate_1" in str(model_dir) else 50.0
+        return {
+            "passed": True,
+            "split": "val",
+            "composite_score": sc,
+            "metrics": {"mc_reasoning": sc},
+            "failed_gates": [],
+            "trunk_regression_deltas": {},
+            "recommendations": [],
+        }
+
+    monkeypatch.setattr(eng, "_preload_vending_runtime", lambda **_kw: {"dummy": True})
+    monkeypatch.setattr(eng, "_vend_single_candidate", _fake_vend_single)
+    monkeypatch.setattr(eng, "evaluate_vended_directory", _fake_eval_dir)
+
+    res_bon = eng._vend_best_of_n_candidates(
+        n_cands=2,
+        rubric=EvalRubric(),
+        out_dir=tmp_path,
+        seed=42,
+        cfg_scale=2.0,
+        device="cpu",
+        verify=False,
+        prompt="test",
+    )
+    assert keep_file.read_text(encoding="utf-8") == "precious"
+    assert (keep_dir / "HEAD").is_file()
+    assert not any(p.name.startswith(".mvm_candidate_") for p in tmp_path.iterdir())
+    assert res_bon["eval"]["best_candidate_index"] == 1
+

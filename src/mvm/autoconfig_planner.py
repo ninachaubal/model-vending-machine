@@ -254,6 +254,19 @@ def normalize_hf_family_name(arch: str) -> str:
     return alias
 
 
+def has_explicit_llm_family_in_prompt(prompt: str) -> bool:
+    header = prompt[:600].lower()
+    if re.search(r"\bolmo(?:[- ]?2)?\b", header):
+        return True
+    if re.search(r"\bgemma(?:[- ]?3)?\b", header) and "embeddinggemma" not in header:
+        return True
+    if re.search(r"\bqwen(?:[- ]?3)?\b", header):
+        return True
+    if re.search(r"\bllama\b", header):
+        return True
+    return False
+
+
 def infer_hf_family(
     prompt: str,
     slot: str = "auto",
@@ -423,7 +436,7 @@ def solve_family_topology(
         width_grid = [anchor_d]
     else:
         width_grid = sorted(
-            {256, 384, 512, 640, 768, 896, 1024, 1152, 1280, 1536, 1792, 2048, 2560, anchor_d}
+            {256, 384, 512, 640, 768, 896, 1024, 1152, 1280, 1536, 1792, 2048, 2304, 2560, 3072, 3584, 4096, anchor_d}
         )
 
     best_cfg: PretrainedConfig | None = None
@@ -442,12 +455,30 @@ def solve_family_topology(
                 pref_hd = int(getattr(anchor, "head_dim", anchor_d // max(anchor_heads, 1)))
                 orig_kv = int(getattr(anchor, "num_key_value_heads", anchor_heads))
                 gqa_group = max(1, anchor_heads // max(orig_kv, 1))
-                if "head_dim" in base_dict and (anchor_heads * pref_hd) != anchor_d:
+                if fam in HF_CAUSAL_LM_FAMILIES and d_cand < anchor_d:
+                    # Preserve 100% of pretrained attention heads via stock HF decoupled `head_dim`
+                    # (supported natively across Llama, Qwen3, Gemma-3, and OLMo-2 with trust_remote_code=False).
+                    head_dim = pref_hd
+                    n_heads = anchor_heads
+                    kv_heads = orig_kv
+                elif "head_dim" in base_dict and (anchor_heads * pref_hd) != anchor_d:
                     # Decoupled head_dim architectures (e.g. Qwen3 head_dim=128, Gemma-3 head_dim=256):
                     # keep pretrained RoPE head_dim fixed and scale KV groups proportionally with width.
                     head_dim = pref_hd
-                    kv_heads = max(1, int(round(orig_kv * (d_cand / float(max(anchor_d, 1))))))
-                    n_heads = kv_heads * gqa_group
+                    ideal_kv = max(1.0, orig_kv * (d_cand / float(max(anchor_d, 1))))
+                    if fam == "gemma":
+                        # Gemma3TextConfig enforces `hidden_size % num_attention_heads == 0`
+                        max_kv = max(1, d_cand // max(gqa_group, 1))
+                        valid_kvs = [k for k in range(1, max_kv + 1) if d_cand % (k * gqa_group) == 0]
+                        if valid_kvs:
+                            kv_heads = min(valid_kvs, key=lambda k: abs(k - ideal_kv))
+                            n_heads = kv_heads * gqa_group
+                        else:
+                            n_heads = _choose_num_heads(d_cand, preferred_head_dim=min(pref_hd, 128))
+                            kv_heads = n_heads // gqa_group if (n_heads % gqa_group == 0) else 1
+                    else:
+                        kv_heads = max(1, int(round(ideal_kv)))
+                        n_heads = kv_heads * gqa_group
                 elif d_cand >= pref_hd * gqa_group and d_cand % (pref_hd * gqa_group) == 0:
                     head_dim = pref_hd
                     n_heads = d_cand // pref_hd
@@ -470,14 +501,17 @@ def solve_family_topology(
                 d_dict["intermediate_size"] = inter
                 if "num_key_value_heads" in d_dict:
                     d_dict["num_key_value_heads"] = int(kv_heads)
-                if "head_dim" in d_dict:
+                if "head_dim" in d_dict or (fam in HF_CAUSAL_LM_FAMILIES and (n_heads * int(head_dim)) != d_cand):
                     d_dict["head_dim"] = int(head_dim)
                 if fam == "gemma" and "query_pre_attn_scalar" in d_dict:
                     d_dict["query_pre_attn_scalar"] = int(head_dim)
                 if fam == "qwen" and "max_window_layers" in d_dict:
                     d_dict["max_window_layers"] = int(l_cand)
 
-            cfg = _config_from_dict(d_dict)
+            try:
+                cfg = _config_from_dict(d_dict)
+            except ValueError:
+                continue
             if fam not in HF_CAUSAL_LM_FAMILIES:
                 cfg.num_labels = int(num_outputs)
                 cfg.id2label = id2label
@@ -501,7 +535,11 @@ def solve_family_topology(
                 best_score = score
                 best_cfg = cfg
 
-    assert best_cfg is not None
+    if best_cfg is None:
+        raise ValueError(
+            f"No valid {fam!r} topology found for target_params={target_params!r}, "
+            f"target_layers={target_layers!r}, target_hidden_size={target_hidden_size!r}."
+        )
     return best_cfg
 
 
@@ -771,9 +809,18 @@ def save_hf_companion_artifacts(out_dir: Path, family: str) -> dict[str, str]:
     if fam in ("llama", "gemma", "qwen", "olmo", "modernbert"):
         tok = load_family_tokenizer(fam)
         tok.save_pretrained(out_dir)
+        tcfg_path = out_dir / "tokenizer_config.json"
+        if tcfg_path.is_file():
+            try:
+                tcfg = json.loads(tcfg_path.read_text(encoding="utf-8"))
+                if isinstance(tcfg, dict) and tcfg.get("clean_up_tokenization_spaces") is True:
+                    tcfg["clean_up_tokenization_spaces"] = False
+                    tcfg_path.write_text(json.dumps(tcfg, indent=2) + "\n", encoding="utf-8")
+            except Exception:
+                pass
         if (out_dir / "tokenizer.json").is_file():
             written["tokenizer_json"] = "tokenizer.json"
-        if (out_dir / "tokenizer_config.json").is_file():
+        if tcfg_path.is_file():
             written["tokenizer_config"] = "tokenizer_config.json"
     elif fam == "vit":
         payload = {

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import gc
 import json
 import os
+import re
+import shutil
 import sys
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +20,7 @@ from .autoconfig_planner import (
     ANCHOR_BLUEPRINT_TO_HF_FAMILY,
     HF_CAUSAL_LM_FAMILIES,
     describe_config_topology,
+    has_explicit_llm_family_in_prompt,
     instantiate_hf_model,
     load_family_tokenizer,
     load_hf_auto_dir,
@@ -31,11 +36,22 @@ from .blueprints import (
     BlueprintSpec,
     _infer_slot_from_prompt,
 )
+from .eval_harness import (
+    CAPABILITY_AXES,
+    EvalRubric,
+    evaluate_vended_directory,
+    evaluate_vended_directory_splits,
+    infer_optimize_for_from_text,
+    parse_eval_rubric,
+    parse_optimize_for,
+    strip_eval_section_from_spec,
+)
 from .flow_generator import (
     LapeFlowTransformer,
     build_token_semantic_conditioning,
     resolve_blueprint_token_prior,
 )
+from .outpaint import OutpaintReport, load_docs_context, outpaint_causal_lm
 from .prompt_encoder import PromptEncoder
 from .tangent_manifold import (
     THETA_TARGET_RMS,
@@ -50,8 +66,8 @@ from .verifier import ThetaVerifier
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CHECKPOINT_NAME = "mvm-theta3b"
-VERSIONED_CHECKPOINT_NAME = "mvm-theta3b-v0.6"
-PREV_CHECKPOINT_NAME = "mvm-theta3b-v0.5"
+VERSIONED_CHECKPOINT_NAME = "mvm-theta3b-v0.7"
+PREV_CHECKPOINT_NAME = "mvm-theta3b-v0.6"
 DEFAULT_HF_CHECKPOINT_REPO = "ninachaubal/mvm-theta3b"
 FALLBACK_HF_CHECKPOINT_REPO = "ninachaubal/mvm-theta3b-v0.3"
 DEFAULT_GENERATOR_PATH = PROJECT_ROOT / "checkpoints" / DEFAULT_CHECKPOINT_NAME
@@ -95,6 +111,11 @@ def parse_semver_tuple(ver_str: str | None) -> tuple[int, int, int] | None:
     while len(nums) < 3:
         nums.append(0)
     return (nums[0], nums[1], nums[2])
+
+
+def _progress_err(msg: str) -> None:
+    if os.environ.get("MVM_QUIET", "0") != "1":
+        print(f"[mvm] {msg}", file=sys.stderr, flush=True)
 
 
 def _read_ckpt_dir_version(path: Path) -> str | None:
@@ -240,6 +261,8 @@ def _synthesize_state_dict_in_theta(
     cfg_scale: float,
     seed: int,
     force_native_windows: bool = False,
+    eval_weights: torch.Tensor | None = None,
+    eval_guidance_scale: float = 0.85,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor, Any, str]:
     prep = bridge.prepare_single_window(skeleton_or_sd, pad_to_window=False)
     if generator is not None and prompt_enc is not None:
@@ -280,8 +303,14 @@ def _synthesize_state_dict_in_theta(
             seed=seed,
             blueprint_name=blueprint_name,
             reference_state_dict=prep.reference_state_dict,
+            eval_weights=eval_weights,
+            eval_guidance_scale=eval_guidance_scale,
         )
-        generator_mode = "lape_flow_matching"
+        generator_mode = (
+            "lape_flow_matching+eval_steered"
+            if (generator.has_eval_head and eval_weights is not None and float(eval_weights.abs().sum().item()) > 1e-6)
+            else "lape_flow_matching"
+        )
     else:
         rng = torch.Generator(device="cpu").manual_seed(seed)
         raw_noise = torch.randn((prep.n_valid_tokens, 128), generator=rng)
@@ -320,10 +349,392 @@ def vend_model(
     seed: int = 42,
     device: str = "auto",
     verify: bool = True,
+    optimize_for: str | list[str] | dict[str, float] | None = None,
+    docs: str | Path | list[str | Path] | None = None,
+    pure_flow: bool = False,
+    eval_spec: str | Path | dict[str, Any] | None = None,
+    candidates: int = 1,
 ) -> dict[str, Any]:
-    t_start = time.time()
+    out_dir = Path(out_dir)
+    has_embedded_eval = bool(
+        re.search(r"^#{2,}\s+Eval(?:uation|s| Rubric)?\b", prompt, flags=re.MULTILINE | re.IGNORECASE)
+    )
+    embedded_rubric = parse_eval_rubric(prompt) if has_embedded_eval else None
+    clean_prompt = strip_eval_section_from_spec(prompt) if has_embedded_eval else prompt
+
+    run_eval_requested = eval_spec is not None
+    rubric: EvalRubric | None = None
+    if run_eval_requested:
+        if isinstance(eval_spec, str) and eval_spec.strip().lower() == "auto":
+            rubric = embedded_rubric or EvalRubric()
+        else:
+            rubric = parse_eval_rubric(eval_spec) or embedded_rubric or EvalRubric()
+
+    meta_rubric = rubric or embedded_rubric
+    n_cands = max(1, int(candidates))
+    if n_cands > 1:
+        _progress_err(f"Starting Best-of-{n_cands} validation search -> {out_dir}")
+        return _vend_best_of_n_candidates(
+            n_cands=n_cands,
+            rubric=meta_rubric or EvalRubric(),
+            prompt=clean_prompt,
+            out_dir=out_dir,
+            slot=slot,
+            size=size,
+            blueprint_name=blueprint_name,
+            num_outputs=num_outputs,
+            labels=labels,
+            modalities=modalities,
+            hf_auto=hf_auto,
+            arch=arch,
+            params=params,
+            layers=layers,
+            hidden_size=hidden_size,
+            lora=lora,
+            base_model=base_model,
+            lora_rank=lora_rank,
+            morph_from=morph_from,
+            morph_steps=morph_steps,
+            checkpoint_path=checkpoint_path,
+            theta_model=theta_model,
+            steps=steps,
+            cfg_scale=cfg_scale,
+            seed=seed,
+            device=device,
+            verify=verify,
+            optimize_for=optimize_for,
+            docs=docs,
+            pure_flow=pure_flow,
+        )
+
+    res = _vend_single_candidate(
+        prompt=clean_prompt,
+        out_dir=out_dir,
+        slot=slot,
+        size=size,
+        blueprint_name=blueprint_name,
+        num_outputs=num_outputs,
+        labels=labels,
+        modalities=modalities,
+        hf_auto=hf_auto,
+        arch=arch,
+        params=params,
+        layers=layers,
+        hidden_size=hidden_size,
+        lora=lora,
+        base_model=base_model,
+        lora_rank=lora_rank,
+        morph_from=morph_from,
+        morph_steps=morph_steps,
+        checkpoint_path=checkpoint_path,
+        theta_model=theta_model,
+        steps=steps,
+        cfg_scale=cfg_scale,
+        seed=seed,
+        device=device,
+        verify=verify,
+        optimize_for=optimize_for,
+        docs=docs,
+        pure_flow=pure_flow,
+        rubric=meta_rubric,
+    )
+    if run_eval_requested and rubric is not None:
+        _progress_err("Evaluating vended checkpoint on split='val' and locked split='test' (single model load)...")
+        trunk_base = _lookup_trunk_baseline_dict(res)
+        split_reps = evaluate_vended_directory_splits(
+            out_dir,
+            rubric=rubric,
+            splits=("val", "test"),
+            trunk_baseline=trunk_base,
+            trunk_baseline_is_fast_val_profile=(trunk_base is not None),
+            device=device,
+        )
+        val_rep = split_reps["val"]
+        test_rep = split_reps["test"]
+        eval_payload = {"val": val_rep, "locked_test": test_rep}
+        (out_dir / "eval_report.json").write_text(
+            json.dumps(eval_payload, indent=2) + "\n", encoding="utf-8"
+        )
+        res["eval"] = eval_payload
+        res["summary"]["eval"] = {
+            "passed_val": val_rep["passed"],
+            "passed_locked_test": test_rep["passed"],
+            "val_composite": val_rep["composite_score"],
+            "locked_test_composite": test_rep["composite_score"],
+            "val_metrics": val_rep["metrics"],
+            "locked_test_metrics": test_rep["metrics"],
+            "failed_gates": val_rep["failed_gates"],
+            "trunk_regression_deltas": val_rep["trunk_regression_deltas"],
+            "recommendations": val_rep["recommendations"],
+            "eval_report": str(out_dir / "eval_report.json"),
+        }
+    return res
+
+
+def _lookup_trunk_baseline_dict(vend_result: dict[str, Any]) -> dict[str, float] | None:
+    cfg = vend_result.get("config") or {}
+    raw_base = cfg.get("trunk_eval_baseline")
+    if isinstance(raw_base, dict):
+        return {str(k): float(v) for k, v in raw_base.items()}
+    return None
+
+
+def _preload_vending_runtime(
+    *,
+    checkpoint_path: str | Path | None,
+    theta_model: str,
+    device: str,
+) -> dict[str, Any]:
     exec_device = resolve_device(device)
     resolved_ckpt = resolve_checkpoint_path(checkpoint_path)
+    bridge = get_theta_bridge(model_id=theta_model, device=str(exec_device))
+    generator: LapeFlowTransformer | None = None
+    ckpt_meta: dict[str, Any] = {}
+    if resolved_ckpt is not None:
+        generator, ckpt_meta = LapeFlowTransformer.load_checkpoint(
+            resolved_ckpt, device=exec_device
+        )
+        hf_origin = _CKPT_HF_ORIGIN.get(resolved_ckpt.resolve())
+        if hf_origin is not None:
+            generator.attach_hf_source(hf_origin[0], hf_origin[1])
+    prompt_enc: PromptEncoder | None = None
+    if generator is not None:
+        prompt_enc = PromptEncoder(
+            model_id=ckpt_meta.get("prompt_encoder", PromptEncoder.DEFAULT_MODEL_ID),
+            device=str(exec_device),
+            use_hash_fallback=bool(ckpt_meta.get("use_hash_fallback", False)),
+            embed_dim=generator.config.prompt_dim,
+        )
+    return {
+        "exec_device": exec_device,
+        "resolved_ckpt": resolved_ckpt,
+        "bridge": bridge,
+        "generator": generator,
+        "ckpt_meta": ckpt_meta,
+        "prompt_enc": prompt_enc,
+    }
+
+
+def _vend_best_of_n_candidates(
+    *,
+    n_cands: int,
+    rubric: EvalRubric,
+    out_dir: Path,
+    seed: int,
+    cfg_scale: float,
+    device: str,
+    verify: bool,
+    **common_kw: Any,
+) -> dict[str, Any]:
+    """Sample `N` candidates, score strictly on `val`, dispense the Pareto winner, and run locked `test` once."""
+    t0 = time.time()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg_multipliers = (1.0, 1.25, 0.85, 1.40, 1.10, 0.75)
+    guidance_scales = (0.85, 1.25, 0.45, 1.50, 1.00, 0.25)
+
+    cand_records: list[dict[str, Any]] = []
+    best_idx = 0
+    best_key = (-1, -1e9)
+    cand_results: list[dict[str, Any]] = []
+    cand_val_reports: list[dict[str, Any]] = []
+    cand_dirs: list[Path] = [out_dir / f".mvm_candidate_{idx}" for idx in range(n_cands)]
+    executed_dirs: list[Path] = []
+
+    is_lora_cand = bool(
+        common_kw.get("lora")
+        or common_kw.get("base_model") is not None
+        or common_kw.get("lora_rank") is not None
+        or common_kw.get("slot") == "lora"
+        or (isinstance(common_kw.get("blueprint_name"), str) and str(common_kw["blueprint_name"]).startswith("lora_"))
+    )
+    shared_runtime: dict[str, Any] | None = None
+    if not is_lora_cand:
+        shared_runtime = _preload_vending_runtime(
+            checkpoint_path=common_kw.get("checkpoint_path"),
+            theta_model=str(common_kw.get("theta_model", "weightspacelabs/theta-3B")),
+            device=device,
+        )
+
+    try:
+        for idx in range(n_cands):
+            c_dir = cand_dirs[idx]
+            if c_dir.exists():
+                shutil.rmtree(c_dir)
+            executed_dirs.append(c_dir)
+            c_seed = int(seed) + idx * 37
+            c_cfg = round(float(cfg_scale) * cfg_multipliers[idx % len(cfg_multipliers)], 3)
+            c_guid = guidance_scales[idx % len(guidance_scales)]
+            c_res = _vend_single_candidate(
+                out_dir=c_dir,
+                seed=c_seed,
+                cfg_scale=c_cfg,
+                device=device,
+                verify=False,
+                rubric=rubric,
+                eval_guidance_scale=c_guid,
+                _preloaded_runtime=shared_runtime,
+                **common_kw,
+            )
+            t_base = _lookup_trunk_baseline_dict(c_res)
+            val_rep = evaluate_vended_directory(
+                c_dir,
+                rubric=rubric,
+                split="val",
+                trunk_baseline=t_base,
+                trunk_baseline_is_fast_val_profile=(t_base is not None),
+                device=device,
+            )
+            rank_key = (1 if val_rep["passed"] else 0, float(val_rep["composite_score"]))
+            if rank_key > best_key:
+                best_key = rank_key
+                best_idx = idx
+            cand_records.append(
+                {
+                    "candidate_index": idx,
+                    "seed": c_seed,
+                    "cfg_scale": c_cfg,
+                    "eval_guidance_scale": c_guid,
+                    "hf_family": c_res["summary"].get("hf_family"),
+                    "passed_val": val_rep["passed"],
+                    "val_composite": val_rep["composite_score"],
+                    "val_metrics": val_rep["metrics"],
+                    "failed_gates": val_rep["failed_gates"],
+                }
+            )
+            cand_results.append(c_res)
+            cand_val_reports.append(val_rep)
+            if val_rep["passed"] and float(val_rep["composite_score"]) >= 99.9:
+                break
+
+        win_dir = executed_dirs[best_idx]
+        win_res = cand_results[best_idx]
+        win_dir_str = str(win_dir)
+        out_dir_str = str(out_dir)
+        # Move ONLY the winning candidate's artifacts into `out_dir`, preserving any unrelated files in `out_dir`!
+        for item in list(win_dir.iterdir()):
+            dest = out_dir / item.name
+            if dest.exists():
+                if dest.is_dir():
+                    shutil.rmtree(dest)
+                else:
+                    dest.unlink()
+            shutil.move(str(item), str(dest))
+    finally:
+        for c_dir in cand_dirs:
+            if c_dir.exists():
+                shutil.rmtree(c_dir, ignore_errors=True)
+        del shared_runtime
+        gc.collect()
+
+    for json_fname in ("config.json", "mvm_metadata.json"):
+        jp = out_dir / json_fname
+        if jp.is_file():
+            raw_j = jp.read_text(encoding="utf-8")
+            if win_dir_str in raw_j:
+                jp.write_text(raw_j.replace(win_dir_str, out_dir_str), encoding="utf-8")
+
+    win_res["summary"]["out_dir"] = out_dir_str
+    win_res["summary"]["weights"] = str(_resolve_weights_safetensors_path(out_dir))
+    if isinstance(win_res["summary"].get("artifacts"), dict):
+        win_res["summary"]["artifacts"] = {
+            ak: (av.replace(win_dir_str, out_dir_str) if isinstance(av, str) else av)
+            for ak, av in win_res["summary"]["artifacts"].items()
+        }
+    if isinstance(win_res.get("config"), dict) and isinstance(win_res["config"].get("extra_artifacts"), dict):
+        win_res["config"]["extra_artifacts"] = {
+            ak: (av.replace(win_dir_str, out_dir_str) if isinstance(av, str) else av)
+            for ak, av in win_res["config"]["extra_artifacts"].items()
+        }
+    if verify:
+        ver_rep = verify_model_directory(
+            out_dir, theta_model=common_kw.get("theta_model", "weightspacelabs/theta-3B"), device=device
+        )
+        win_res["verification"] = ver_rep
+        win_res["summary"]["verification"] = {
+            "on_theta_manifold": ver_rep.get("on_theta_manifold"),
+            "roundtrip_global_r2": ver_rep.get("roundtrip_global_r2"),
+            "roundtrip_weight_cosine": ver_rep.get("roundtrip_weight_cosine"),
+        }
+
+    t_base = _lookup_trunk_baseline_dict(win_res)
+    val_win = cand_val_reports[best_idx]
+    test_win = evaluate_vended_directory(
+        out_dir,
+        rubric=rubric,
+        split="test",
+        trunk_baseline=t_base,
+        trunk_baseline_is_fast_val_profile=(t_base is not None),
+        device=device,
+    )
+    eval_payload = {
+        "best_candidate_index": best_idx,
+        "num_candidates_evaluated": len(cand_records),
+        "candidates_val_trace": cand_records,
+        "val": val_win,
+        "locked_test": test_win,
+        "search_seconds": round(time.time() - t0, 2),
+    }
+    (out_dir / "eval_report.json").write_text(
+        json.dumps(eval_payload, indent=2) + "\n", encoding="utf-8"
+    )
+    win_res["eval"] = eval_payload
+    win_res["summary"]["eval"] = {
+        "best_candidate_index": best_idx,
+        "num_candidates_evaluated": len(cand_records),
+        "passed_val": val_win["passed"],
+        "passed_locked_test": test_win["passed"],
+        "val_composite": val_win["composite_score"],
+        "locked_test_composite": test_win["composite_score"],
+        "val_metrics": val_win["metrics"],
+        "locked_test_metrics": test_win["metrics"],
+        "failed_gates": val_win["failed_gates"],
+        "trunk_regression_deltas": val_win["trunk_regression_deltas"],
+        "recommendations": val_win["recommendations"],
+        "eval_report": str(out_dir / "eval_report.json"),
+    }
+    return win_res
+
+
+def _vend_single_candidate(
+    prompt: str,
+    out_dir: Path,
+    slot: str = "auto",
+    size: str = "auto",
+    blueprint_name: str | None = None,
+    num_outputs: int | None = None,
+    labels: list[str] | None = None,
+    modalities: list[str] | None = None,
+    hf_auto: bool = False,
+    arch: str | None = None,
+    params: str | int | float | None = None,
+    layers: int | None = None,
+    hidden_size: int | None = None,
+    lora: bool = False,
+    base_model: str | None = None,
+    lora_rank: int | None = None,
+    morph_from: str | None = None,
+    morph_steps: int = 24,
+    checkpoint_path: str | Path | None = None,
+    theta_model: str = "weightspacelabs/theta-3B",
+    steps: int = 32,
+    cfg_scale: float = 2.0,
+    seed: int = 42,
+    device: str = "auto",
+    verify: bool = True,
+    optimize_for: str | list[str] | dict[str, float] | None = None,
+    docs: str | Path | list[str | Path] | None = None,
+    pure_flow: bool = False,
+    rubric: EvalRubric | None = None,
+    eval_guidance_scale: float = 0.85,
+    _preloaded_runtime: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    t_start = time.time()
+    exec_device = _preloaded_runtime["exec_device"] if _preloaded_runtime is not None else resolve_device(device)
+    resolved_ckpt = (
+        _preloaded_runtime["resolved_ckpt"]
+        if _preloaded_runtime is not None
+        else resolve_checkpoint_path(checkpoint_path)
+    )
 
     if blueprint_name is not None:
         bp_clean = blueprint_name.strip()
@@ -338,8 +749,8 @@ def vend_model(
         else:
             valid_bps = sorted(ANCHOR_BLUEPRINT_TO_HF_FAMILY.keys())
             raise ValueError(
-                f"Unknown --blueprint {bp_clean!r}. Supported v0.6 anchor blueprints: {', '.join(valid_bps)} "
-                "(or use '--arch {llama,gemma,qwen,olmo,vit,modernbert,whisper}' / '--lora --base-model <repo>')."
+                f"Unknown --blueprint {bp_clean!r}. Supported v0.7 anchor blueprints: {', '.join(valid_bps)} "
+                "(or use '--arch {auto,llama,gemma,qwen,olmo,vit,modernbert,whisper}' / '--lora --base-model <repo>')."
             )
 
     is_lora_request = bool(
@@ -383,44 +794,51 @@ def vend_model(
             exec_device=exec_device,
             verify=verify,
             t_start=t_start,
+            rubric=rubric,
         )
 
-    bridge = get_theta_bridge(model_id=theta_model, device=str(exec_device))
+    if _preloaded_runtime is not None:
+        bridge = _preloaded_runtime["bridge"]
+        generator = _preloaded_runtime["generator"]
+        ckpt_meta = _preloaded_runtime["ckpt_meta"]
+        prompt_enc = _preloaded_runtime["prompt_enc"]
+    else:
+        bridge = get_theta_bridge(model_id=theta_model, device=str(exec_device))
 
-    generator: LapeFlowTransformer | None = None
-    ckpt_meta: dict[str, Any] = {}
-    if resolved_ckpt is not None:
-        generator, ckpt_meta = LapeFlowTransformer.load_checkpoint(
-            resolved_ckpt, device=exec_device
-        )
-        hf_origin = _CKPT_HF_ORIGIN.get(resolved_ckpt.resolve())
-        if hf_origin is not None:
-            generator.attach_hf_source(hf_origin[0], hf_origin[1])
+        generator = None
+        ckpt_meta = {}
+        if resolved_ckpt is not None:
+            generator, ckpt_meta = LapeFlowTransformer.load_checkpoint(
+                resolved_ckpt, device=exec_device
+            )
+            hf_origin = _CKPT_HF_ORIGIN.get(resolved_ckpt.resolve())
+            if hf_origin is not None:
+                generator.attach_hf_source(hf_origin[0], hf_origin[1])
 
-        ckpt_ver_str = ckpt_meta.get("version")
-        ckpt_ver_tup = parse_semver_tuple(ckpt_ver_str)
-        code_ver_tup = parse_semver_tuple(__version__)
-        if ckpt_ver_tup is not None and code_ver_tup is not None and ckpt_ver_tup > code_ver_tup:
+            ckpt_ver_str = ckpt_meta.get("version")
+            ckpt_ver_tup = parse_semver_tuple(ckpt_ver_str)
+            code_ver_tup = parse_semver_tuple(__version__)
+            if ckpt_ver_tup is not None and code_ver_tup is not None and ckpt_ver_tup > code_ver_tup:
+                print(
+                    f"[mvm] Note: loaded checkpoint (v{ckpt_ver_str}) is newer than installed mvm (v{__version__}); "
+                    "run 'git pull' to get the latest architectures.",
+                    file=sys.stderr,
+                )
+
+        prompt_enc = None
+        if generator is not None:
+            prompt_enc = PromptEncoder(
+                model_id=ckpt_meta.get("prompt_encoder", PromptEncoder.DEFAULT_MODEL_ID),
+                device=str(exec_device),
+                use_hash_fallback=bool(ckpt_meta.get("use_hash_fallback", False)),
+                embed_dim=generator.config.prompt_dim,
+            )
+        elif str(checkpoint_path or "").lower() != "none":
             print(
-                f"[mvm] Note: loaded checkpoint (v{ckpt_ver_str}) is newer than installed mvm (v{__version__}); "
-                "run 'git pull' to get the latest architectures.",
+                f"[mvm] Warning: no trained generator checkpoint available (checked {DEFAULT_GENERATOR_PATH} "
+                f"and {DEFAULT_HF_CHECKPOINT_REPO}); falling back to untrained theta_prior_shell_baseline.",
                 file=sys.stderr,
             )
-
-    prompt_enc: PromptEncoder | None = None
-    if generator is not None:
-        prompt_enc = PromptEncoder(
-            model_id=ckpt_meta.get("prompt_encoder", PromptEncoder.DEFAULT_MODEL_ID),
-            device=str(exec_device),
-            use_hash_fallback=bool(ckpt_meta.get("use_hash_fallback", False)),
-            embed_dim=generator.config.prompt_dim,
-        )
-    elif str(checkpoint_path or "").lower() != "none":
-        print(
-            f"[mvm] Warning: no trained generator checkpoint available (checked {DEFAULT_GENERATOR_PATH} "
-            f"and {DEFAULT_HF_CHECKPOINT_REPO}); falling back to untrained theta_prior_shell_baseline.",
-            file=sys.stderr,
-        )
 
     return _vend_hf_autoconfig_model(
         prompt=prompt,
@@ -447,6 +865,11 @@ def vend_model(
         exec_device=exec_device,
         verify=verify,
         t_start=t_start,
+        optimize_for=optimize_for,
+        docs=docs,
+        pure_flow=pure_flow,
+        rubric=rubric,
+        eval_guidance_scale=eval_guidance_scale,
     )
 
 
@@ -469,6 +892,7 @@ def _vend_autolora(
     exec_device: torch.device,
     verify: bool,
     t_start: float,
+    rubric: EvalRubric | None = None,
 ) -> dict[str, Any]:
     del generator, prompt_enc
     extra_artifacts: dict[str, Any] = {}
@@ -562,6 +986,7 @@ def _vend_autolora(
     config_payload = {
         "mvm_version": __version__,
         "prompt": prompt,
+        **({"eval_rubric": asdict(rubric)} if rubric is not None else {}),
         **spec.to_dict(),
         "autolora": autolora_info,
         "n_params": n_total_params,
@@ -610,6 +1035,49 @@ def _vend_autolora(
     }
 
 
+def _run_subspace_locked_width_outpaint(
+    *,
+    target_lm: torch.nn.Module,
+    d_guide: int,
+    l_guide: int,
+    family: str,
+    spec_text: str,
+    docs_text: str,
+    docs_files: list[str],
+    seed: int,
+    device: torch.device,
+    teacher_lm: torch.nn.Module | None = None,
+) -> OutpaintReport:
+    d_t = int(getattr(target_lm.config, "hidden_size", d_guide))
+    extra_d = max(0, d_t - int(d_guide))
+    is_comp = d_t < int(d_guide) or int(getattr(target_lm.config, "num_hidden_layers", l_guide)) < int(l_guide)
+    scaled_rank = 24 if is_comp else (min(32, max(12, extra_d // 48)) if extra_d > 0 else 12)
+    d_target = int(getattr(target_lm.config, "hidden_size", d_guide))
+    l_target = int(getattr(target_lm.config, "num_hidden_layers", l_guide))
+    _progress_err(
+        f"Running unified recursive weight-filling (family={family}, d={d_guide}->{d_target}, "
+        f"L={l_guide}->{l_target}, docs_chars={len(docs_text)})..."
+    )
+    return outpaint_causal_lm(
+        guide_lm=None,
+        target_lm=target_lm,
+        family=family,
+        tokenizer=load_family_tokenizer(family),
+        spec_text=spec_text,
+        docs_text=docs_text,
+        docs_files=docs_files,
+        d_guide_override=d_guide,
+        l_guide_override=l_guide,
+        teacher_lm=teacher_lm,
+        skip_warm_start=True,
+        rank=scaled_rank,
+        compile_steps=26,
+        num_probes=14,
+        seed=seed,
+        device=device,
+    )
+
+
 def _vend_hf_autoconfig_model(
     *,
     prompt: str,
@@ -636,12 +1104,52 @@ def _vend_hf_autoconfig_model(
     exec_device: torch.device,
     verify: bool,
     t_start: float,
+    optimize_for: str | list[str] | dict[str, float] | None = None,
+    docs: str | Path | list[str | Path] | None = None,
+    pure_flow: bool = False,
+    rubric: EvalRubric | None = None,
+    eval_guidance_scale: float = 0.85,
 ) -> dict[str, Any]:
+    docs_text, docs_files = load_docs_context(docs)
+    eval_weights = (
+        parse_optimize_for(optimize_for)
+        if optimize_for is not None
+        else infer_optimize_for_from_text(prompt, rubric=rubric)
+    )
+
+    auto_arch_ranking: dict[str, Any] | None = None
+    eff_arch = arch or "auto"
+    inferred_slot = _infer_slot_from_prompt(prompt) if slot == "auto" else slot
+    if (
+        eff_arch.lower() == "auto"
+        and morph_from is None
+        and inferred_slot in ("llm", "tiny_lm")
+        and not has_explicit_llm_family_in_prompt(prompt)
+        and generator is not None
+        and prompt_enc is not None
+        and (generator.has_eval_head or "trunk_eval_baselines" in ckpt_meta)
+    ):
+        p_cond_auto = prompt_enc.encode_with_tokens(
+            [prompt], max_tokens=generator.config.max_prompt_tokens
+        )
+        auto_arch_ranking = generator.rank_causal_lm_families(
+            prompt_emb=p_cond_auto.pooled[0],
+            prompt_tokens=p_cond_auto.tokens[0],
+            prompt_mask=p_cond_auto.mask[0],
+            eval_weights=eval_weights,
+            ckpt_meta=ckpt_meta,
+            steps=min(16, max(8, steps // 2)),
+            cfg_scale=cfg_scale,
+            seed=seed,
+        )
+        eff_arch = auto_arch_ranking["selected_family"]
+        _progress_err(f"--arch auto selected trunk '{eff_arch}' (utility={auto_arch_ranking['rankings'][0]['utility']})")
+
     plan = plan_autoconfig(
         prompt=prompt,
         slot=slot,
         size=size,
-        arch=arch,
+        arch=eff_arch,
         morph_from=morph_from,
         num_outputs=num_outputs,
         labels=labels,
@@ -673,6 +1181,8 @@ def _vend_hf_autoconfig_model(
         cfg_scale=cfg_scale,
         seed=seed,
         force_native_windows=True,
+        eval_weights=eval_weights if plan.family in HF_CAUSAL_LM_FAMILIES else None,
+        eval_guidance_scale=eval_guidance_scale,
     )
     generator_mode = f"{generator_mode}+tangent_theta3b"
 
@@ -703,8 +1213,16 @@ def _vend_hf_autoconfig_model(
         out_dtype=torch.bfloat16 if (is_llm and not plan.needs_morph) else torch.float32,
     )
 
-    # 2b. Zero-data specification context distillation closed through Theta-3B's 128-d tangent manifold ($K=0$)
-    if is_llm and generator is not None:
+    is_llm_morph = bool(is_llm and plan.needs_morph)
+    is_width_expansion = bool(
+        is_llm_morph
+        and int(getattr(plan.target_config, "hidden_size", 0))
+        > int(getattr(plan.guide_config, "hidden_size", 0))
+    )
+
+    # 2b. Self-supervised spec context distillation closed through Theta-3B's 128-d tangent manifold
+    # (Skipped when `--pure-flow` is set, OR when CausalLM width-morphing so the unified recursive loop adapts target topology directly!)
+    if is_llm and generator is not None and (not pure_flow) and (not is_llm_morph):
         lm_dt = torch.bfloat16 if exec_device.type == "cuda" else torch.float32
         spec_lm = instantiate_hf_model(plan.guide_config).to(dtype=lm_dt).eval()
         spec_lm.load_state_dict({k: v.to(lm_dt) for k, v in guide_sd.items()}, strict=True)
@@ -797,51 +1315,73 @@ def _vend_hf_autoconfig_model(
     ):
         generator_mode = f"{generator_mode}+sliding_blocks_{l_target}L"
 
-    # 3. Optional zero-data Network-of-Theseus CKA morphing when width/operator changes
+    # 3. Optional zero-data Network-of-Theseus CKA morphing + Unified Recursive Weight-Filling (`outpaint_causal_lm`)
     morph_report: TheseusMorphReport | None = None
+    outpaint_report: OutpaintReport | None = None
+    executed_morph_steps = 0
     if plan.needs_morph:
         guide_model = instantiate_hf_model(plan.guide_config).eval()
         guide_model.load_state_dict(guide_sd, strict=True)
+        del guide_sd
         target_model = instantiate_hf_model(plan.target_config).eval()
+        eff_m_steps = 0 if (is_llm or pure_flow) else int(morph_steps)
+        eff_p_steps = 0 if (is_llm or pure_flow) else max(0, int(round(morph_steps * 1.25)))
+        executed_morph_steps = eff_m_steps
         target_model, morph_report = theseus_morph(
             guide_model,
             target_model,
             family=plan.family,
             guide_family=plan.guide_family,
-            steps_per_stage=morph_steps,
-            polish_steps=max(0, int(round(morph_steps * 1.25))),
+            steps_per_stage=eff_m_steps,
+            polish_steps=eff_p_steps,
             seed=seed,
             device=exec_device,
         )
-        del guide_model
 
-        # Symmetry-breaking wide-subspace specification awakening when width expands (D_target > D_guide, K=0)
-        if (
-            is_llm
-            and generator is not None
-            and int(getattr(plan.target_config, "hidden_size", 0))
-            > int(getattr(plan.guide_config, "hidden_size", 0))
-        ):
-            lm_dt = torch.bfloat16 if exec_device.type == "cuda" else torch.float32
-            target_wide = target_model.to(device=exec_device, dtype=lm_dt).eval()
-            wide_deltas = distill_spec_tangent_deltas(
-                base_lm=target_wide,
-                tokenizer=load_family_tokenizer(plan.family),
-                spec_text=prompt,
-                rank=8,
-                compile_steps=16,
-                num_probes=10,
-                lr=8.5e-4,
-                max_total_l2=14.0,
-                seed=seed + 101,
-                device=exec_device,
-            )
-            t_sd_cur = target_wide.state_dict()
-            for wk, w_dw in wide_deltas.items():
-                if wk in t_sd_cur and t_sd_cur[wk].shape == w_dw.shape:
-                    t_sd_cur[wk] = (t_sd_cur[wk].float().cpu() + w_dw.float().cpu()).to(lm_dt)
-            target_wide.load_state_dict(t_sd_cur, strict=True)
-            target_model = target_wide
+        if is_llm and not pure_flow:
+            d_g = int(getattr(plan.guide_config, "hidden_size", 0))
+            l_g = int(getattr(plan.guide_config, "num_hidden_layers", 0))
+            d_t = int(getattr(plan.target_config, "hidden_size", 0))
+            l_t = int(getattr(plan.target_config, "num_hidden_layers", 0))
+            needs_guide_teacher = (d_t < d_g) or (l_t < l_g)
+            if needs_guide_teacher:
+                outpaint_report = _run_subspace_locked_width_outpaint(
+                    target_lm=target_model,
+                    d_guide=d_g,
+                    l_guide=l_g,
+                    family=plan.family,
+                    spec_text=prompt,
+                    docs_text=docs_text,
+                    docs_files=docs_files,
+                    seed=seed + 101,
+                    device=exec_device,
+                    teacher_lm=guide_model,
+                )
+                del guide_model
+                gc.collect()
+            else:
+                # Pure width (or width+depth) expansion: target_model is an exact isometric functional copy at step 0,
+                # so release guide_model BEFORE moving widened target_model onto GPU!
+                del guide_model
+                gc.collect()
+                outpaint_report = _run_subspace_locked_width_outpaint(
+                    target_lm=target_model,
+                    d_guide=d_g,
+                    l_guide=l_g,
+                    family=plan.family,
+                    spec_text=prompt,
+                    docs_text=docs_text,
+                    docs_files=docs_files,
+                    seed=seed + 101,
+                    device=exec_device,
+                    teacher_lm=None,
+                )
+            mode_tag = "ortho_outpaint" if (d_t > d_g and not needs_guide_teacher) else "recursive_pack"
+            generator_mode = f"{generator_mode}+theseus_cka+{mode_tag}"
+        else:
+            del guide_model
+            gc.collect()
+            generator_mode = f"{generator_mode}+theseus_cka"
 
         out_dt = torch.bfloat16 if is_llm else torch.float32
         decoded_sd = {
@@ -850,7 +1390,28 @@ def _vend_hf_autoconfig_model(
             if torch.is_tensor(v) and v.is_floating_point()
         }
         del target_model
-        generator_mode = f"{generator_mode}+theseus_cka"
+    elif is_llm and (not pure_flow) and (docs_text.strip() or (plan.anchor_num_layers is not None and l_target > int(plan.anchor_num_layers))):
+        lm_dt = torch.bfloat16 if exec_device.type == "cuda" else torch.float32
+        target_model = instantiate_hf_model(plan.target_config).to(dtype=lm_dt).eval()
+        target_model.load_state_dict({k: v.to(lm_dt) for k, v in guide_sd.items()}, strict=True)
+        outpaint_report = _run_subspace_locked_width_outpaint(
+            target_lm=target_model,
+            d_guide=int(plan.target_config.hidden_size),
+            l_guide=int(plan.anchor_num_layers or l_target),
+            family=plan.family,
+            spec_text=prompt,
+            docs_text=docs_text,
+            docs_files=docs_files,
+            seed=seed + 101,
+            device=exec_device,
+        )
+        decoded_sd = {
+            k: v.detach().cpu().to(torch.bfloat16).contiguous()
+            for k, v in target_model.state_dict().items()
+            if torch.is_tensor(v) and v.is_floating_point()
+        }
+        del target_model
+        generator_mode = f"{generator_mode}+outpaint_docs"
     else:
         decoded_sd = guide_sd
 
@@ -958,11 +1519,19 @@ def _vend_hf_autoconfig_model(
     except Exception:
         pass
 
+    trunk_base_vec = (ckpt_meta.get("trunk_eval_baselines") or {}).get(plan.anchor_blueprint)
+    trunk_base_dict = (
+        dict(zip(CAPABILITY_AXES, [float(x) for x in trunk_base_vec]))
+        if isinstance(trunk_base_vec, list) and len(trunk_base_vec) == len(CAPABILITY_AXES)
+        else None
+    )
+
     total_elapsed = time.time() - t_start
     topology_dict = describe_config_topology(plan.target_config)
     metadata_payload: dict[str, Any] = {
         "mvm_version": __version__,
         "prompt": prompt,
+        **({"eval_rubric": asdict(rubric)} if rubric is not None else {}),
         "blueprint": bp_label,
         **plan.to_metadata_dict(),
         "topology": topology_dict,
@@ -970,6 +1539,10 @@ def _vend_hf_autoconfig_model(
         "n_theta_tokens": n_valid_tokens,
         "n_tangent_theta_tokens": int(prep_tan.n_valid_tokens),
         "theseus_morph": morph_report.to_dict() if morph_report is not None else None,
+        "outpaint": outpaint_report.to_dict() if outpaint_report is not None else None,
+        "auto_arch_ranking": auto_arch_ranking,
+        "trunk_eval_baseline": trunk_base_dict,
+        "pure_flow": bool(pure_flow),
         "extra_artifacts": extra_artifacts,
         "provenance": {
             "generator_mode": generator_mode,
@@ -978,7 +1551,9 @@ def _vend_hf_autoconfig_model(
             "prompt_encoder": prompt_enc.model_id if prompt_enc is not None else None,
             "flow_steps": steps if generator is not None else 0,
             "cfg_scale": cfg_scale if generator is not None else 0.0,
-            "morph_steps": morph_steps if plan.needs_morph else 0,
+            "morph_steps": executed_morph_steps,
+            "pure_flow": bool(pure_flow),
+            "docs_files": docs_files,
             "seed": seed,
             "generation_seconds": round(t_gen_elapsed, 3),
             "total_seconds": round(total_elapsed, 3),
@@ -1004,6 +1579,8 @@ def _vend_hf_autoconfig_model(
         "n_theta_tokens": n_valid_tokens,
         "generator_mode": generator_mode,
         "total_seconds": round(total_elapsed, 3),
+        **({"auto_arch_ranking": auto_arch_ranking} if auto_arch_ranking is not None else {}),
+        **({"outpaint": outpaint_report.to_dict()} if outpaint_report is not None else {}),
         **({"artifacts": extra_artifacts} if extra_artifacts else {}),
     }
     if morph_report is not None:

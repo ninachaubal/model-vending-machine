@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a crisp editorial architecture diagram for Model Vending Machine (mvm v0.6) -> assets/mvm_architecture.png."""
+"""Render a crisp editorial architecture diagram for Model Vending Machine (mvm v0.7) -> assets/mvm_architecture.png."""
 from __future__ import annotations
 
 import math
@@ -176,15 +176,15 @@ def main() -> None:
     f_sub = load_font(14, bold=False)
     f_badge = load_font(11, bold=True, mono=True)
 
-    draw.text((s(38), s(24)), "Model Vending Machine (mvm)", fill=C_INK, font=f_h1)
+    draw.text((s(38), s(24)), "Model Vending Machine (mvm v0.7)", fill=C_INK, font=f_h1)
     draw.text(
         (s(38), s(58)),
-        "Zero-shot 1B LLM, multimodal & AutoLoRA synthesis on top of Weight Space Labs' Theta-3B",
+        "Eval-steered 1B LLM, multimodal & AutoLoRA weight synthesis on Weight Space Labs' Theta-3B",
         fill=C_MUTED,
         font=f_sub,
     )
 
-    badge_txt = "ZERO TRAINING DATA (K = 0)  ·  8,192-TOKEN SPEC COMPILER  ·  1B LLMS + MULTIMODAL + AUTOLORA"
+    badge_txt = "EVAL-STEERED LATENT FLOW  ·  ORTHOGONAL OUTPAINTING (--docs)  ·  CLOSED-LOOP EVAL HARNESS"
     bw = draw.textlength(badge_txt, font=f_badge) / SCALE + 28
     bx0 = 1562 - bw
     draw.rounded_rectangle((s(bx0), s(30), s(1562), s(58)), radius=s(7), fill=C_PANEL, outline=C_LINE, width=s(1.5))
@@ -205,10 +205,10 @@ def main() -> None:
     draw.rounded_rectangle((s(tx0), s(ty0), s(tx1), s(ty1)), radius=s(9), fill=C_TERM)
     f_term_cmd = load_font(11.5, bold=True, mono=True)
     f_term = load_font(11, bold=False, mono=True)
-    draw.text((s(tx0 + 13), s(ty0 + 12)), "$ mvm --arch llama \\", fill=C_TERM_ACC, font=f_term_cmd)
+    draw.text((s(tx0 + 13), s(ty0 + 12)), "$ mvm --arch auto \\", fill=C_TERM_ACC, font=f_term_cmd)
     draw.text((s(tx0 + 13), s(ty0 + 32)), "  --prompt-file ./spec.md \\", fill=C_TERM_TEXT, font=f_term)
-    draw.text((s(tx0 + 13), s(ty0 + 50)), "  --layers 16 \\", fill=C_TERM_TEXT, font=f_term)
-    draw.text((s(tx0 + 13), s(ty0 + 68)), "  --out ./my-llama-1b", fill=C_TERM_ACC, font=f_term_cmd)
+    draw.text((s(tx0 + 13), s(ty0 + 50)), "  --optimize-for coding,tool \\", fill=C_TERM_TEXT, font=f_term)
+    draw.text((s(tx0 + 13), s(ty0 + 68)), "  --eval --candidates 3 --out ./llm", fill=C_TERM_ACC, font=f_term_cmd)
 
     # EmbeddingGemma 2 Long-Spec Compiler subbox
     draw_subbox(
@@ -228,18 +228,18 @@ def main() -> None:
         tag="GEMMA-2",
     )
 
-    # Topology & Modular Trunk Planner subbox
+    # Topology & Auto-Trunk Planner subbox
     draw_subbox(
         draw,
         c1_x0 + 16,
         cy0 + 282,
         c1_x1 - 16,
         cy0 + 396,
-        "Topology & Trunk Planner",
+        "Auto-Trunk & Size Planner",
         [
-            "Resolves family & optional sizing:",
+            "• --arch auto (<50ms LatentEvalHead)",
             "• --layers L -> Stage 02 Depth Slide",
-            "• --params / width -> Stage 03 Theseus",
+            "• --hidden-size -> Ortho Outpaint (P⊥)",
             "• Lazy bases/<family>.safetensors",
         ],
         accent=C_INK2,
@@ -285,40 +285,40 @@ def main() -> None:
         c2_x1,
         cy1,
         "02",
-        "Unified Latent Flow Generator",
+        "Eval-Steered Latent Flow",
         C_BLUE,
         fill="#f0f3f7",
         border="#b8c7d9",
     )
 
     f_sub2 = load_font(11.5, bold=True, mono=True)
-    draw.text((s(c2_x0 + 18), s(cy0 + 56)), "MODULAR CHECKPOINT (ninachaubal/mvm-theta3b)", fill=C_BLUE, font=f_sub2)
+    draw.text((s(c2_x0 + 18), s(cy0 + 56)), "MODULAR CHECKPOINT (ninachaubal/mvm-theta3b v0.7)", fill=C_BLUE, font=f_sub2)
     f_desc2 = load_font(12, bold=False)
     draw.text(
         (s(c2_x0 + 18), s(cy0 + 75)),
-        "32-step Midpoint Rectified-Flow ODE in Theta-3B Latent Space",
+        "Gradient-Guided 32-Step Midpoint ODE in Theta-3B Latent Space",
         fill=C_INK2,
         font=f_desc2,
     )
 
-    # Path A: Sliding-Block Flow & Latent Depth Slide
+    # Path A: Sliding-Block Flow, Eval Steering & Depth Slide
     draw_subbox(
         draw,
         c2_x0 + 18,
         cy0 + 104,
         c2_x1 - 18,
         cy0 + 272,
-        "Sliding-Block Flow & Depth Slide",
+        "Eval-Steered Block Flow & Slide",
         [
-            "Shared repeater-block eigen-basis Φ_blk:",
-            "• Continuous depth query τ_l = l / (L - 1)",
-            "• Depth Slide (--layers L): evaluates L blocks",
+            "99 wild checkpoints + 7-axis val profiles:",
+            "• LatentEvalHead R̂_ψ steers ODE velocity v_θ",
+            "  toward --optimize-for capability deltas",
+            "• Depth Slide (--layers L) evaluates L blocks",
             "  along τ ∈ [0, 1] in latent space (0 morph steps)",
-            "• Synthesizes stem + L blocks across 7 families",
         ],
         accent=C_PURPLE,
         bg="#faf7fd",
-        tag="DEPTH SLIDE",
+        tag="EVAL + SLIDE",
     )
 
     # Path B: Arbitrary-K Per-Row Semantic Head DiT
@@ -332,8 +332,8 @@ def main() -> None:
         [
             "Per-row EmbeddingGemma-2 label & spec DiT:",
             "• Synthesizes variable-arity classifier.{weight,bias}",
-            "• Unseen K-way class combinations (K = 2..45+)",
-            "• Exact class-order polarity with zero task data",
+            "• Zero-overlap K-way class composition (K = 2..45+)",
+            "• Exact class-order polarity on held-out domains",
         ],
         accent=C_SAGE,
         bg="#fbfdf9",
@@ -364,7 +364,7 @@ def main() -> None:
     # =========================================================================
     c3_x0, c3_x1 = 890, 1210
     C_GOLD = "#a8822a"
-    draw_stage_card(draw, c3_x0, cy0, c3_x1, cy1, "03", "Theta-3B Decode & Morph", C_TERRA)
+    draw_stage_card(draw, c3_x0, cy0, c3_x1, cy1, "03", "Decode, Outpaint & Eval", C_TERRA)
 
     f_sub3 = load_font(11.5, bold=True, mono=True)
     draw.text((s(c3_x0 + 16), s(cy0 + 56)), "weightspacelabs/theta-3B (50k MODELS)", fill=C_TERRA, font=f_sub3)
@@ -378,9 +378,9 @@ def main() -> None:
         "Theta-3B Decode & Merge",
         [
             "• Decodes rank-12 ΔW + native head",
-            "• Merges W₀ + ΔW (1/m Depth-ODE scale)",
-            "• Or compiles universal zero-data",
-            "  PEFT AutoLoRA (--lora)",
+            "• Merges W₀ + ΔW (--pure-flow or distil)",
+            "• Or compiles spec-distilled PEFT",
+            "  AutoLoRA (--lora) onto 26B–35B LLMs",
         ],
         accent=C_TERRA,
         bg=C_TERRA_BG,
@@ -396,20 +396,20 @@ def main() -> None:
         cy0 + 230,
         c3_x1 - 16,
         cy0 + 340,
-        "Theseus CKA (Optional)",
+        "Ortho Outpaint & Pack",
         [
-            "On custom --params / --hidden-size:",
-            "• Isometric up-cycle / SVD + stage CKA",
-            "• Expand (1B→2.2B) or compress width",
+            "• P⊥ orthogonal widening (PᵀP⊥ = 0)",
+            "• --docs context-to-weights + anchors",
+            "• Unified recursive depth & compression",
         ],
         accent=C_GOLD,
         bg="#fcf8ee",
-        tag="THESEUS",
+        tag="OUTPAINT",
     )
 
     draw_arrow(draw, mid_x3, cy0 + 342, mid_x3, cy0 + 388, color=C_TEAL, width_px=2.4)
     f_loop = load_font(10.5, bold=True, mono=True)
-    lbl_rt = "re-encode ŵ → z' (round-trip)"
+    lbl_rt = "round-trip R² + val/test eval"
     lw = draw.textlength(lbl_rt, font=f_loop) / SCALE
     draw.rounded_rectangle((s(mid_x3 - lw / 2 - 8), s(cy0 + 352), s(mid_x3 + lw / 2 + 8), s(cy0 + 373)), radius=s(5), fill=C_PAPER, outline=C_TEAL, width=s(1.2))
     draw.text((s(mid_x3 - lw / 2), s(cy0 + 356)), lbl_rt, fill=C_TEAL, font=f_loop)
@@ -420,31 +420,30 @@ def main() -> None:
         cy0 + 390,
         c3_x1 - 16,
         cy1 - 18,
-        "Theta-3B Latent Verifier",
+        "Verifier & Eval Engine",
         [
-            "Label-free weight-space audit:",
-            "• Stratified / full 2D matrix R²",
-            "  & 100% LAPE finiteness (< 8s)",
-            "• Latent shell norm ≈ √128 (11.3)",
-            "• Pooled 128-d model fingerprint:",
-            "  – 50,000-model HF atlas k-NN",
-            "  – 2D t-SNE beacon (theta_atlas)",
+            "Weight-space + behavioral audit:",
+            "• Stratified 2D matrix R² & LAPE (< 8s)",
+            "• 50k HF atlas k-NN + 2D beacon",
+            "• Val/test-isolated evals (--eval):",
+            "  – Best-of-N val search (--candidates)",
+            "  – Single locked test pass & rubric gates",
         ],
         accent=C_TEAL,
         bg=C_TEAL_BG,
-        tag="VERIFY",
+        tag="AUDIT",
     )
 
     # =========================================================================
     # STAGE 04: VENDED OUTPUT DIRECTORY (x: 1254 -> 1562)
     # =========================================================================
     c4_x0, c4_x1 = 1254, 1562
-    draw_stage_card(draw, c4_x0, cy0, c4_x1, cy1, "04", "Vended Output (./llama-1b)", C_SAGE)
+    draw_stage_card(draw, c4_x0, cy0, c4_x1, cy1, "04", "Vended Output (./llm)", C_SAGE)
 
     files = [
         ("model.safetensors", "Standalone AutoModel (no remote code)", C_TERRA),
         ("config.json", "Standard AutoConfig / id2label / spec", C_INK2),
-        ("verification.json", "Manifold R², CKA & 50k neighbor report", C_TEAL),
+        ("eval_report.json", "Val/test scores, gates & verification R²", C_TEAL),
         ("tokenizer.json", "AutoTokenizer / processor / PEFT LoRA", "#b54f7a"),
     ]
     fy = cy0 + 58
@@ -506,8 +505,8 @@ def main() -> None:
 
     f_foot = load_font(12, bold=False, mono=True)
     foot_txt = (
-        "Dispenses standalone AutoModel.from_pretrained (trust_remote_code=False) 1B LLMs, "
-        "multimodal classifiers, and universal PEFT AutoLoRAs with zero training data"
+        "Dispenses standalone AutoModel.from_pretrained (trust_remote_code=False, USE_HUB_KERNELS=0) 0.6B–3.0B LLMs, "
+        "zero-overlap classifiers, and PEFT AutoLoRAs"
     )
     draw.text((s(38), s(734)), foot_txt, fill=C_MUTED, font=f_foot)
 

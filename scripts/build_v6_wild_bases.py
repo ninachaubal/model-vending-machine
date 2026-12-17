@@ -180,7 +180,7 @@ def _augment_lora_markdown_spec(bp_name: str, short_prompts: list[str]) -> list[
 
 def extract_tier1_loras(out_path: Path, rebuild: bool = False) -> None:
     if out_path.is_file() and not rebuild:
-        blob = torch.load(out_path, map_location="cpu", weights_only=False)
+        blob = torch.load(out_path, map_location="cpu", weights_only=True)
         log(f"[Cached Tier-1 LoRAs] {len(blob['items'])} items already at {out_path}")
         return
 
@@ -192,6 +192,10 @@ def extract_tier1_loras(out_path: Path, rebuild: bool = False) -> None:
     class ZooItem:
         pass
 
+    EncodedZooItem.__module__ = "train_v3_mvm"
+    EncodedZooItem.__qualname__ = "EncodedZooItem"
+    ZooItem.__module__ = "train_v3_mvm"
+    ZooItem.__qualname__ = "ZooItem"
     mod.EncodedZooItem = EncodedZooItem  # type: ignore[attr-defined]
     mod.ZooItem = ZooItem  # type: ignore[attr-defined]
     sys.modules["train_v3_mvm"] = mod
@@ -211,7 +215,8 @@ def extract_tier1_loras(out_path: Path, rebuild: bool = False) -> None:
     for src_path, key in sources:
         if not src_path.is_file():
             raise FileNotFoundError(f"Missing cached Tier-1 LoRA zoo file: {src_path}")
-        blob = torch.load(src_path, map_location="cpu", weights_only=False)
+        with torch.serialization.safe_globals([EncodedZooItem, ZooItem]):
+            blob = torch.load(src_path, map_location="cpu", weights_only=True)
         raw_items = blob.get(key) or next(iter(blob.values()))
         for x in raw_items:
             bp = str(getattr(x, "blueprint", ""))
@@ -262,7 +267,7 @@ def encode_family_group(
     out_path = out_dir / f"{blueprint}.pt"
 
     if out_path.is_file() and not rebuild:
-        cached = torch.load(out_path, map_location="cpu", weights_only=False)
+        cached = torch.load(out_path, map_location="cpu", weights_only=True)
         log(
             f"[Cached {blueprint:18s}] {len(cached['items'])} encoded checkpoints "
             f"(tok={cached['items'][0]['latents'].shape[0]:,}) at {out_path}"

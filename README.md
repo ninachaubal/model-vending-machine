@@ -1,6 +1,6 @@
 # Model Vending Machine (`mvm`)
 
-[![Version: v0.6.0](https://img.shields.io/badge/version-v0.6.0-2a6fdb)](CHANGELOG.md)
+[![Version: v0.7.0](https://img.shields.io/badge/version-v0.7.0-2a6fdb)](CHANGELOG.md)
 [![HF Checkpoint](https://img.shields.io/badge/%F0%9F%A4%97%20weights-ninachaubal%2Fmvm--theta3b-ffb000)](https://huggingface.co/ninachaubal/mvm-theta3b)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4b8b3b)](LICENSE)
 
@@ -12,10 +12,11 @@
 
 Pass a one-line `--prompt` or a multi-page `--prompt-file spec.md` (compiled in a single native forward pass by [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2)), and `mvm` dispenses standard Hugging Face `transformers` or `peft` directories ready to run anywhere without `mvm` installed:
 
-- **Custom `1B`-class causal language models (`AutoModelForCausalLM`, `trust_remote_code=False`):** Synthesizes standalone **`Llama-3.2-1B`** (`1.24B`), **`Gemma-3-1B`** (`1.00B`), **`Qwen3-0.6B`** (`0.60B`), and **`OLMo-2-1B`** (`1.48B`) checkpoints with official tokenizers (`100K – 262K` BPE vocabularies).
-- **Production vision, text, and audio classifiers (`AutoModelFor*Classification`, `trust_remote_code=False`):** Synthesizes `224×224` **`ViT-Base`** (`85.8M`), `8,192`-context **`ModernBERT-Base`** (`149.6M`), and `16kHz` **`Whisper-Small`** (`88.4M`) classifiers across custom arbitrary-$K$ class lists (`--labels`).
-- **Continuous layer sliding & bidirectional topology morphing (`--layers`, `--params`, `--hidden-size`):** Slides transformer repeater blocks across arbitrary layer counts in `Theta-3B` latent space (`SlidingBlockFlowNet`), or **expands and shrinks hidden width** (`1.24B → 1.85B+` / `2.19B` isometric up-cycling or compact edge compression) via data-free **Network of Theseus** CKA replacement.
-- **Universal `AutoLoRA` (`--lora --base-model <any-hf-repo>`):** Auto-discovers linear projections on any Hugging Face CausalLM (from `0.6B–1B` models up to `26.4B–35B` dense, looped-MoE, and hybrid DeltaNet+MoE models on a single `< 36 GiB` GPU), compiles your prompt or `8K` spec into rank-`r` PEFT weights via self-supervised spec context distillation (using only your spec and model self-rollouts, with zero external dataset), and writes standard `adapter_config.json` + `adapter_model.safetensors`.
+- **Eval-steered `1B`-class causal language models (`AutoModelForCausalLM`, `trust_remote_code=False`):** Synthesizes standalone **`Llama-3.2-1B`** (`1.24B`), **`Gemma-3-1B`** (`1.00B`), **`Qwen3-0.6B`** (`0.60B`), and **`OLMo-2-1B`** (`1.48B`) checkpoints across `71` 7-axis-profiled wild `1B` fine-tunes. By default (`--arch auto`), `mvm` ranks all four trunks in `< 50 ms` via `LatentEvalHead` and steers the 32-step ODE toward `--optimize-for` targets — or pin any specific family/license with `--arch {llama,gemma,qwen,olmo}` (`qwen` and `olmo` are Apache-2.0; `llama` and `gemma` carry upstream community licenses).
+- **Zero-roster-overlap vision, text, and audio classifiers (`AutoModelFor*Classification`, `trust_remote_code=False`):** Synthesizes `224×224` **`ViT-Base`** (`85.8M`), `8,192`-context **`ModernBERT-Base`** (`149.6M`), and `16kHz` **`Whisper-Small`** (`88.4M`) classifiers across custom arbitrary-$K$ class lists (`--labels`).
+- **Continuous layer sliding, recursive orthogonal outpainting (`--hidden-size`), & `--docs` absorption:** Slides transformer repeater blocks across arbitrary layer counts in `Theta-3B` latent space (`--layers`), or widens hidden capacity (`1.24B → 1.85B / 2.58B` `Llama`, `1.48B → 2.19B / 3.03B` `OLMo-2`) by partitioning the orthonormal complement $P_\perp$ into mutually orthogonal Haar-rotated slices ($P_{\text{iso}}^\top P_k = 0$, $P_j^\top P_k = 0$) and recursively painting `--docs` API/protocol references via atomic self-teaching and zero-context self-audit anchor locking — with zero doc Q/A examples needed in `spec.md`.
+- **Closed-loop eval harness (`--eval`, `--candidates N`, `--json`) & coding-agent skill ([skills/mvm/SKILL.md](skills/mvm/SKILL.md)):** Evaluates `## Eval` Markdown rubrics and built-in `val`/`test`-isolated suites (`ARC-C`, `PIQA`, `MBPP`, `GSM8K`, `Tool-JSON`, `IFEval`, `EuroSAT`, `Banking77`, `ESC-50` WAV), ranking $N$ candidate seeds strictly on `val` and auditing the winner once on locked `test` (`eval_report.json`).
+- **Universal `AutoLoRA` (`--lora --base-model <any-hf-repo>`):** Auto-discovers linear projections on any Hugging Face CausalLM (from `0.6B–1B` models up to `26.4B–35B` dense, looped-MoE, and hybrid DeltaNet+MoE models on a single `< 36 GiB` GPU), compiles your prompt or `8K` spec into rank-`r` PEFT weights via self-supervised spec context distillation (zero external dataset), and writes standard `adapter_config.json` + `adapter_model.safetensors`.
 
 Every output directory also includes a static **50,000-model `Theta-3B` latent-space map (`theta_atlas.png`)** marking where the synthesized weights landed relative to 50,000 public Hugging Face models.
 
@@ -39,22 +40,23 @@ On first run, `mvm` downloads [`ninachaubal/mvm-theta3b`](https://huggingface.co
 ## Quick Start
 
 ```bash
-# 1. Make your own custom Llama 1B from a multi-page Markdown specification (<= 8,192 tokens):
-mvm --arch llama --prompt-file ./spec.md --out ./runs/my-llama-1b
+# 1. Default auto-routing: picks the best 1B trunk (<50ms), steers toward target skills, and searches 3 candidates on val:
+mvm --prompt-file ./spec.md --optimize-for "coding,math" --eval --candidates 3 --out ./runs/my-best-1b
 
-# 2. Synthesize a custom Gemma 1B, Qwen 0.6B, or OLMo 1B assistant (or slide depth with --layers):
-mvm --arch gemma --prompt "Deductive logic & concise technical editing assistant" --out ./runs/my-gemma-1b
+# 2. Or pin a specific architecture/license (--arch {llama,gemma,qwen,olmo}), slide depth, or outpaint wider with --docs:
+mvm --arch olmo --prompt-file ./spec.md --out ./runs/my-olmo-1b
 mvm --arch llama --layers 20 --prompt-file ./spec.md --out ./runs/my-llama-1p5b
+mvm --arch llama --hidden-size 3072 --docs ./api_docs/ --prompt-file ./spec.md --out ./runs/my-llama-2p6b
 
 # 3. Synthesize a 224x224 ViT vision, 8K-context ModernBERT text, or 16kHz Whisper audio classifier:
-mvm --arch vit --labels "airplane,ship,truck" \
-  --prompt "3-class vision classifier for aerial and maritime vehicles: airplane, ship, truck" \
+mvm --arch vit --labels "forest,river,residential" \
+  --prompt "3-class satellite land-use classifier: forest, river, residential" \
   --out ./runs/my-vit
-mvm --arch modernbert --labels "joy,anger,sadness" \
-  --prompt "3-class ModernBERT text emotion classifier: joy, anger, sadness" \
+mvm --arch modernbert --labels "card arrival,lost or stolen card" \
+  --prompt "Binary retail banking customer intent classifier: card arrival vs lost or stolen card" \
   --out ./runs/my-modernbert
 
-# 4. Compile a zero-data PEFT AutoLoRA adapter for any Hugging Face CausalLM:
+# 4. Compile a spec-distilled PEFT AutoLoRA adapter for any Hugging Face CausalLM:
 mvm --lora --base-model unsloth/Llama-3.2-1B-Instruct --lora-rank 4 \
   --prompt-file ./tool_agent_spec.md --out ./runs/my-llama-lora
 ```
@@ -71,43 +73,44 @@ llm = AutoModelForCausalLM.from_pretrained(
 )
 ```
 
-See **[RECIPES.md](RECIPES.md)** for full CLI & Python recipes (`8K` Markdown spec templates, `--layers` depth sliding, `--params` / `--hidden-size` Theseus morphing, multimodal classifiers, and `AutoLoRA` attachment with `peft`), or run `mvm --list-menu` to inspect all supported families.
+See **[RECIPES.md](RECIPES.md)** for full CLI & Python recipes (`8K` Markdown spec templates, `## Eval` rubrics, `--arch auto`, `--optimize-for`, `--docs` orthogonal outpainting, `--layers` depth sliding, multimodal classifiers, and `AutoLoRA` attachment with `peft`), **[skills/mvm/SKILL.md](skills/mvm/SKILL.md)** for autonomous coding-agent iteration, or run `mvm --list-menu` to inspect all supported families.
 
 ### Output Directory Layout
 
 - `model.safetensors` — synthesized standalone `AutoModel` weights (`bfloat16` for `1B` LLMs, `float32` for classifiers) or PEFT adapter tensors
 - `config.json` — standard `transformers` `PretrainedConfig` (`id2label` / `label2id` populated on classifiers), accompanied by official `tokenizer.json` or `preprocessor_config.json` and `mvm_metadata.json`
 - `adapter_config.json` + `adapter_model.safetensors` — emitted on `--lora` runs for direct loading via `peft.PeftModel.from_pretrained`
+- `eval_report.json` — emitted on `--eval` / `--candidates N` runs (`val` trace, single locked `test` evaluation, rubric gate checks, and actionable iteration recommendations)
 - `theta_atlas.png` — static 50,000-model `Theta-3B` t-SNE map highlighting the vended model and its nearest public neighbors
 - `verification.json` — `Theta-3B` round-trip manifold audit (`on_theta_manifold`, `roundtrip_global_r2`, `roundtrip_matrix_r2`, 128-d fingerprint, and 50k neighbor lineage)
 
-## Spec-Only Capabilities & Evaluation (Zero External Dataset)
+## Held-Out & Zero-Roster-Overlap Evaluation (`v0.7.0`, Locked `split="test"`)
 
-Metrics below are measured from specifications alone (zero external target-task dataset). For the `1B` causal LMs, NLL is evaluated on held-out Python code, JSON tool-call, and scientific prose test suites disjoint from the specification text; for `ViT`, `ModernBERT`, and `Whisper`, probes test arbitrary-$K$ class-subset extraction and binary polarity flips (`[cat, dog]` vs `[dog, cat]`) from label vocabularies present in the 40-model generator roster; for `AutoLoRA`, KL drop measures in-compilation context-distillation fit across `16` spec/synthetic probes:
+All `v0.7` metrics in [zero_shot_report_v7.json](benchmarks/zero_shot_report_v7.json) enforce strict `val` (even-indexed items) vs. **locked `test` (odd-indexed items, evaluated once)** isolation. Classifier and audio rows evaluate exclusively on **zero-roster-overlap** benchmarks (`timm/eurosat-rgb` satellite imagery, `mteb/banking77` retail banking intents, and real uncompressed `16kHz` RIFF WAV clips from `ashraq/esc50`), and the rules-only ablation (`0` inline Q/A pairs) separates `0`-gradient-step `--pure-flow` from post-decode self-supervised spec context distillation:
 
-| Family / Mode | `transformers` / `peft` Loader | Params | Spec-Only Evaluation & Compilation Metrics | Manifold $R^2$ |
+| Pillar / Family | Loader / Flags | Params | Locked `split="test"` Evaluation Results (`zero_shot_report_v7.json`) | Manifold $R^2$ |
 | --- | --- | ---: | --- | ---: |
-| **`Llama-3.2-1B`** (`16L`, `128K` vocab) | `AutoModelForCausalLM` | `1.24B` | **`1.32` held-out Python code NLL / `3.38` JSON-tool NLL**, fluent tool JSON & prose, `L2 = 1.93` weight separation across distinct `8K` specs | **0.953** |
-| **`Gemma-3-1B`** (`26L`, `262K` vocab) | `AutoModelForCausalLM` | `1.00B` | **`1.63` held-out Python code NLL / `3.91` JSON-tool NLL**, sharp single-sentence editorial rewrites | **0.930** |
-| **`Qwen3-0.6B`** (`28L`, `152K` vocab) | `AutoModelForCausalLM` | `0.60B` | **`1.17` held-out Python code NLL / `2.98` JSON-tool NLL**, structured step-by-step algorithm planning | **0.972** |
-| **`OLMo-2-1B`** (`16L`, `100K` vocab) | `AutoModelForCausalLM` | `1.48B` | **`1.38` held-out Python code NLL / `3.31` scientific prose NLL**, numbered experimental design replies | **0.942** |
-| **Slid & Morphed Topologies** | `AutoModel*` (`--layers`, `--hidden-size`) | `25.7M – 2.19B` | `0`-step `20L` slid `1.48B` `Llama` (**`4.05` held-out science NLL**, $R^2 = \mathbf{0.953}$); axis-split isometric `Theseus` width up-cycling ($P^\top P = I$, **`95.8%–100.0%` step-0 top-1 agreement**, `CKA >= 0.999`, $R^2 = \mathbf{0.909–0.914}$); `0.30×` morphed `25.7M` `ViT` (stem CKA `0.728 → 0.788`, synthetic KL `0.0194 → 0.0108`, $R^2 = \mathbf{0.854}$) | **0.854 – 0.953** |
-| **`ViT-Base`, `ModernBERT`, `Whisper`** | `AutoModelFor*Classification` | `85.8M – 149.6M` | Arbitrary-$K$ subset & polarity-flip probes: `224×224` `ViT` ($R^2 = \mathbf{0.931}$) 3-way **`97.8%`** (vs `33.3%`), 4-way **`98.8%`** (vs `25%`), flipped binary **`58.8–63.8%`**; `ModernBERT` ($R^2 = \mathbf{0.868}$) emotion **`55.0–57.8%`** (`K=4` **`33.7%`** vs `25%`); `Whisper` ($R^2 = \mathbf{0.943}$) oracle agreement on `64` synthetic harmonic mels: 3-way GTZAN **`43.8%`** (vs `33.3%`), binary commands **`48.4%`** (at `50%` chance) | **0.868 – 0.943** |
-| **Universal `AutoLoRA`** | `PeftModel.from_pretrained` (`r=4`) | `2.52M – 11.25M` | In-compilation spec context-distillation KL fit (`16` probes): **`8.29×` drop** on `Llama-3.2-1B` (`1.608 → 0.194`) & **`8.99×` drop** on `Qwen3-0.6B` (`0.710 → 0.079`); `< 36 GiB` single-GPU loaders + exact PEFT gauge equilibration up to `26.4B–35B` | **0.827** (`0.822 – 0.829`) |
+| **Eval-Steered `1B` LLMs & `--arch auto`** | `AutoModelForCausalLM` (`llama`, `gemma`, `qwen`, `olmo`) | `0.60B – 1.48B` | `--arch auto` routes coding $\to$ `gemma` ($R^2 = \mathbf{0.930}$), math & tool-calling $\to$ `qwen` ($R^2 = \mathbf{0.973}$); locked `test`: **`qwen_0p6b`** **`47.22%` MBPP / `35.00%` strict `####` GSM8K / `64.29%` active Tool-JSON / `48.65%` IFEval** ($R^2 = \mathbf{0.973}$); **`olmo_1b`** **`61.25%` MC (`81.25%` PIQA, `41.25%` ARC-C) / `83.33%` tool abstention** ($R^2 = \mathbf{0.900}$); **`llama_1b`** **`57.50%` MC / `44.44%` MBPP** ($R^2 = \mathbf{0.925}$) | **0.900 – 0.973** |
+| **Rules-Only (`0` Q/A) `--pure-flow` Ablation** | `AutoModelForCausalLM` (`--pure-flow` vs. full) | `1.24B` | Zero inline examples on `Llama-3.2-1B`: `--pure-flow` (`0` grad steps) preserves **`55.62%` MC / `50.00%` MBPP / `25.00%` GSM8K** ($R^2 = \mathbf{0.925}$); adding self-supervised rules distillation lifts active `Tool-JSON` **`7.14% → 50.00%` (`7×`)** & `IFEval` **`45.95% → 48.65%`** while showing fixed-width (`d=2048`) coding/math trade-off (`47.22%` MBPP / `20.00%` GSM8K) | **0.925** |
+| **Recursive Orthogonal Outpainting + `--docs`** | `AutoModelForCausalLM` (`--hidden-size 2560/3072 --docs`) | `1.85B – 2.58B` | `0` doc Q/A pairs in `spec.md`, $\max |P_{\text{iso}}^\top P_k| \le 10^{-8}$, $\max |P_j^\top P_k| \le 7\times 10^{-8}$: `1.85B` (`d=2560`, `3` slices) hits **`0.0% → 100.0%` direct & `100.0%` unseen paraphrased** `Kilo-7` protocol recall (`0` sys tok) while holding **`55.62%` MC (`55.62%` stock)** and **lifting `MBPP` to `55.56%` (vs. `52.78%` stock)** ($R^2 = \mathbf{0.909}$); `2.58B` (`d=3072`) hits **`100.0%` direct / `75.0%` unseen** ($R^2 = \mathbf{0.910}$) | **0.909 – 0.910** |
+| **Closed-Loop Best-of-$N$ Search (`--eval`)** | `--arch auto --eval --candidates 3` | `0.60B` | Ranks 3 seeds strictly on `val` (`33.94` & `35.06` failing probe on `gemma` $\to$ **`57.12` passing all gates + `100%` probe on `qwen`**); single locked `test` audit hits **`56.81` (`passed_locked_test = true`)** | **0.973** |
+| **Zero-Overlap `ViT`, `ModernBERT`, `Whisper`** | `AutoModelFor*Classification` (`EuroSAT`, `Banking77`, `ESC-50` WAV) | `85.8M – 149.6M` | `0` training-roster overlap: `ViT` on Sentinel-2 `EuroSAT` **`65.00%`** binary (`50%` chance; `50.00%` unflipped), **`44.00%`** `K=3` (`33.3%`), **`32.50%`** `K=4` (`25%`) ($R^2 = \mathbf{0.902–0.903}$); `ModernBERT` on `Banking77` **`57.50%`** binary (`50%` chance; `50.00%` unflipped), **`35.00%`** `K=3` (`33.3%`), `22.78%` `K=4` (`25%`) ($R^2 = \mathbf{0.863}$); `Whisper` on real `16kHz` `ESC-50` WAV **`57.50%` / `52.50%` flipped** `dog/rain` (`50%`), at chance on `K=3,4` ($R^2 = \mathbf{0.951–0.957}$, `3/4` `on_theta_manifold`) | **0.863 – 0.957** |
 
-Release history and benchmark tables from `v0.1` through `v0.6` are in **[CHANGELOG.md](CHANGELOG.md)**, raw JSON reports are in [`benchmarks/`](benchmarks/), and lab logs are in **[JOURNAL.md](JOURNAL.md)**.
+Release history and benchmark tables from `v0.1` through `v0.7` are in **[CHANGELOG.md](CHANGELOG.md)**, raw JSON reports are in [`benchmarks/`](benchmarks/), and lab logs are in **[JOURNAL.md](JOURNAL.md)**.
 
 ## Architecture
 
 1. **Single-Pass `8,192`-Token Specification Compiler (`PromptEncoder`, `google/embeddinggemma-2`):**
-   Encodes short CLI prompts or multi-page `--prompt-file` Markdown documents (role, system constraints, JSON tool schemas, I/O calibration examples, and class definitions) in one native `8,192`-token `bfloat16` forward pass (`768`-d), pooling both a global document vector and `64` ordered contiguous span tokens via 1D adaptive span pooling alongside `task: classification` per-row label vectors.
-2. **RMS-Normalized Tangent-Manifold `Theta-3B` Synthesis (`src/mvm/tangent_manifold.py`, `src/mvm/flow_generator.py`):**
-   - Full-weight `Theta-3B` decoding across `16–28` layers compounds deep-layer reconstruction error (`layers.27` $R^2 \approx 0.50$). `mvm v0.6` factors wild fine-tune trees around each canonical trunk ($W = W_{\text{trunk}} + \Delta W$) into row-wide `[12, D]` balanced SVD tangent factors (`0%` `ThetaTokenizer` padding) + 1D norm deltas + native full-rank classification heads (with exact semi-orthogonal $256 \times 768$ projector gauge alignment on `Whisper-Small`), normalized to `Theta-3B`'s `0.030` native weight amplitude.
-   - This reduces a `1.24B` `Llama` specialization field from `4.8M` weight tokens to `33,288` tangent tokens (`17` native `Theta-3B` windows) and stores modular per-family eigen-bases in `bases/<family>.safetensors` (`92.0 MiB` across all 7 family bases, `191.2 MiB` full generator checkpoint, fetched lazily on demand).
-   - `SlidingBlockFlowNet` shares one block basis $\Phi_{\text{blk}}$ ($R \le 48$) across repeater layers parameterized by continuous depth $\tau_l = l / (L - 1)$ with exact per-multiplicity `1 / m` Depth-ODE step-halving (applied to `o_proj`/`down_proj` on pre-norm `Llama`/`Qwen` and post-sublayer `RMSNorm` gains on `OLMo-2`/`Gemma-3`, and auto-folding heterogeneous Layer 0 on `ModernBERT`), while the Arbitrary-$K$ Semantic Head DiT synthesizes variable-arity `classifier.{weight,bias}` hyperplanes trained on combinatorial class-row permutations.
-3. **Zero-Data `Network of Theseus` Morphing & Universal `AutoLoRA` (`src/mvm/theseus.py`, `src/mvm/autolora.py`, `src/mvm/large_loaders.py`):**
-   - Custom `--params` / `--hidden-size` requests warm-start via **axis-split isometric up-cycling** ($P^\top P = I$ when expanding width, e.g. `d = 2048 → 2560` up to `1.85B–2.19B` with exact `RMSNorm` & GQA group equivariance) or **semi-orthogonal SVD truncation** ($P P^\top = I$ when compressing width), then align stage representations with Linear CKA + sparse top-64 vocabulary KL on procedural synthetic probes ($K=0$).
-   - `--lora` auto-discovers linear projections inside any Hugging Face CausalLM (including `< 36 GiB` single-GPU loaders for `26.4B` looped-MoE `Inkling-2-Mini`, `31B` Int8-streamed `Gemma-4-31B-it`, and `35B` OS-`mmap` PLE + Int8 MoE `Qwen4-35B-A3B`), distills inline calibration anchors + self-sampled synthetic rollouts into rank-`r` `(lora_A, lora_B)` matrices ($K=0$), and applies exact thin-QR SVD + PEFT gauge equilibration $(c B, c A, \alpha / c^2)$ so every adapter tensor lands at `Theta-3B`'s `0.030` manifold amplitude with bit-identical `(alpha / r) B @ A` forward behavior.
+   Encodes short CLI prompts or multi-page `--prompt-file` Markdown documents (role, system constraints, JSON tool schemas, `## Eval` rubrics, I/O calibration examples, and class definitions) in one native `8,192`-token `bfloat16` forward pass (`768`-d), pooling both a global document vector and `64` ordered contiguous span tokens via 1D adaptive span pooling alongside `task: classification` per-row label vectors.
+2. **Eval-Steered Tangent-Manifold `Theta-3B` Synthesis (`src/mvm/tangent_manifold.py`, `src/mvm/flow_generator.py`):**
+   - `mvm v0.7` expands the generator zoo to **`99` gauge-verified public checkpoints across 7 families** (`71` `1B` CausalLMs profiled on a 7-axis `val` calibration slice — `mc_reasoning`, `coding`, `math`, `tool_active`, `tool_abstain`, `ifeval`, `conciseness` — plus `28` zero-overlap `ViT`/`ModernBERT`/`Whisper` classifiers and `710` combinatorial `K=2..10` head sub-tasks), factored around canonical trunks ($W = W_{\text{trunk}} + \Delta W$) into row-wide `[12, D]` balanced SVD tangents normalized to `Theta-3B`'s `0.030` amplitude (`192.9 MiB` modular checkpoint with lazy `bases/<family>.safetensors`).
+   - `SlidingBlockFlowNet` conditions on both `EmbeddingGemma 2` spec spans and normalized 7-axis capability deltas while co-training a differentiable **`LatentEvalHead`** $\hat{R}_\psi(c_t, t, \text{bp})$ (in-sample clean `t=1` fit $R^2 = 1.0000$). At dispense time, $\nabla_{c_t} \langle w, \hat{R}_\psi \rangle$ steers the 32-step midpoint ODE velocity toward `--optimize-for` targets and powers `< 50 ms` **`--arch auto`** trunk selection, while $\tau_l = l / (L - 1)$ with `1 / m` Depth-ODE step-halving enables `0`-step Continuous Latent Depth Sliding (`--layers`).
+3. **Unified 3-Mode Recursive Weight-Filling (`--hidden-size`, `--layers`, `--docs`), `Network of Theseus` CKA, & Universal `AutoLoRA` (`src/mvm/outpaint.py`, `src/mvm/theseus.py`, `src/mvm/autolora.py`):**
+   - One recursive self-audit and KL-anchor-locking loop adapts CausalLM weights across width expansion, depth expansion, and compression (`lm_head` and `embed_tokens` frozen; `--docs` manuals decomposed into atomic entries for focused single-entry self-teaching):
+     - *Width expansion (`d_target > d_guide`, e.g. `2048 → 2560 / 3072`):* Partitions the Haar-rotated orthonormal complement $P_\perp$ of $P_{\text{iso}}$ into mutually orthogonal slices $P_1, \dots, P_R$ ($P_{\text{iso}}^\top P_k = 0$, $P_j^\top P_k = 0$), locking mastered `--docs` entries as KL anchors alongside pretrained code/math anchors while painting residuals into $P_{k+1}$.
+     - *Depth expansion (`l_target > l_guide`, e.g. `16L → 20L`):* Freezes all original anchor layers and recursively partitions newly slid interstitial layers into disjoint depth groups.
+     - *Compression (`d_target < d_guide`, e.g. `2048 → 1536`):* Preserves `100%` of pretrained attention heads via stock decoupled `head_dim` across `Llama`/`Qwen3`/`Gemma-3`/`OLMo-2` with `RMSNorm`-folded 3-matrix `SwiGLU` spectral warm-start, then recursively re-packs high-KL skills and `--docs` across progressive block stages (`ViT` / encoder morphing uses stage-wise `Network of Theseus` Linear CKA).
+   - `--lora` auto-discovers linear projections inside any Hugging Face CausalLM (including `< 36 GiB` single-GPU loaders for `26.4B` `Inkling-2-Mini`, `31B` `Gemma-4-31B-it`, and `35B` `Qwen4-35B-A3B`), distills specifications via self-supervised context distillation, and applies exact thin-QR SVD + PEFT gauge equilibration $(c B, c A, \alpha / c^2)$ onto `Theta-3B`'s `0.030` manifold.
 
 ## Verification & Security
 

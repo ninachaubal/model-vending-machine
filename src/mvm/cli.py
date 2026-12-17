@@ -15,8 +15,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mvm",
         description=(
-            "Model Vending Machine (mvm v0.6): zero-data prompt & 8K markdown spec-to-weights "
-            "generator for 1B-class Hugging Face AutoModels and universal PEFT AutoLoRAs."
+            "Model Vending Machine (mvm v0.7): eval-steered & subspace-outpainted spec-to-weights "
+            "compiler for 1B-class Hugging Face AutoModels and universal PEFT AutoLoRAs."
         ),
     )
     prompt_group = parser.add_mutually_exclusive_group(required=False)
@@ -43,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--list-menu",
         action="store_true",
-        help="Print the mvm v0.6 model & AutoLoRA menu (86M -> 1.5B+ standalone AutoModels + Universal AutoLoRA) and exit.",
+        help="Print the mvm v0.7 model & AutoLoRA menu (86M -> 2.2B+ standalone AutoModels + Universal AutoLoRA) and exit.",
     )
     parser.add_argument(
         "--slot",
@@ -56,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--arch",
         type=str,
         default=None,
-        help="Standalone Hugging Face AutoModel family: auto, llama, gemma, qwen, olmo, vit, modernbert (or bert), whisper.",
+        help="Standalone Hugging Face AutoModel family (default: auto): auto, llama, gemma, qwen, olmo, vit, modernbert (or bert), whisper.",
     )
     parser.add_argument(
         "--params",
@@ -74,7 +74,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--hidden-size",
         type=int,
         default=None,
-        help="Optional target hidden_size / d_model (morphs topology via zero-data Network of Theseus CKA).",
+        help=(
+            "Optional target hidden_size / d_model (widens via subspace-locked orthogonal outpainting when > trunk width, "
+            "e.g. 2560 or 3072 with --docs; compresses via decoupled-head recursive packing or Network of Theseus CKA when < trunk width)."
+        ),
     )
     parser.add_argument(
         "--num-outputs",
@@ -123,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-blueprint",
         dest="hf_auto",
         action="store_true",
-        help="Dispense a standard Hugging Face AutoConfig/AutoModel directory (default for all standalone slots in v0.6).",
+        help="Dispense a standard Hugging Face AutoConfig/AutoModel directory (default for all standalone slots in v0.7).",
     )
     parser.add_argument(
         "--morph-from",
@@ -179,6 +182,56 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip Theta-3B re-encode verification after decoding weights.",
     )
+    parser.add_argument(
+        "--optimize-for",
+        type=str,
+        default=None,
+        help="Comma-separated capability emphasis for eval-steered ODE & --arch auto (e.g. 'coding,tool_active,tool_abstain,math,ifeval').",
+    )
+    parser.add_argument(
+        "--docs",
+        type=str,
+        default=None,
+        help="Path (or comma-separated paths) to reference documentation/schema files or directories for context-to-weights outpainting.",
+    )
+    parser.add_argument(
+        "--pure-flow",
+        action="store_true",
+        help="Dispense pure 0-gradient-step Theta-3B latent-flow weights without post-decode spec context distillation.",
+    )
+    parser.add_argument(
+        "--eval",
+        dest="eval_spec",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Run validation + locked-test rubric evaluation (pass a rubric.json/yaml/spec.md path, or omit value to parse '## Eval' from --prompt-file).",
+    )
+    parser.add_argument(
+        "--eval-dir",
+        type=Path,
+        default=None,
+        help="Evaluate an existing vended model or AutoLoRA directory against --eval (on 'val' or 'test') and exit.",
+    )
+    parser.add_argument(
+        "--eval-split",
+        type=str,
+        default="val",
+        choices=["val", "test"],
+        help="Evaluation split for --eval-dir (default: 'val'; use 'test' for single final locked-test audit).",
+    )
+    parser.add_argument(
+        "--candidates",
+        type=int,
+        default=1,
+        help="Best-of-N search: sample N candidates, rank strictly on 'val', and dispense the Pareto winner (default: 1).",
+    )
+    parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit clean machine-readable JSON output including evaluation diagnostics for coding-agent loops.",
+    )
     return parser
 
 
@@ -211,9 +264,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.list_menu:
-        from .blueprints import format_menu_table
+        from .blueprints import format_menu_table, get_menu_catalog
 
-        print(format_menu_table())
+        if args.json_output:
+            print(json.dumps(get_menu_catalog(), indent=2))
+        else:
+            print(format_menu_table())
         return 0
 
     if args.verify_dir is not None:
@@ -225,6 +281,16 @@ def main(argv: list[str] | None = None) -> int:
             device=args.device,
         )
         print(json.dumps(report, indent=2))
+        return 0
+
+    if args.eval_dir is not None:
+        from .eval_harness import evaluate_vended_directory, parse_eval_rubric
+
+        rub = parse_eval_rubric(args.eval_spec) if args.eval_spec not in (None, "auto") else None
+        rep = evaluate_vended_directory(
+            args.eval_dir, rubric=rub, split=args.eval_split, device=args.device
+        )
+        print(json.dumps(rep, indent=2))
         return 0
 
     if args.prompt is None and args.prompt_file is None:
@@ -263,6 +329,11 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         device=args.device,
         verify=not args.skip_verify,
+        optimize_for=args.optimize_for,
+        docs=args.docs,
+        pure_flow=args.pure_flow,
+        eval_spec=args.eval_spec,
+        candidates=args.candidates,
     )
     print(json.dumps(result["summary"], indent=2))
     return 0
