@@ -203,7 +203,7 @@ def extract_topology_hints_from_prompt(
     m_l = re.search(r"\b(\d{1,2})\s*[- ]?\s*layers?\b", p_clean)
     if m_l:
         lv = int(m_l.group(1))
-        if 2 <= lv <= 40:
+        if 2 <= lv <= 48:
             target_layers = lv
 
     target_hidden: int | None = None
@@ -228,7 +228,9 @@ def normalize_hf_family_name(arch: str) -> str:
         "causallm": "llama",
         "llm": "llama",
         "gemma": "gemma",
+        "gemma2": "gemma",
         "gemma3": "gemma",
+        "gemma3text": "gemma",
         "gemma1b": "gemma",
         "qwen": "qwen",
         "qwen3": "qwen",
@@ -416,17 +418,28 @@ def solve_family_topology(
     anchor_inter = int(anchor.encoder_ffn_dim if fam == "whisper" else anchor.intermediate_size)
     anchor_ratio = anchor_inter / float(max(anchor_d, 1))
 
+    anchor_p = estimate_config_params(anchor, active_only=True)
+
     # Minimum layers = 2 on ModernBERT (layer 0 stem + >=1 repeater block), >=1 elsewhere
     min_l = 2 if fam == "modernbert" else 1
     if target_layers is not None:
         layer_grid = [max(min_l, int(target_layers))]
+    elif fam == "gemma" and target_params is not None and target_params >= int(anchor_p * 1.05):
+        # Snap Gemma-3 `--params` scale-ups to full 6-layer hybrid RoPE epochs (`26 + 6k`: 26, 32, 38, 44)
+        # so new `[5 local + 1 global]` blocks splice cleanly into the middle reasoning band!
+        layer_grid = [anchor_l + 6 * k for k in range(4)]
     else:
         layer_grid = sorted(
             {
                 max(min_l, lv)
-                for lv in (2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 32, anchor_l)
+                for lv in (2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, anchor_l)
             }
         )
+        if target_params is not None:
+            if target_params >= int(anchor_p * 1.05):
+                layer_grid = [lv for lv in layer_grid if lv >= anchor_l] or [anchor_l]
+            elif target_params <= int(anchor_p * 0.92):
+                layer_grid = [lv for lv in layer_grid if lv <= anchor_l] or [min_l]
 
     if target_hidden_size is not None:
         d_aligned = max(64, (int(target_hidden_size) // 32) * 32)
@@ -436,8 +449,35 @@ def solve_family_topology(
         width_grid = [anchor_d]
     else:
         width_grid = sorted(
-            {256, 384, 512, 640, 768, 896, 1024, 1152, 1280, 1536, 1792, 2048, 2304, 2560, 3072, 3584, 4096, anchor_d}
+            {
+                256,
+                384,
+                512,
+                640,
+                768,
+                896,
+                1024,
+                1152,
+                1280,
+                1536,
+                1664,
+                1792,
+                1856,
+                1920,
+                2048,
+                2176,
+                2304,
+                2560,
+                3072,
+                3584,
+                4096,
+                anchor_d,
+            }
         )
+        if target_params >= int(anchor_p * 1.05):
+            width_grid = [dv for dv in width_grid if dv >= anchor_d] or [anchor_d]
+        elif target_params <= int(anchor_p * 0.92):
+            width_grid = [dv for dv in width_grid if dv <= anchor_d] or [width_grid[0]]
 
     best_cfg: PretrainedConfig | None = None
     best_score = float("inf")
@@ -467,9 +507,16 @@ def solve_family_topology(
                     head_dim = pref_hd
                     ideal_kv = max(1.0, orig_kv * (d_cand / float(max(anchor_d, 1))))
                     if fam == "gemma":
-                        # Gemma3TextConfig enforces `hidden_size % num_attention_heads == 0`
+                        # Gemma3TextConfig enforces `hidden_size % num_attention_heads == 0`, and official Gemma-3
+                        # models always keep `num_attention_heads * head_dim <= hidden_size` so `o_proj` never bottlenecks!
                         max_kv = max(1, d_cand // max(gqa_group, 1))
-                        valid_kvs = [k for k in range(1, max_kv + 1) if d_cand % (k * gqa_group) == 0]
+                        valid_kvs = [
+                            k
+                            for k in range(1, max_kv + 1)
+                            if d_cand % (k * gqa_group) == 0 and (k * gqa_group * head_dim <= d_cand)
+                        ]
+                        if not valid_kvs:
+                            valid_kvs = [k for k in range(1, max_kv + 1) if d_cand % (k * gqa_group) == 0]
                         if valid_kvs:
                             kv_heads = min(valid_kvs, key=lambda k: abs(k - ideal_kv))
                             n_heads = kv_heads * gqa_group
@@ -768,16 +815,27 @@ def _build_hf_input_spec(family: str, cfg: PretrainedConfig) -> dict[str, Any]:
     }
 
 
-def instantiate_hf_model(config: PretrainedConfig) -> nn.Module:
+def instantiate_hf_model(
+    config: PretrainedConfig,
+    *,
+    dtype: torch.dtype | None = None,
+) -> nn.Module:
     mt = config.model_type
-    if mt in ("llama", "gemma3_text", "qwen3", "olmo2"):
-        return AutoModelForCausalLM.from_config(config, trust_remote_code=False)
-    if mt == "vit":
-        return AutoModelForImageClassification.from_config(config, trust_remote_code=False)
-    if mt in ("modernbert", "bert"):
-        return AutoModelForSequenceClassification.from_config(config, trust_remote_code=False)
-    if mt == "whisper":
-        return AutoModelForAudioClassification.from_config(config, trust_remote_code=False)
+    prev_dt = torch.get_default_dtype()
+    if dtype is not None:
+        torch.set_default_dtype(dtype)
+    try:
+        if mt in ("llama", "gemma3_text", "qwen3", "olmo2"):
+            return AutoModelForCausalLM.from_config(config, trust_remote_code=False)
+        if mt == "vit":
+            return AutoModelForImageClassification.from_config(config, trust_remote_code=False)
+        if mt in ("modernbert", "bert"):
+            return AutoModelForSequenceClassification.from_config(config, trust_remote_code=False)
+        if mt == "whisper":
+            return AutoModelForAudioClassification.from_config(config, trust_remote_code=False)
+    finally:
+        if dtype is not None:
+            torch.set_default_dtype(prev_dt)
     raise ValueError(f"Unsupported PretrainedConfig model_type={mt!r}")
 
 

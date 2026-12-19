@@ -15,7 +15,7 @@ def main() -> int:
     parser.add_argument(
         "--checkpoint-dir",
         type=Path,
-        default=ROOT / "checkpoints" / "mvm-theta3b-v0.7",
+        default=ROOT / "checkpoints" / "mvm-theta3b-v0.8",
         help="Local checkpoint directory containing config.json, *.safetensors, bases/*.safetensors, and README.md.",
     )
     parser.add_argument(
@@ -50,7 +50,7 @@ def main() -> int:
     parser.add_argument(
         "--commit-message",
         type=str,
-        default="Upload mvm-theta3b v0.7.0 (Eval-steered 99-model latent flow + LatentEvalHead + orthogonal outpainting + closed-loop eval harness)",
+        default="Upload mvm-theta3b v0.8.0 (108-model 9-axis eval-steered latent flow + 1B->4B & 2x-depth specialist outpainting)",
         help="Commit message on Hugging Face Hub.",
     )
     parser.add_argument(

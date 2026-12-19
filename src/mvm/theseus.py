@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -15,6 +16,10 @@ from .autoconfig_planner import (
     load_family_tokenizer,
     describe_config_topology,
     normalize_hf_family_name,
+)
+from .tangent_manifold import (
+    interpolate_expanded_depth_coordinate,
+    partition_expanded_depth_layers,
 )
 
 
@@ -380,12 +385,43 @@ def _project_gqa_out_weight(
     return out_heads.reshape(d_t, heads_t * hd_t).contiguous()
 
 
+def _extract_specialist_layer_factors(
+    sp_sd: dict[str, torch.Tensor],
+    layer_prefix: str,
+    lg_idx: int,
+    l_guide: int,
+    leaf_path: str,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Look up `(lora_B, lora_A)` (`[r, out_g]`, `[r, in_g]`) for `(lg_idx, leaf_path)` from an unscaled specialist dict."""
+    kb = f"base_model.model.{layer_prefix}.{lg_idx}.{leaf_path}.lora_B.weight"
+    ka = f"base_model.model.{layer_prefix}.{lg_idx}.{leaf_path}.lora_A.weight"
+    if kb not in sp_sd or ka not in sp_sd:
+        pfx_probe = f"base_model.model.{layer_prefix}."
+        max_sp_l = -1
+        for tk in sp_sd:
+            if tk.startswith(pfx_probe):
+                b_seg = tk[len(pfx_probe) :].split(".", 1)[0]
+                if b_seg.isdigit():
+                    max_sp_l = max(max_sp_l, int(b_seg))
+        if max_sp_l >= 0 and l_guide > 1:
+            mapped_l = min(max_sp_l, int(round(lg_idx * max_sp_l / float(max(l_guide - 1, 1)))))
+            kb = f"base_model.model.{layer_prefix}.{mapped_l}.{leaf_path}.lora_B.weight"
+            ka = f"base_model.model.{layer_prefix}.{mapped_l}.{leaf_path}.lora_A.weight"
+    if kb in sp_sd and ka in sp_sd:
+        return sp_sd[kb].detach().float().cpu(), sp_sd[ka].detach().float().cpu()
+    return None
+
+
 def warm_start_target_from_guide(
     guide: nn.Module,
     target: nn.Module,
     family: str,
     guide_family: str,
     seed: int = 42,
+    *,
+    specialist_tangent_sds: list[dict[str, torch.Tensor]] | None = None,
+    superposition_alpha: float = 0.24,
+    specialist_delta_scale: float = 1.15,
 ) -> torch.Tensor | None:
     """Initialize `target` via semi-orthogonal spectral projection from `guide` when same family.
 
@@ -415,7 +451,14 @@ def warm_start_target_from_guide(
     hd_t = int(getattr(t_cfg, "head_dim", d_t // max(h_t, 1)))
 
     p_mat = _compute_semi_orthogonal_basis(guide, d_g, d_t, seed=seed)
-    res_scale = min(1.15, math.sqrt(l_g / max(l_t, 1))) if l_t > l_g else 1.0
+    use_zero_drift_llm_depth = bool(
+        family in HF_CAUSAL_LM_FAMILIES and d_t >= d_g and l_t > l_g and l_g > 0
+    )
+    res_scale = (
+        1.0
+        if use_zero_drift_llm_depth
+        else (min(1.15, math.sqrt(l_g / max(l_t, 1))) if l_t > l_g else 1.0)
+    )
     is_rope_lm = family in HF_CAUSAL_LM_FAMILIES or family == "modernbert"
     is_rmsnorm_fam = family in HF_CAUSAL_LM_FAMILIES or family == "modernbert"
     is_unit_offset_rmsnorm = family == "gemma"
@@ -457,21 +500,52 @@ def warm_start_target_from_guide(
             new_sd[k] = (g_val @ p_mat.T).contiguous()
         elif g_val.ndim == 1 and g_val.shape[0] == d_g and t_val.shape[0] == d_t:
             is_norm = any(tag in k.lower() for tag in ("norm", "ln")) and k.endswith(".weight")
-            new_sd[k] = _project_1d_vec(
-                g_val,
-                p_mat,
-                is_norm_weight=is_norm,
-                is_rmsnorm=is_rmsnorm_fam,
-                is_unit_offset_rmsnorm=is_unit_offset_rmsnorm,
-            )
+            if (
+                family == "gemma"
+                and d_t > d_g
+                and k == "model.norm.weight"
+                and bool(getattr(t_cfg, "tie_word_embeddings", False))
+            ):
+                # `Gemma3TextScaledWordEmbedding` scales inputs by `sqrt(d_t)`, so `embed_tokens` is scaled by
+                # `sqrt(d_g / d_t)`. Because `lm_head` is tied to `embed_tokens` without a second `sqrt(d_t)`
+                # multiplier, tiling `model.norm.weight` unscaled cancels `lm_head`'s `sqrt(d_g / d_t)` exactly!
+                new_sd[k] = g_val[torch.arange(d_t, dtype=torch.long) % d_g].contiguous()
+            else:
+                new_sd[k] = _project_1d_vec(
+                    g_val,
+                    p_mat,
+                    is_norm_weight=is_norm,
+                    is_rmsnorm=is_rmsnorm_fam,
+                    is_unit_offset_rmsnorm=is_unit_offset_rmsnorm,
+                )
         elif g_val.shape == t_val.shape:
             new_sd[k] = g_val.clone()
+        if k in new_sd:
+            new_sd[k] = new_sd[k].to(dtype=t_val.dtype)
 
     # 2. Transformer encoder/decoder layers: map l_t in 0..L_T-1 -> l_g in 0..L_G-1
     layer_prefix = HF_FAMILY_LAYER_PREFIX[family].rstrip(".")
+    has_post_sublayer_norm = f"{layer_prefix}.0.post_feedforward_layernorm.weight" in t_sd
+    anchor_slot_to_src: dict[int, int] = {}
+    if use_zero_drift_llm_depth:
+        anchor_slot_to_src, _ = partition_expanded_depth_layers(l_g, l_t, family=family)
 
     for lt in range(l_t):
-        if family == "modernbert" and lt == 0:
+        is_interstitial_lt = False
+        if use_zero_drift_llm_depth:
+            if lt in anchor_slot_to_src:
+                lg = anchor_slot_to_src[lt]
+            else:
+                is_interstitial_lt = True
+                alpha_lt = interpolate_expanded_depth_coordinate(
+                    lt,
+                    l_g,
+                    l_t,
+                    family=family,
+                    anchor_slot_to_src=anchor_slot_to_src,
+                )
+                lg = min(l_g - 1, max(0, int(round(alpha_lt))))
+        elif family == "modernbert" and lt == 0:
             lg = 0
         elif family == "modernbert":
             lg = max(1, min(l_g - 1, int(((lt + 0.5) * l_g) / max(l_t, 1))))
@@ -492,9 +566,146 @@ def warm_start_target_from_guide(
             if (pfx_g + "post_attention_layernorm.weight") in g_sd:
                 pa_norm_vec = g_sd[pfx_g + "post_attention_layernorm.weight"].detach().float().cpu() * rms_fold_beta
 
+        active_sp_list = (
+            list(specialist_tangent_sds)
+            if (
+                specialist_tangent_sds
+                and d_t > d_g
+                and (not has_post_sublayer_norm)
+                and 0.0 < float(superposition_alpha) < 1.0
+                and family in HF_CAUSAL_LM_FAMILIES
+            )
+            else []
+        )
+        eff_alpha = float(superposition_alpha)
+        eff_sp_scale = float(specialist_delta_scale)
+
+        # Precompute SwiGLU non-linear neuron superposition when `i_t > i_g` and specialist tangents are supplied!
+        superposed_mlp: dict[str, torch.Tensor] = {}
+        if (
+            active_sp_list
+            and "mlp.gate_proj.weight" in sub_keys
+            and "mlp.up_proj.weight" in sub_keys
+            and "mlp.down_proj.weight" in sub_keys
+            and (pfx_g + "mlp.gate_proj.weight") in g_sd
+            and (pfx_g + "mlp.up_proj.weight") in g_sd
+            and (pfx_g + "mlp.down_proj.weight") in g_sd
+        ):
+            wg_0 = g_sd[pfx_g + "mlp.gate_proj.weight"].detach().float().cpu()
+            wu_0 = g_sd[pfx_g + "mlp.up_proj.weight"].detach().float().cpu()
+            wd_0 = g_sd[pfx_g + "mlp.down_proj.weight"].detach().float().cpu()
+            i_g_cur = int(wg_0.shape[0])
+            i_t_cur = int(t_sd[pfx_t + "mlp.gate_proj.weight"].shape[0])
+            if (
+                i_t_cur > i_g_cur
+                and tuple(wg_0.shape) == (i_g_cur, d_g)
+                and tuple(wu_0.shape) == (i_g_cur, d_g)
+                and tuple(wd_0.shape) == (d_g, i_g_cur)
+            ):
+                n_sp = len(active_sp_list)
+                extra_i = i_t_cur - i_g_cur
+                sp_mlp_facs: list[
+                    tuple[
+                        tuple[torch.Tensor, torch.Tensor] | None,
+                        tuple[torch.Tensor, torch.Tensor] | None,
+                        tuple[torch.Tensor, torch.Tensor] | None,
+                        torch.Tensor,
+                    ]
+                ] = []
+                base_order = torch.linspace(1.0, 0.0, steps=i_g_cur, dtype=torch.float32) * 1e-12
+                for sp_sd in active_sp_list:
+                    fg = _extract_specialist_layer_factors(sp_sd, layer_prefix, lg, l_g, "mlp.gate_proj")
+                    fu = _extract_specialist_layer_factors(sp_sd, layer_prefix, lg, l_g, "mlp.up_proj")
+                    fd = _extract_specialist_layer_factors(sp_sd, layer_prefix, lg, l_g, "mlp.down_proj")
+                    score = base_order.clone()
+                    if fg is not None and tuple(fg[0].shape[1:]) == (i_g_cur,) and int(fg[1].shape[1]) == d_g:
+                        bg, ag = fg
+                        score = score + ((bg.T @ (ag @ ag.T)) * bg.T).sum(dim=1).clamp(min=0.0)
+                    if fu is not None and tuple(fu[0].shape[1:]) == (i_g_cur,) and int(fu[1].shape[1]) == d_g:
+                        bu, au = fu
+                        score = score + ((bu.T @ (au @ au.T)) * bu.T).sum(dim=1).clamp(min=0.0)
+                    if fd is not None and int(fd[0].shape[1]) == d_g and int(fd[1].shape[1]) == i_g_cur:
+                        bd, ad = fd
+                        score = score + ((ad.T @ (bd @ bd.T)) * ad.T).sum(dim=1).clamp(min=0.0)
+                    ranked_u = torch.argsort(score, descending=True)
+                    sp_mlp_facs.append((fg, fu, fd, ranked_u))
+
+                sp_cursors = [0] * n_sp
+                sp_assigned_t: list[list[int]] = [[] for _ in range(n_sp)]
+                sp_assigned_u: list[list[int]] = [[] for _ in range(n_sp)]
+                fork_counts: Counter[int] = Counter()
+                for k_ex in range(extra_i):
+                    m_sp = k_ex % n_sp
+                    ranked_u = sp_mlp_facs[m_sp][3]
+                    u_pick = int(ranked_u[sp_cursors[m_sp] % i_g_cur].item())
+                    sp_cursors[m_sp] += 1
+                    sp_assigned_t[m_sp].append(i_g_cur + k_ex)
+                    sp_assigned_u[m_sp].append(u_pick)
+                    fork_counts[u_pick] += 1
+
+                gate_t = torch.empty((i_t_cur, d_t), dtype=torch.float32)
+                up_t = torch.empty((i_t_cur, d_t), dtype=torch.float32)
+                down_t = torch.empty((d_t, i_t_cur), dtype=torch.float32)
+
+                gate_t[:i_g_cur] = wg_0 @ p_mat.T
+                up_t[:i_g_cur] = wu_0 @ p_mat.T
+                prim_scale = torch.tensor(
+                    [
+                        ((1.0 - eff_alpha) if fork_counts[u_i] > 0 else 1.0) * res_scale
+                        for u_i in range(i_g_cur)
+                    ],
+                    dtype=torch.float32,
+                )
+                down_t[:, :i_g_cur] = (p_mat @ wd_0) * prim_scale.unsqueeze(0)
+
+                for m_sp in range(n_sp):
+                    t_list = sp_assigned_t[m_sp]
+                    u_list = sp_assigned_u[m_sp]
+                    if not t_list:
+                        continue
+                    t_idx = torch.tensor(t_list, dtype=torch.long)
+                    u_idx = torch.tensor(u_list, dtype=torch.long)
+                    fg, fu, fd, _ = sp_mlp_facs[m_sp]
+
+                    wg_sub = wg_0[u_idx]
+                    if fg is not None and int(fg[0].shape[1]) == i_g_cur and int(fg[1].shape[1]) == d_g:
+                        wg_sub = wg_sub + (fg[0][:, u_idx].T @ fg[1]) * eff_sp_scale
+                    gate_t[t_idx] = wg_sub @ p_mat.T
+
+                    wu_sub = wu_0[u_idx]
+                    if fu is not None and int(fu[0].shape[1]) == i_g_cur and int(fu[1].shape[1]) == d_g:
+                        wu_sub = wu_sub + (fu[0][:, u_idx].T @ fu[1]) * eff_sp_scale
+                    up_t[t_idx] = wu_sub @ p_mat.T
+
+                    wd_sub = wd_0[:, u_idx]
+                    if fd is not None and int(fd[0].shape[1]) == d_g and int(fd[1].shape[1]) == i_g_cur:
+                        wd_sub = wd_sub + (fd[0].T @ fd[1][:, u_idx]) * eff_sp_scale
+                    fork_scale = torch.tensor(
+                        [(eff_alpha / float(fork_counts[u_val])) * res_scale for u_val in u_list],
+                        dtype=torch.float32,
+                    )
+                    down_t[:, t_idx] = (p_mat @ wd_sub) * fork_scale.unsqueeze(0)
+
+                superposed_mlp["mlp.gate_proj.weight"] = gate_t.contiguous()
+                superposed_mlp["mlp.up_proj.weight"] = up_t.contiguous()
+                superposed_mlp["mlp.down_proj.weight"] = down_t.contiguous()
+
+        use_head_superposition = bool(
+            active_sp_list
+            and h_t > h_g
+            and kv_t > kv_g
+            and hd_t == hd_g
+            and gqa_grp_t == gqa_grp_g
+            and (h_g == kv_g * gqa_grp_g)
+            and (h_t == kv_t * gqa_grp_t)
+        )
+
         for suffix in sub_keys:
             kt = pfx_t + suffix
             kg = pfx_g + suffix
+            if suffix in superposed_mlp:
+                new_sd[kt] = superposed_mlp[suffix]
+                continue
             if kg not in g_sd:
                 continue
             gv = g_sd[kg].detach().float().cpu()
@@ -502,23 +713,90 @@ def warm_start_target_from_guide(
 
             if suffix.endswith(("query.weight", "q_proj.weight")):
                 gv_eff = (gv * in_norm_vec.unsqueeze(0)) if (in_norm_vec is not None and gv.shape[1] == d_g) else gv
-                new_sd[kt] = _project_gqa_weight(
-                    gv_eff,
-                    p_mat,
-                    h_g,
-                    h_t,
-                    hd_g,
-                    hd_t,
-                    rope_paired_halves=is_rope_lm,
-                    gqa_group_g=gqa_grp_g,
-                    gqa_group_t=gqa_grp_t,
-                )
+                qn_key = pfx_g + suffix.rsplit(".", 2)[0] + ".q_norm.weight" if "." in suffix else ""
+                has_full_qn = bool(h_t > h_g and hd_t == hd_g and qn_key in g_sd and g_sd[qn_key].numel() == h_g * hd_g)
+                if use_head_superposition and tuple(gv_eff.shape) == (h_g * hd_g, d_g):
+                    attn_leaf = suffix.removesuffix(".weight")
+                    sp_q_facs = [
+                        _extract_specialist_layer_factors(sp_sd, layer_prefix, lg, l_g, attn_leaf)
+                        for sp_sd in active_sp_list
+                    ]
+                    gv_heads = gv_eff.view(h_g, hd_g, d_g)
+                    out_q_heads = torch.empty((h_t, hd_g, d_t), dtype=torch.float32)
+                    out_q_heads[:h_g] = (gv_eff @ p_mat.T).view(h_g, hd_g, d_t)
+                    for ht_i in range(h_g, h_t):
+                        hg_i = ht_i % h_g
+                        kv_grp_i = ht_i // gqa_grp_t
+                        m_sp = max(0, kv_grp_i - kv_g) % len(active_sp_list)
+                        base_h = gv_heads[hg_i]
+                        fq = sp_q_facs[m_sp]
+                        if fq is not None and int(fq[0].shape[1]) == h_g * hd_g and int(fq[1].shape[1]) == d_g:
+                            dw_h = (fq[0][:, hg_i * hd_g : (hg_i + 1) * hd_g].T @ fq[1]) * eff_sp_scale
+                            cand_h = base_h + dw_h
+                            if has_full_qn and float(dw_h.abs().max().item()) > 1e-8:
+                                cand_h = cand_h * (base_h.norm() / cand_h.norm().clamp(min=1e-8))
+                        else:
+                            cand_h = base_h
+                        out_q_heads[ht_i] = cand_h @ p_mat.T
+                    wq_proj = out_q_heads.reshape(h_t * hd_t, d_t).contiguous()
+                else:
+                    wq_proj = _project_gqa_weight(
+                        gv_eff,
+                        p_mat,
+                        h_g,
+                        h_t,
+                        hd_g,
+                        hd_t,
+                        rope_paired_halves=is_rope_lm,
+                        gqa_group_g=gqa_grp_g,
+                        gqa_group_t=gqa_grp_t,
+                    )
+                if has_full_qn:
+                    wq_h = wq_proj.view(h_t, hd_t, d_t)
+                    for ht_i in range(h_t):
+                        hg_i = ht_i % h_g
+                        mult_q = (h_t - 1 - hg_i) // h_g + 1
+                        wq_h[ht_i].mul_(1.0 / math.sqrt(float(mult_q)))
+                new_sd[kt] = wq_proj
             elif suffix.endswith(("key.weight", "k_proj.weight", "value.weight", "v_proj.weight")):
                 is_k = suffix.endswith(("key.weight", "k_proj.weight"))
                 gv_eff = (gv * in_norm_vec.unsqueeze(0)) if (in_norm_vec is not None and gv.shape[1] == d_g) else gv
-                new_sd[kt] = _project_gqa_weight(
-                    gv_eff, p_mat, kv_g, kv_t, hd_g, hd_t, rope_paired_halves=(is_rope_lm and is_k)
-                )
+                kn_key = pfx_g + suffix.rsplit(".", 2)[0] + ".k_norm.weight" if (is_k and "." in suffix) else ""
+                has_full_kn = bool(is_k and kv_t > kv_g and hd_t == hd_g and kn_key in g_sd and g_sd[kn_key].numel() == kv_g * hd_g)
+                if use_head_superposition and tuple(gv_eff.shape) == (kv_g * hd_g, d_g):
+                    attn_leaf = suffix.removesuffix(".weight")
+                    sp_kv_facs = [
+                        _extract_specialist_layer_factors(sp_sd, layer_prefix, lg, l_g, attn_leaf)
+                        for sp_sd in active_sp_list
+                    ]
+                    gv_kv_heads = gv_eff.view(kv_g, hd_g, d_g)
+                    out_kv_heads = torch.empty((kv_t, hd_g, d_t), dtype=torch.float32)
+                    out_kv_heads[:kv_g] = (gv_eff @ p_mat.T).view(kv_g, hd_g, d_t)
+                    for kt_i in range(kv_g, kv_t):
+                        kg_i = kt_i % kv_g
+                        m_sp = (kt_i - kv_g) % len(active_sp_list)
+                        base_h = gv_kv_heads[kg_i]
+                        fkv = sp_kv_facs[m_sp]
+                        if fkv is not None and int(fkv[0].shape[1]) == kv_g * hd_g and int(fkv[1].shape[1]) == d_g:
+                            dw_h = (fkv[0][:, kg_i * hd_g : (kg_i + 1) * hd_g].T @ fkv[1]) * eff_sp_scale
+                            cand_h = base_h + dw_h
+                            if has_full_kn and float(dw_h.abs().max().item()) > 1e-8:
+                                cand_h = cand_h * (base_h.norm() / cand_h.norm().clamp(min=1e-8))
+                        else:
+                            cand_h = base_h
+                        out_kv_heads[kt_i] = cand_h @ p_mat.T
+                    wkv_proj = out_kv_heads.reshape(kv_t * hd_t, d_t).contiguous()
+                else:
+                    wkv_proj = _project_gqa_weight(
+                        gv_eff, p_mat, kv_g, kv_t, hd_g, hd_t, rope_paired_halves=(is_rope_lm and is_k)
+                    )
+                if has_full_kn:
+                    wk_h = wkv_proj.view(kv_t, hd_t, d_t)
+                    for kt_i in range(kv_t):
+                        kg_i = kt_i % kv_g
+                        mult_k = (kv_t - 1 - kg_i) // kv_g + 1
+                        wk_h[kt_i].mul_(1.0 / math.sqrt(float(mult_k)))
+                new_sd[kt] = wkv_proj
             elif suffix == "attn.Wqkv.weight" and gv.shape[0] == 3 * d_g and tv.shape[0] == 3 * d_t:
                 q_g, k_g, v_g = gv.chunk(3, dim=0)
                 new_sd[kt] = torch.cat(
@@ -541,18 +819,46 @@ def warm_start_target_from_guide(
                 "self_attn.o_proj.weight",
                 "attn.Wo.weight",
             ):
-                new_sd[kt] = _project_gqa_out_weight(
-                    gv,
-                    p_mat,
-                    h_g,
-                    h_t,
-                    hd_g,
-                    hd_t,
-                    res_scale=res_scale,
-                    rope_paired_halves=is_rope_lm,
-                    gqa_group_g=gqa_grp_g,
-                    gqa_group_t=gqa_grp_t,
-                )
+                if use_head_superposition and tuple(gv.shape) == (d_g, h_g * hd_g):
+                    attn_leaf = suffix.removesuffix(".weight")
+                    sp_o_facs = [
+                        _extract_specialist_layer_factors(sp_sd, layer_prefix, lg, l_g, attn_leaf)
+                        for sp_sd in active_sp_list
+                    ]
+                    gv_o_heads = gv.view(d_g, h_g, hd_g)
+                    base_o_proj = (p_mat @ gv).view(d_t, h_g, hd_g)
+                    out_o_heads = torch.empty((d_t, h_t, hd_g), dtype=torch.float32)
+                    for ht_i in range(h_g):
+                        mult_o = (h_t - 1 - ht_i) // h_g + 1
+                        hw = ((1.0 - eff_alpha) if mult_o > 1 else 1.0) * res_scale
+                        out_o_heads[:, ht_i, :] = base_o_proj[:, ht_i, :] * hw
+                    for ht_i in range(h_g, h_t):
+                        hg_i = ht_i % h_g
+                        mult_o = (h_t - 1 - hg_i) // h_g + 1
+                        kv_grp_i = ht_i // gqa_grp_t
+                        m_sp = max(0, kv_grp_i - kv_g) % len(active_sp_list)
+                        hw = (eff_alpha / float(max(mult_o - 1, 1))) * res_scale
+                        base_oh = gv_o_heads[:, hg_i, :]
+                        fo = sp_o_facs[m_sp]
+                        if fo is not None and int(fo[0].shape[1]) == d_g and int(fo[1].shape[1]) == h_g * hd_g:
+                            dw_oh = (fo[0].T @ fo[1][:, hg_i * hd_g : (hg_i + 1) * hd_g]) * eff_sp_scale
+                            out_o_heads[:, ht_i, :] = (p_mat @ (base_oh + dw_oh)) * hw
+                        else:
+                            out_o_heads[:, ht_i, :] = base_o_proj[:, hg_i, :] * hw
+                    new_sd[kt] = out_o_heads.reshape(d_t, h_t * hd_t).contiguous()
+                else:
+                    new_sd[kt] = _project_gqa_out_weight(
+                        gv,
+                        p_mat,
+                        h_g,
+                        h_t,
+                        hd_g,
+                        hd_t,
+                        res_scale=res_scale,
+                        rope_paired_halves=is_rope_lm,
+                        gqa_group_g=gqa_grp_g,
+                        gqa_group_t=gqa_grp_t,
+                    )
             elif suffix in (
                 "attention.output.dense.bias",
                 "attention.o_proj.bias",
@@ -647,9 +953,23 @@ def warm_start_target_from_guide(
                 new_sd[kt] = _project_1d_vec(gv, p_mat) * res_scale
             elif gv.ndim == 1 and suffix.endswith(("q_norm.weight", "k_norm.weight")):
                 if suffix.endswith("q_norm.weight") and gv.numel() == h_g * hd_g and tv.numel() == h_t * hd_t:
-                    new_sd[kt] = _project_head_qkv_bias(gv, h_g * hd_g, h_t * hd_t, h_g, h_t)
+                    qn_out = _project_head_qkv_bias(gv, h_g * hd_g, h_t * hd_t, h_g, h_t)
+                    if h_t > h_g and hd_t == hd_g:
+                        qn_h = qn_out.view(h_t, hd_t)
+                        for ht_i in range(h_t):
+                            hg_i = ht_i % h_g
+                            mult_q = (h_t - 1 - hg_i) // h_g + 1
+                            qn_h[ht_i].mul_(math.sqrt(float(mult_q) * float(h_g) / float(h_t)))
+                    new_sd[kt] = qn_out
                 elif suffix.endswith("k_norm.weight") and gv.numel() == kv_g * hd_g and tv.numel() == kv_t * hd_t:
-                    new_sd[kt] = _project_head_qkv_bias(gv, kv_g * hd_g, kv_t * hd_t, kv_g, kv_t)
+                    kn_out = _project_head_qkv_bias(gv, kv_g * hd_g, kv_t * hd_t, kv_g, kv_t)
+                    if kv_t > kv_g and hd_t == hd_g:
+                        kn_h = kn_out.view(kv_t, hd_t)
+                        for kt_i in range(kv_t):
+                            kg_i = kt_i % kv_g
+                            mult_k = (kv_t - 1 - kg_i) // kv_g + 1
+                            kn_h[kt_i].mul_(math.sqrt(float(mult_k) * float(kv_g) / float(kv_t)))
+                    new_sd[kt] = kn_out
                 else:
                     new_sd[kt] = _resize_1d(gv, tv.shape[0])
             elif gv.ndim == 1 and gv.shape[0] == d_g and tv.shape[0] == d_t:
@@ -668,6 +988,28 @@ def warm_start_target_from_guide(
                     )
             elif gv.shape == tv.shape:
                 new_sd[kt] = gv.clone()
+
+            if is_interstitial_lt and kt in new_sd:
+                if has_post_sublayer_norm:
+                    if suffix in ("post_attention_layernorm.weight", "post_feedforward_layernorm.weight"):
+                        new_sd[kt] = (
+                            torch.full_like(new_sd[kt], -1.0)
+                            if is_unit_offset_rmsnorm
+                            else torch.zeros_like(new_sd[kt])
+                        )
+                elif suffix in (
+                    "self_attn.o_proj.weight",
+                    "self_attn.out_proj.weight",
+                    "self_attn.out_proj.bias",
+                    "attention.o_proj.weight",
+                    "attention.o_proj.bias",
+                    "attn.Wo.weight",
+                    "mlp.down_proj.weight",
+                    "mlp.Wo.weight",
+                ):
+                    new_sd[kt] = torch.zeros_like(new_sd[kt])
+            if kt in new_sd:
+                new_sd[kt] = new_sd[kt].to(dtype=tv.dtype)
 
     if bool(getattr(t_cfg, "tie_word_embeddings", False)) and "model.embed_tokens.weight" in new_sd and "lm_head.weight" in t_sd:
         new_sd["lm_head.weight"] = new_sd["model.embed_tokens.weight"].clone()
@@ -1212,6 +1554,8 @@ def theseus_morph(
     lr: float = 2.2e-3,
     seed: int = 42,
     device: torch.device | str = "auto",
+    specialist_tangent_sds: list[dict[str, torch.Tensor]] | None = None,
+    superposition_alpha: float = 0.24,
 ) -> tuple[nn.Module, TheseusMorphReport]:
     """Morph `guide` into arbitrary-topology `target` via Zero-Data Stage-Wise Network of Theseus (CKA + KL)."""
     t0 = time.time()
@@ -1227,7 +1571,13 @@ def theseus_morph(
 
     with torch.no_grad():
         p_mat = warm_start_target_from_guide(
-            guide_cpu, target_cpu, family=t_fam, guide_family=g_fam, seed=seed
+            guide_cpu,
+            target_cpu,
+            family=t_fam,
+            guide_family=g_fam,
+            seed=seed,
+            specialist_tangent_sds=specialist_tangent_sds,
+            superposition_alpha=superposition_alpha,
         )
 
     if steps_per_stage <= 0 and polish_steps <= 0:

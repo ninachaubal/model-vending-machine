@@ -58,6 +58,7 @@ from .tangent_manifold import (
     build_tangent_skeleton_state_dict,
     get_family_tangent_rank,
     merge_tangent_into_standalone_sd,
+    pack_multi_draw_tangent_sds,
     unscale_tangent_sd_from_theta,
 )
 from .theseus import TheseusMorphReport, theseus_morph
@@ -66,8 +67,8 @@ from .verifier import ThetaVerifier
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CHECKPOINT_NAME = "mvm-theta3b"
-VERSIONED_CHECKPOINT_NAME = "mvm-theta3b-v0.7"
-PREV_CHECKPOINT_NAME = "mvm-theta3b-v0.6"
+VERSIONED_CHECKPOINT_NAME = "mvm-theta3b-v0.8"
+PREV_CHECKPOINT_NAME = "mvm-theta3b-v0.7"
 DEFAULT_HF_CHECKPOINT_REPO = "ninachaubal/mvm-theta3b"
 FALLBACK_HF_CHECKPOINT_REPO = "ninachaubal/mvm-theta3b-v0.3"
 DEFAULT_GENERATOR_PATH = PROJECT_ROOT / "checkpoints" / DEFAULT_CHECKPOINT_NAME
@@ -275,6 +276,8 @@ def _synthesize_state_dict_in_theta(
             if (labels and slot in ("vision", "text", "audio"))
             else None
         )
+        if hasattr(prompt_enc, "offload_to_cpu"):
+            prompt_enc.offload_to_cpu()
         tok_sem = build_token_semantic_conditioning(
             pos=prep.pos,
             reference_state_dict=prep.reference_state_dict,
@@ -769,7 +772,7 @@ def _vend_single_candidate(
         else:
             valid_bps = sorted(ANCHOR_BLUEPRINT_TO_HF_FAMILY.keys())
             raise ValueError(
-                f"Unknown --blueprint {bp_clean!r}. Supported v0.7 anchor blueprints: {', '.join(valid_bps)} "
+                f"Unknown --blueprint {bp_clean!r}. Supported v0.8 anchor blueprints: {', '.join(valid_bps)} "
                 "(or use '--arch {auto,llama,gemma,qwen,olmo,vit,modernbert,whisper}' / '--lora --base-model <repo>')."
             )
 
@@ -1055,6 +1058,128 @@ def _vend_autolora(
     }
 
 
+def _build_specialist_eval_profiles(
+    eval_weights: torch.Tensor | None,
+    max_specialists: int,
+) -> list[tuple[str, torch.Tensor]]:
+    """Return up to `max_specialists` distinct single-peak capability vectors aligned with `CAPABILITY_AXES`."""
+    if max_specialists <= 0:
+        return []
+    idx_map = {ax: i for i, ax in enumerate(CAPABILITY_AXES)}
+    raw_specs: list[tuple[str, dict[str, float]]] = [
+        ("coding", {"coding": 0.44, "humaneval": 0.40, "conciseness": 0.08, "mc_reasoning": 0.08}),
+        ("math", {"math": 0.56, "bbh": 0.28, "conciseness": 0.08, "mc_reasoning": 0.08}),
+        ("tool_json", {"tool_active": 0.50, "tool_abstain": 0.36, "ifeval": 0.14}),
+        ("reasoning_ifeval", {"mc_reasoning": 0.38, "bbh": 0.30, "ifeval": 0.24, "conciseness": 0.08}),
+    ]
+    norm_user = None
+    if eval_weights is not None and float(eval_weights.abs().sum().item()) > 1e-6:
+        pos_w = eval_weights.detach().float().cpu().clamp(min=0.0)
+        s_val = float(pos_w.sum().item())
+        if s_val > 1e-6:
+            norm_user = pos_w / s_val
+
+    scored: list[tuple[float, int, str, torch.Tensor]] = []
+    for order_i, (sp_name, weights_dict) in enumerate(raw_specs):
+        vec = torch.zeros(len(CAPABILITY_AXES), dtype=torch.float32)
+        for k_ax, w_v in weights_dict.items():
+            vec[idx_map[k_ax]] = float(w_v)
+        if norm_user is not None:
+            align = float((vec * norm_user).sum().item())
+            blended = 0.85 * vec + 0.15 * norm_user
+            blended = blended / blended.sum().clamp(min=1e-6)
+        else:
+            align = 0.0
+            blended = vec
+        scored.append((align, -order_i, sp_name, blended))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [(sp_name, sp_vec) for (_, _, sp_name, sp_vec) in scored[:max_specialists]]
+
+
+def _sample_specialist_tangent_sds(
+    *,
+    prompt: str,
+    blueprint_name: str,
+    guide_family: str,
+    prep_tan: Any,
+    fam_scales: dict[str, float],
+    bridge: Any,
+    generator: LapeFlowTransformer,
+    prompt_enc: PromptEncoder,
+    eval_weights: torch.Tensor | None,
+    max_specialists: int,
+    steps: int,
+    cfg_scale: float,
+    eval_guidance_scale: float,
+    seed: int,
+    draws_per_specialist: int = 1,
+) -> list[tuple[str, dict[str, torch.Tensor]]]:
+    """Sample `K` distinct `Theta-3B` specialist tangent state_dicts reusing `prep_tan` & prompt tokens
+    (with multi-draw `rank > 12` orthogonalized SVD packing when `draws_per_specialist > 1`).
+    """
+    profiles = _build_specialist_eval_profiles(eval_weights, max_specialists=max_specialists)
+    if not profiles:
+        return []
+    generator.ensure_blueprint_loaded(blueprint_name)
+    p_cond = prompt_enc.encode_with_tokens(
+        [prompt], max_tokens=generator.config.max_prompt_tokens
+    )
+    if hasattr(prompt_enc, "offload_to_cpu"):
+        prompt_enc.offload_to_cpu()
+    tok_sem = build_token_semantic_conditioning(
+        pos=prep_tan.pos,
+        reference_state_dict=prep_tan.reference_state_dict,
+        pooled_prompt=p_cond.pooled[0],
+        label_vecs=None,
+    )
+    tok_mean, tok_std = resolve_blueprint_token_prior(
+        prior_bank=generator.prior_bank,
+        blueprint_name=blueprint_name,
+        pos=prep_tan.pos,
+        reference_state_dict=prep_tan.reference_state_dict,
+        fallback_mean=generator.z_mean.cpu(),
+        fallback_std=generator.z_std.cpu(),
+    )
+    lape_f = prep_tan.signals["lape"].float()
+    sp_steps = max(14, min(int(steps), max(16, (int(steps) * 2) // 3)))
+    sp_guidance = max(1.30, float(eval_guidance_scale))
+    n_draws = max(1, int(draws_per_specialist))
+
+    specialists: list[tuple[str, dict[str, torch.Tensor]]] = []
+    for idx, (sp_name, sp_vec) in enumerate(profiles):
+        unscaled_draws: list[dict[str, torch.Tensor]] = []
+        for d_idx in range(n_draws):
+            z_sp = generator.sample(
+                pos=prep_tan.pos,
+                lape=lape_f,
+                prompt_emb=p_cond.pooled[0],
+                prompt_tokens=p_cond.tokens[0],
+                prompt_mask=p_cond.mask[0],
+                token_sem=tok_sem,
+                tok_mean=tok_mean,
+                tok_std=tok_std,
+                steps=sp_steps,
+                cfg_scale=float(cfg_scale) * (1.0 + 0.12 * d_idx),
+                seed=int(seed) + 211 * (idx + 1) + 977 * d_idx,
+                blueprint_name=blueprint_name,
+                reference_state_dict=prep_tan.reference_state_dict,
+                eval_weights=sp_vec,
+                eval_guidance_scale=sp_guidance * (1.0 + 0.10 * d_idx),
+            )
+            dec_sp = bridge.decode_single_window(z_sp, prep_tan, force_native_windows=True)
+            unscaled_draws.append(
+                unscale_tangent_sd_from_theta(dec_sp, fam_scales, family=guide_family)
+            )
+        packed_sp = (
+            pack_multi_draw_tangent_sds(unscaled_draws)
+            if len(unscaled_draws) > 1
+            else unscaled_draws[0]
+        )
+        specialists.append((sp_name, packed_sp))
+    return specialists
+
+
 def _run_subspace_locked_width_outpaint(
     *,
     target_lm: torch.nn.Module,
@@ -1067,16 +1192,25 @@ def _run_subspace_locked_width_outpaint(
     seed: int,
     device: torch.device,
     teacher_lm: torch.nn.Module | None = None,
+    specialist_grafts: list[tuple[str, dict[str, torch.Tensor]]] | None = None,
 ) -> OutpaintReport:
     d_t = int(getattr(target_lm.config, "hidden_size", d_guide))
     extra_d = max(0, d_t - int(d_guide))
-    is_comp = d_t < int(d_guide) or int(getattr(target_lm.config, "num_hidden_layers", l_guide)) < int(l_guide)
-    scaled_rank = 24 if is_comp else (min(32, max(12, extra_d // 48)) if extra_d > 0 else 12)
-    d_target = int(getattr(target_lm.config, "hidden_size", d_guide))
     l_target = int(getattr(target_lm.config, "num_hidden_layers", l_guide))
+    is_comp = d_t < int(d_guide) or l_target < int(l_guide)
+    is_exp = (not is_comp) and (d_t > int(d_guide) or l_target > int(l_guide))
+    scaled_rank = 24 if is_comp else (min(32, max(14, extra_d // 28)) if extra_d > 0 else (18 if l_target > int(l_guide) else 12))
+    d_target = int(getattr(target_lm.config, "hidden_size", d_guide))
+    n_sp = len(specialist_grafts or [])
+    eff_compile_steps = (
+        18
+        if (d_t > int(d_guide) and n_sp >= 3 and not docs_text.strip())
+        else (28 if (l_target > int(l_guide) and d_t == int(d_guide)) else 26)
+    )
+    eff_num_probes = 16 if is_exp else 14
     _progress_err(
         f"Running unified recursive weight-filling (family={family}, d={d_guide}->{d_target}, "
-        f"L={l_guide}->{l_target}, docs_chars={len(docs_text)})..."
+        f"L={l_guide}->{l_target}, specialists={[s for s, _ in (specialist_grafts or [])]}, docs_chars={len(docs_text)})..."
     )
     return outpaint_causal_lm(
         guide_lm=None,
@@ -1091,8 +1225,9 @@ def _run_subspace_locked_width_outpaint(
         teacher_lm=teacher_lm,
         skip_warm_start=True,
         rank=scaled_rank,
-        compile_steps=26,
-        num_probes=14,
+        compile_steps=eff_compile_steps,
+        num_probes=eff_num_probes,
+        specialist_grafts=specialist_grafts,
         seed=seed,
         device=device,
     )
@@ -1225,26 +1360,76 @@ def _vend_hf_autoconfig_model(
 
     # 2. Merge decoded tangent weights onto canonical trunk (handling arbitrary slid --layers L!)
     is_llm = plan.family in HF_CAUSAL_LM_FAMILIES
+    is_llm_morph = bool(is_llm and plan.needs_morph)
+    d_guide_cfg = int(getattr(plan.guide_config, "hidden_size", 0)) if is_llm else 0
+    d_target_cfg = int(getattr(plan.target_config, "hidden_size", 0)) if is_llm else 0
+    l_target = int(
+        plan.target_config.encoder_layers
+        if plan.target_config.model_type == "whisper"
+        else plan.target_config.num_hidden_layers
+    )
+    l_anchor_cfg = int(plan.anchor_num_layers or l_target)
+    is_width_expansion = bool(
+        is_llm_morph and d_target_cfg > d_guide_cfg and l_target >= l_anchor_cfg
+    )
+    is_pure_depth_expansion = bool(
+        is_llm and (not plan.needs_morph) and l_target > l_anchor_cfg
+    )
+    is_any_llm_expansion = bool((not pure_flow) and (is_width_expansion or is_pure_depth_expansion))
+
+    specialist_grafts: list[tuple[str, dict[str, torch.Tensor]]] = []
+    if is_any_llm_expansion and generator is not None and prompt_enc is not None:
+        if is_width_expansion:
+            d_extra_cfg = d_target_cfg - d_guide_cfg
+            n_sp_req = (
+                4
+                if d_extra_cfg >= 768
+                else (3 if d_extra_cfg >= 384 else (2 if d_extra_cfg >= 128 else 1))
+            )
+        else:
+            n_sp_req = min(4, max(1, l_target - l_anchor_cfg))
+        specialist_grafts = _sample_specialist_tangent_sds(
+            prompt=prompt,
+            blueprint_name=plan.anchor_blueprint,
+            guide_family=plan.guide_family,
+            prep_tan=prep_tan,
+            fam_scales=fam_scales,
+            bridge=bridge,
+            generator=generator,
+            prompt_enc=prompt_enc,
+            eval_weights=eval_weights,
+            max_specialists=n_sp_req,
+            steps=steps,
+            cfg_scale=cfg_scale,
+            eval_guidance_scale=eval_guidance_scale,
+            seed=seed,
+            draws_per_specialist=2 if is_any_llm_expansion else 1,
+        )
+
+    eff_core_delta_scale = (
+        0.50
+        if is_any_llm_expansion
+        else (0.55 if plan.guide_family == "gemma" else 1.0)
+    )
+    if is_llm and hasattr(bridge, "offload_to_cpu"):
+        bridge.offload_to_cpu()
     guide_sd = merge_tangent_into_standalone_sd(
         target_config=plan.guide_config,
         family=plan.guide_family,
         unscaled_tangent_sd=unscaled_tan_sd,
         device=exec_device,
         out_dtype=torch.bfloat16 if (is_llm and not plan.needs_morph) else torch.float32,
-    )
-
-    is_llm_morph = bool(is_llm and plan.needs_morph)
-    is_width_expansion = bool(
-        is_llm_morph
-        and int(getattr(plan.target_config, "hidden_size", 0))
-        > int(getattr(plan.guide_config, "hidden_size", 0))
+        core_delta_scale=eff_core_delta_scale,
+        zero_drift_interstitial=bool(is_pure_depth_expansion and not pure_flow),
+        specialist_unscaled_tangent_sds=[sd for _, sd in specialist_grafts] if is_pure_depth_expansion else None,
+        specialist_delta_scale=1.15,
     )
 
     # 2b. Self-supervised spec context distillation closed through Theta-3B's 128-d tangent manifold
-    # (Skipped when `--pure-flow` is set, OR when CausalLM width-morphing so the unified recursive loop adapts target topology directly!)
-    if is_llm and generator is not None and (not pure_flow) and (not is_llm_morph):
+    # (Skipped when `--pure-flow` is set, OR when CausalLM width/depth-expanding so the unified recursive loop adapts target topology directly!)
+    if is_llm and generator is not None and (not pure_flow) and (not is_llm_morph) and (not is_pure_depth_expansion):
         lm_dt = torch.bfloat16 if exec_device.type == "cuda" else torch.float32
-        spec_lm = instantiate_hf_model(plan.guide_config).to(dtype=lm_dt).eval()
+        spec_lm = instantiate_hf_model(plan.guide_config, dtype=lm_dt).eval()
         spec_lm.load_state_dict({k: v.to(lm_dt) for k, v in guide_sd.items()}, strict=True)
         fam_tok = load_family_tokenizer(plan.guide_family)
         spec_deltas = distill_spec_tangent_deltas(
@@ -1258,6 +1443,8 @@ def _vend_hf_autoconfig_model(
             device=exec_device,
         )
         del spec_lm
+        if exec_device.type == "cuda":
+            torch.cuda.empty_cache()
 
         eff_tan_rank = get_family_tangent_rank(plan.guide_family)
         combined_raw_tan: dict[str, torch.Tensor] = {
@@ -1307,6 +1494,8 @@ def _vend_hf_autoconfig_model(
         dec_closed_scaled = bridge.decode_single_window(
             z_closed, prep_closed, force_native_windows=True
         )
+        if hasattr(bridge, "offload_to_cpu"):
+            bridge.offload_to_cpu()
         unscaled_closed_tan = {
             tk: (dec_closed_scaled[tk].float().cpu() * dyn_scales[tk]).contiguous()
             for tk in dec_closed_scaled
@@ -1322,11 +1511,6 @@ def _vend_hf_autoconfig_model(
         )
         generator_mode = f"{generator_mode}+spec_closed"
 
-    l_target = int(
-        plan.target_config.encoder_layers
-        if plan.target_config.model_type == "whisper"
-        else plan.target_config.num_hidden_layers
-    )
     if (
         plan.sliding_window_blocks
         and not plan.needs_morph
@@ -1340,13 +1524,21 @@ def _vend_hf_autoconfig_model(
     outpaint_report: OutpaintReport | None = None
     executed_morph_steps = 0
     if plan.needs_morph:
-        guide_model = instantiate_hf_model(plan.guide_config).eval()
-        guide_model.load_state_dict(guide_sd, strict=True)
-        del guide_sd
-        target_model = instantiate_hf_model(plan.target_config).eval()
         eff_m_steps = 0 if (is_llm or pure_flow) else int(morph_steps)
         eff_p_steps = 0 if (is_llm or pure_flow) else max(0, int(round(morph_steps * 1.25)))
         executed_morph_steps = eff_m_steps
+        morph_init_dt = (
+            torch.bfloat16
+            if (is_llm and eff_m_steps == 0 and exec_device.type == "cuda")
+            else None
+        )
+        guide_model = instantiate_hf_model(plan.guide_config, dtype=morph_init_dt).eval()
+        if morph_init_dt is not None:
+            guide_model.load_state_dict({k: v.to(morph_init_dt) for k, v in guide_sd.items()}, strict=True)
+        else:
+            guide_model.load_state_dict(guide_sd, strict=True)
+        del guide_sd
+        target_model = instantiate_hf_model(plan.target_config, dtype=morph_init_dt).eval()
         target_model, morph_report = theseus_morph(
             guide_model,
             target_model,
@@ -1356,6 +1548,11 @@ def _vend_hf_autoconfig_model(
             polish_steps=eff_p_steps,
             seed=seed,
             device=exec_device,
+            specialist_tangent_sds=(
+                [sd for _, sd in specialist_grafts]
+                if (is_width_expansion and not pure_flow and specialist_grafts)
+                else None
+            ),
         )
 
         if is_llm and not pure_flow:
@@ -1395,6 +1592,7 @@ def _vend_hf_autoconfig_model(
                     seed=seed + 101,
                     device=exec_device,
                     teacher_lm=None,
+                    specialist_grafts=specialist_grafts if is_width_expansion else None,
                 )
             mode_tag = "ortho_outpaint" if (d_t > d_g and not needs_guide_teacher) else "recursive_pack"
             generator_mode = f"{generator_mode}+theseus_cka+{mode_tag}"
@@ -1407,12 +1605,13 @@ def _vend_hf_autoconfig_model(
         decoded_sd = {
             k: v.detach().cpu().to(out_dt).contiguous()
             for k, v in target_model.state_dict().items()
+            for _ in (0,)
             if torch.is_tensor(v) and v.is_floating_point()
         }
         del target_model
     elif is_llm and (not pure_flow) and (docs_text.strip() or (plan.anchor_num_layers is not None and l_target > int(plan.anchor_num_layers))):
         lm_dt = torch.bfloat16 if exec_device.type == "cuda" else torch.float32
-        target_model = instantiate_hf_model(plan.target_config).to(dtype=lm_dt).eval()
+        target_model = instantiate_hf_model(plan.target_config, dtype=lm_dt).eval()
         target_model.load_state_dict({k: v.to(lm_dt) for k, v in guide_sd.items()}, strict=True)
         outpaint_report = _run_subspace_locked_width_outpaint(
             target_lm=target_model,
@@ -1424,6 +1623,7 @@ def _vend_hf_autoconfig_model(
             docs_files=docs_files,
             seed=seed + 101,
             device=exec_device,
+            specialist_grafts=specialist_grafts if is_pure_depth_expansion else None,
         )
         decoded_sd = {
             k: v.detach().cpu().to(torch.bfloat16).contiguous()
@@ -1453,6 +1653,9 @@ def _vend_hf_autoconfig_model(
 
     extra_artifacts: dict[str, Any] = {}
     extra_artifacts.update(save_hf_companion_artifacts(out_dir, plan.family))
+    if docs_text.strip():
+        (out_dir / "mvm_docs_context.md").write_text(docs_text, encoding="utf-8")
+        extra_artifacts["docs_context_snapshot"] = "mvm_docs_context.md"
 
     # Strict native Hugging Face verification: reload via AutoConfig/AutoModel with trust_remote_code=False
     reload_dtype = torch.bfloat16 if (is_llm and exec_device.type == "cuda") else None
@@ -1540,9 +1743,10 @@ def _vend_hf_autoconfig_model(
         pass
 
     trunk_base_vec = (ckpt_meta.get("trunk_eval_baselines") or {}).get(plan.anchor_blueprint)
+    ckpt_axes = list(ckpt_meta.get("eval_axes") or CAPABILITY_AXES)
     trunk_base_dict = (
-        dict(zip(CAPABILITY_AXES, [float(x) for x in trunk_base_vec]))
-        if isinstance(trunk_base_vec, list) and len(trunk_base_vec) == len(CAPABILITY_AXES)
+        dict(zip(ckpt_axes, [float(x) for x in trunk_base_vec]))
+        if isinstance(trunk_base_vec, list) and len(trunk_base_vec) == len(ckpt_axes)
         else None
     )
 

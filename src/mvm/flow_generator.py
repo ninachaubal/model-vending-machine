@@ -954,6 +954,47 @@ class LapeFlowTransformer(nn.Module):
             and self.latent_eval_head is not None
         )
 
+    @staticmethod
+    def _map_eval_axes_dim(ev: torch.Tensor, target_dim: int) -> torch.Tensor:
+        """Map capability emphasis vectors semantically between 7-axis (`v0.7`) and 9-axis (`v0.8`) layouts."""
+        src_dim = int(ev.shape[-1])
+        if src_dim == target_dim:
+            return ev
+        if src_dim == 7 and target_dim == 9:
+            z = torch.zeros_like(ev[..., :1])
+            return torch.cat(
+                [ev[..., 0:1], ev[..., 1:2], z, ev[..., 2:3], z, ev[..., 3:7]],
+                dim=-1,
+            )
+        if src_dim == 9 and target_dim == 7:
+            mapped = torch.cat(
+                [
+                    ev[..., 0:1] + 0.5 * ev[..., 4:5],
+                    ev[..., 1:2] + ev[..., 2:3],
+                    ev[..., 3:4] + 0.5 * ev[..., 4:5],
+                    ev[..., 5:9],
+                ],
+                dim=-1,
+            )
+            denom = mapped.abs().sum(dim=-1, keepdim=True)
+            orig_sum = ev.abs().sum(dim=-1, keepdim=True)
+            return torch.where(denom > 1e-6, mapped * (orig_sum / denom.clamp(min=1e-6)), mapped)
+        if src_dim > target_dim:
+            return ev[..., :target_dim]
+        return F.pad(ev, (0, target_dim - src_dim))
+
+    def _align_eval_vec(
+        self,
+        raw_ev: torch.Tensor,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Align a 1D or 2D `eval_weights` / `eval_cond` tensor to `self.config.eval_cond_dim` (supporting 7-axis v0.7 & 9-axis v0.8 checkpoints)."""
+        d_ev = max(1, int(self.config.eval_cond_dim))
+        ev = raw_ev.to(device=device, dtype=dtype)
+        return self._map_eval_axes_dim(ev, d_ev)
+
     def _prepare_eval_cond(
         self,
         b: int,
@@ -970,11 +1011,12 @@ class LapeFlowTransformer(nn.Module):
         if force_unconditional or eval_cond is None:
             ev = null_row.expand(b, d_ev)
         else:
+            aligned = self._align_eval_vec(eval_cond, device=device, dtype=dtype)
             ev = (
-                eval_cond.unsqueeze(0).expand(b, -1)
-                if eval_cond.ndim == 1
-                else eval_cond
-            ).to(device=device, dtype=dtype)
+                aligned.unsqueeze(0).expand(b, -1)
+                if aligned.ndim == 1
+                else aligned
+            )
             if eval_valid_mask is not None:
                 vm_bool = (eval_valid_mask.to(device=device).view(b, 1) > 0.5)
                 ev = torch.where(vm_bool, ev, null_row)
@@ -998,6 +1040,21 @@ class LapeFlowTransformer(nn.Module):
                     max_w = max(max_w, 1 + int(sb_e["depth_means"].shape[0]))
         return max_w
 
+    def _anchor_layers_by_bp_id(self) -> dict[int, int]:
+        anc_map: dict[int, int] = {}
+        for meta_bp in self._prior_bank_manifest.values():
+            sb_m = meta_bp.get("sliding_blocks") if isinstance(meta_bp, dict) else None
+            if isinstance(sb_m, dict) and "bp_id" in sb_m and "anchor_num_layers" in sb_m:
+                anc_map[int(sb_m["bp_id"])] = int(sb_m["anchor_num_layers"])
+        for bp_entry in self.prior_bank.values():
+            sb_e = bp_entry.get("sliding_blocks") if isinstance(bp_entry, dict) else None
+            if isinstance(sb_e, dict) and "bp_id" in sb_e:
+                if "anchor_num_layers" in sb_e:
+                    anc_map[int(sb_e["bp_id"])] = int(sb_e["anchor_num_layers"])
+                elif "depth_means" in sb_e and torch.is_tensor(sb_e["depth_means"]):
+                    anc_map[int(sb_e["bp_id"])] = int(sb_e["depth_means"].shape[0])
+        return anc_map
+
     def predict_latent_eval_delta(
         self,
         c_seq_t: torch.Tensor,
@@ -1016,6 +1073,68 @@ class LapeFlowTransformer(nn.Module):
         eff_c = c_seq_t
         eff_wmask = window_valid_mask
         eff_mmask = mode_mask
+
+        # When running inference ODE trajectories (`window_valid_mask` None or all-True) at custom depth
+        # `n_blocks != anchor_num_layers` (e.g. `16L -> 32L`), linearly resample repeater blocks back to
+        # `anchor_num_layers` before zero-padding to `target_w` so `LatentEvalHead` stays 100% in-distribution!
+        n_cur = int(eff_c.shape[1]) - 1
+        if n_cur >= 1 and (eff_wmask is None or bool(eff_wmask.all().item())):
+            anc_by_id = self._anchor_layers_by_bp_id()
+            req_anc = [anc_by_id.get(int(b_i), n_cur) for b_i in bp_ids.detach().cpu().tolist()]
+            if any(la > 0 and la != n_cur for la in req_anc):
+                max_la = max(max(1, la) for la in req_anc)
+                out_w = max(target_w, 1 + max_la)
+                resampled_rows: list[torch.Tensor] = []
+                wmask_rows: list[torch.Tensor] = []
+                mmask_rows: list[torch.Tensor] = []
+                for bi, la in enumerate(req_anc):
+                    eff_la = la if la > 0 else n_cur
+                    glob_tok = eff_c[bi : bi + 1, :1, :]
+                    blks = eff_c[bi : bi + 1, 1:, :]
+                    if eff_la != n_cur:
+                        if eff_la == 1:
+                            blks_anc = blks.mean(dim=1, keepdim=True)
+                        elif eff_la < n_cur:
+                            blks_anc = (
+                                F.interpolate(
+                                    blks.float().transpose(1, 2),
+                                    size=eff_la,
+                                    mode="area",
+                                )
+                                .to(dtype=eff_c.dtype)
+                                .transpose(1, 2)
+                            )
+                        else:
+                            blks_anc = (
+                                F.interpolate(
+                                    blks.float().transpose(1, 2),
+                                    size=eff_la,
+                                    mode="linear",
+                                    align_corners=True,
+                                )
+                                .to(dtype=eff_c.dtype)
+                                .transpose(1, 2)
+                            )
+                    else:
+                        blks_anc = blks
+                    row_seq = torch.cat([glob_tok, blks_anc], dim=1)
+                    pad_bi = max(0, out_w - int(row_seq.shape[1]))
+                    if pad_bi > 0:
+                        row_seq = F.pad(row_seq, (0, 0, 0, pad_bi))
+                    resampled_rows.append(row_seq)
+                    wm_bi = torch.zeros((1, out_w), dtype=torch.bool, device=eff_c.device)
+                    wm_bi[:, : 1 + eff_la] = True
+                    wmask_rows.append(wm_bi)
+                    if eff_mmask is not None:
+                        mm_bi = eff_mmask[bi : bi + 1, :1, :].expand(1, 1 + eff_la, -1)
+                        if pad_bi > 0:
+                            mm_bi = F.pad(mm_bi, (0, 0, 0, pad_bi), value=False)
+                        mmask_rows.append(mm_bi)
+                eff_c = torch.cat(resampled_rows, dim=0)
+                eff_wmask = torch.cat(wmask_rows, dim=0)
+                if eff_mmask is not None:
+                    eff_mmask = torch.cat(mmask_rows, dim=0)
+
         if target_w > eff_c.shape[1]:
             pad_w = target_w - int(eff_c.shape[1])
             eff_c = F.pad(eff_c, (0, 0, 0, pad_w))
@@ -1440,7 +1559,9 @@ class LapeFlowTransformer(nn.Module):
         ):
             return torch.zeros_like(c_cur)
         t_vec = torch.full((c_cur.shape[0],), t_scalar, device=c_cur.device, dtype=torch.float32)
-        ew = eval_weights.to(device=c_cur.device, dtype=torch.float32).view(1, -1)
+        ew = self._align_eval_vec(
+            eval_weights, device=c_cur.device, dtype=torch.float32
+        ).view(1, -1)
         with torch.enable_grad():
             c_var = c_cur.detach().clone().requires_grad_(True)
             pred_delta = self.predict_latent_eval_delta(
@@ -1459,31 +1580,47 @@ class LapeFlowTransformer(nn.Module):
         envelope = float(eval_guidance_scale) * max(0.0, 1.0 - 0.65 * t_scalar)
         return (grad_normed * envelope).to(c_cur.dtype)
 
+    @staticmethod
+    def _infer_depth_family_from_blueprint(blueprint_name: str, layer_prefix: str = "") -> str:
+        bp_low = str(blueprint_name or "").lower()
+        lp_low = str(layer_prefix or "").lower()
+        if "gemma" in bp_low:
+            return "gemma"
+        if "modernbert" in bp_low or "encoder.layer." in lp_low:
+            return "modernbert"
+        if "whisper" in bp_low or "encoder.layers." in lp_low:
+            return "whisper"
+        if "vit" in bp_low or "vit.layers." in lp_low:
+            return "vit"
+        return "llama"
+
     @torch.no_grad()
-    def sample_sliding_coordinates(
+    def _integrate_sliding_block_ode(
         self,
         *,
-        blueprint_name: str,
+        sb_spec: dict[str, Any],
         n_blocks: int,
         prompt_emb: torch.Tensor,
         prompt_tokens: torch.Tensor | None,
         prompt_mask: torch.Tensor | None,
-        steps: int = 32,
-        cfg_scale: float = 2.0,
-        seed: int = 42,
+        steps: int,
+        cfg_scale: float,
+        seed: int,
         eval_weights: torch.Tensor | None = None,
         eval_guidance_scale: float = 0.85,
+        blueprint_name: str = "",
+        repaint_inpaint: bool = True,
     ) -> torch.Tensor:
-        """Integrate SlidingBlockFlowNet ODE in `[1 + n_blocks, R_max]` coordinate space (<25 ms)."""
-        self.ensure_blueprint_loaded(blueprint_name)
-        sb_spec = self.prior_bank[blueprint_name]["sliding_blocks"]
+        """Integrate `SlidingBlockFlowNet` ODE (`[1 + n_blocks, R_max]`), using RePaint masked OT inpainting when `n_blocks > L_anchor`."""
+        from .tangent_manifold import partition_expanded_depth_layers
+
         device = next(self.parameters()).device
         dtype = next(self.parameters()).dtype
         r_max = self.config.sliding_block_rank
         bp_id = int(sb_spec["bp_id"])
         r_nb = int(sb_spec["r_nb"])
         r_blk = int(sb_spec["r_blk"])
-        w_len = 1 + n_blocks
+        l_anchor = int(sb_spec["depth_means"].shape[0]) if "depth_means" in sb_spec else n_blocks
 
         p_emb = (prompt_emb.unsqueeze(0) if prompt_emb.ndim == 1 else prompt_emb).to(
             device=device, dtype=dtype
@@ -1503,68 +1640,151 @@ class LapeFlowTransformer(nn.Module):
             else None
         )
         ev_cond = (
-            (eval_weights.to(device=device, dtype=dtype) * 1.35)
+            (self._align_eval_vec(eval_weights, device=device, dtype=dtype) * 1.35)
             if (self.has_eval_head and eval_weights is not None and float(eval_weights.abs().sum().item()) > 1e-6)
             else None
         )
-
-        gen = torch.Generator(device="cpu").manual_seed(seed)
-        c = torch.randn((1, w_len, r_max), generator=gen, dtype=torch.float32).to(
-            device=device, dtype=dtype
-        )
-        mode_mask = torch.zeros((1, w_len, r_max), dtype=torch.bool, device=device)
-        if r_nb > 0:
-            mode_mask[:, 0, :r_nb] = True
-        if n_blocks > 0 and r_blk > 0:
-            mode_mask[:, 1:, :r_blk] = True
-        win_valid = torch.ones((1, w_len), dtype=torch.bool, device=device)
-        n_blk_vec = torch.tensor([n_blocks], dtype=torch.long, device=device)
-        c = c * mode_mask.to(c.dtype)
         bp_ids = torch.tensor([bp_id], dtype=torch.long, device=device)
-
         dt = 1.0 / max(steps, 1)
 
-        def guided_vs(c_cur: torch.Tensor, t_scalar: float) -> torch.Tensor:
-            t_vec = torch.full((1,), t_scalar, device=device, dtype=torch.float32)
-            v_cond = self.forward_sliding_blocks(
-                c_cur,
-                t_vec,
-                bp_ids,
-                p_emb,
-                prompt_tokens=p_tok,
-                prompt_mask=p_mask,
-                window_valid_mask=win_valid,
-                mode_mask=mode_mask,
-                num_blocks_vec=n_blk_vec,
-                eval_cond=ev_cond,
-                force_unconditional=False,
+        def _run_trajectory(
+            target_blocks: int,
+            traj_seed: int,
+            known_mask: torch.Tensor | None = None,
+            eps_pin: torch.Tensor | None = None,
+            c1_pin: torch.Tensor | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            w_len = 1 + target_blocks
+            gen = torch.Generator(device="cpu").manual_seed(int(traj_seed))
+            c0 = torch.randn((1, w_len, r_max), generator=gen, dtype=torch.float32).to(
+                device=device, dtype=dtype
             )
-            if abs(cfg_scale - 1.0) < 1e-5:
-                v_base = v_cond
-            else:
-                v_uncond = self.forward_sliding_blocks(
-                    c_cur,
+            m_mask = torch.zeros((1, w_len, r_max), dtype=torch.bool, device=device)
+            if r_nb > 0:
+                m_mask[:, 0, :r_nb] = True
+            if target_blocks > 0 and r_blk > 0:
+                m_mask[:, 1:, :r_blk] = True
+            w_valid = torch.ones((1, w_len), dtype=torch.bool, device=device)
+            nb_vec = torch.tensor([target_blocks], dtype=torch.long, device=device)
+            c0 = c0 * m_mask.to(c0.dtype)
+            if known_mask is not None and eps_pin is not None:
+                c0 = torch.where(known_mask, eps_pin.to(c0.dtype), c0)
+            c_cur_state = c0.clone()
+
+            def _guided_vs(c_in: torch.Tensor, t_s: float) -> torch.Tensor:
+                t_vec = torch.full((1,), t_s, device=device, dtype=torch.float32)
+                v_cond = self.forward_sliding_blocks(
+                    c_in,
                     t_vec,
                     bp_ids,
-                    None,
-                    window_valid_mask=win_valid,
-                    mode_mask=mode_mask,
-                    num_blocks_vec=n_blk_vec,
-                    force_unconditional=True,
+                    p_emb,
+                    prompt_tokens=p_tok,
+                    prompt_mask=p_mask,
+                    window_valid_mask=w_valid,
+                    mode_mask=m_mask,
+                    num_blocks_vec=nb_vec,
+                    eval_cond=ev_cond,
+                    force_unconditional=False,
                 )
-                v_base = v_uncond + cfg_scale * (v_cond - v_uncond)
-            return v_base + self._apply_eval_value_guidance(
-                c_cur, t_scalar, bp_ids, win_valid, mode_mask, eval_weights, eval_guidance_scale
+                if abs(cfg_scale - 1.0) < 1e-5:
+                    v_base = v_cond
+                else:
+                    v_uncond = self.forward_sliding_blocks(
+                        c_in,
+                        t_vec,
+                        bp_ids,
+                        None,
+                        window_valid_mask=w_valid,
+                        mode_mask=m_mask,
+                        num_blocks_vec=nb_vec,
+                        force_unconditional=True,
+                    )
+                    v_base = v_uncond + cfg_scale * (v_cond - v_uncond)
+                return v_base + self._apply_eval_value_guidance(
+                    c_in, t_s, bp_ids, w_valid, m_mask, eval_weights, eval_guidance_scale
+                )
+
+            for step_idx in range(max(steps, 1)):
+                t0 = step_idx * dt
+                if known_mask is not None and eps_pin is not None and c1_pin is not None:
+                    pin_t0 = ((1.0 - t0) * eps_pin + t0 * c1_pin).to(c_cur_state.dtype)
+                    c_cur_state = torch.where(known_mask, pin_t0, c_cur_state)
+                v0 = _guided_vs(c_cur_state, t0)
+                t_mid = min(t0 + 0.5 * dt, 1.0)
+                c_mid = c_cur_state + 0.5 * dt * v0
+                if known_mask is not None and eps_pin is not None and c1_pin is not None:
+                    pin_mid = ((1.0 - t_mid) * eps_pin + t_mid * c1_pin).to(c_mid.dtype)
+                    c_mid = torch.where(known_mask, pin_mid, c_mid)
+                v_mid = _guided_vs(c_mid, t_mid)
+                c_cur_state = c_cur_state + dt * v_mid
+
+            if known_mask is not None and c1_pin is not None:
+                c_cur_state = torch.where(known_mask, c1_pin.to(c_cur_state.dtype), c_cur_state)
+            return c0, c_cur_state
+
+        if repaint_inpaint and l_anchor >= 1 and n_blocks > l_anchor:
+            eps_anc, c1_anc = _run_trajectory(l_anchor, seed)
+            bp_fam = self._infer_depth_family_from_blueprint(
+                blueprint_name, str(sb_spec.get("layer_prefix", ""))
             )
+            anc_map, _ = partition_expanded_depth_layers(l_anchor, n_blocks, family=bp_fam)
+            w_exp = 1 + n_blocks
+            known_mask = torch.zeros((1, w_exp, 1), dtype=torch.bool, device=device)
+            eps_pin = torch.zeros((1, w_exp, r_max), dtype=torch.float32, device=device)
+            c1_pin = torch.zeros((1, w_exp, r_max), dtype=torch.float32, device=device)
+            known_mask[:, 0, 0] = True
+            eps_pin[:, 0, :] = eps_anc[:, 0, :].float()
+            c1_pin[:, 0, :] = c1_anc[:, 0, :].float()
+            for lt_slot, lg_src in anc_map.items():
+                if 0 <= lt_slot < n_blocks and 0 <= lg_src < l_anchor:
+                    known_mask[:, 1 + lt_slot, 0] = True
+                    eps_pin[:, 1 + lt_slot, :] = eps_anc[:, 1 + lg_src, :].float()
+                    c1_pin[:, 1 + lt_slot, :] = c1_anc[:, 1 + lg_src, :].float()
+            _, c1_exp = _run_trajectory(
+                n_blocks,
+                int(seed) + 7919,
+                known_mask=known_mask,
+                eps_pin=eps_pin,
+                c1_pin=c1_pin,
+            )
+            return c1_exp[0].float().cpu()
 
-        for step_idx in range(max(steps, 1)):
-            t0 = step_idx * dt
-            v0 = guided_vs(c, t0)
-            c_mid = c + 0.5 * dt * v0
-            v_mid = guided_vs(c_mid, min(t0 + 0.5 * dt, 1.0))
-            c = c + dt * v_mid
+        _, c1_std = _run_trajectory(n_blocks, seed)
+        return c1_std[0].float().cpu()
 
-        return c[0].float().cpu()
+    @torch.no_grad()
+    def sample_sliding_coordinates(
+        self,
+        *,
+        blueprint_name: str,
+        n_blocks: int,
+        prompt_emb: torch.Tensor,
+        prompt_tokens: torch.Tensor | None,
+        prompt_mask: torch.Tensor | None,
+        steps: int = 32,
+        cfg_scale: float = 2.0,
+        seed: int = 42,
+        eval_weights: torch.Tensor | None = None,
+        eval_guidance_scale: float = 0.85,
+        repaint_inpaint: bool = True,
+    ) -> torch.Tensor:
+        """Integrate SlidingBlockFlowNet ODE in `[1 + n_blocks, R_max]` coordinate space (<25 ms)."""
+        self.ensure_blueprint_loaded(blueprint_name)
+        sb_spec = self.prior_bank[blueprint_name]["sliding_blocks"]
+        return self._integrate_sliding_block_ode(
+            sb_spec=sb_spec,
+            n_blocks=n_blocks,
+            prompt_emb=prompt_emb,
+            prompt_tokens=prompt_tokens,
+            prompt_mask=prompt_mask,
+            steps=steps,
+            cfg_scale=cfg_scale,
+            seed=seed,
+            eval_weights=eval_weights,
+            eval_guidance_scale=eval_guidance_scale,
+            blueprint_name=blueprint_name,
+            repaint_inpaint=repaint_inpaint,
+        )
 
     @torch.no_grad()
     def rank_causal_lm_families(
@@ -1588,10 +1808,13 @@ class LapeFlowTransformer(nn.Module):
         }
         meta = ckpt_meta or {}
         trunk_baselines: dict[str, list[float]] = meta.get("trunk_eval_baselines") or {}
-        delta_scales_raw = meta.get("eval_delta_scales") or [10.0] * max(1, self.config.eval_cond_dim or 7)
-        d_ev = len(delta_scales_raw)
-        delta_scales = torch.tensor(delta_scales_raw, dtype=torch.float32)
-        ew = eval_weights.float().cpu()[:d_ev]
+        eff_dim = max(1, int(self.config.eval_cond_dim or 7))
+        delta_scales_raw = list(meta.get("eval_delta_scales") or [10.0] * eff_dim)
+        if len(delta_scales_raw) < eff_dim:
+            delta_scales_raw = delta_scales_raw + [10.0] * (eff_dim - len(delta_scales_raw))
+        d_ev = eff_dim
+        delta_scales = torch.tensor(delta_scales_raw[:d_ev], dtype=torch.float32)
+        ew = self._map_eval_axes_dim(eval_weights.float().cpu(), d_ev)
         if float(ew.abs().sum().item()) <= 1e-6:
             ew = torch.ones(d_ev, dtype=torch.float32) / float(d_ev)
 
@@ -1617,10 +1840,16 @@ class LapeFlowTransformer(nn.Module):
                 seed=seed,
                 eval_weights=ew,
             )
-            base_vec = torch.tensor(
-                trunk_baselines.get(bp_name, [50.0] * d_ev)[:d_ev],
-                dtype=torch.float32,
-            )
+            raw_b = list(trunk_baselines.get(bp_name, [50.0] * d_ev))
+            if len(raw_b) == 7 and d_ev == 9:
+                mapped_b = [raw_b[0], raw_b[1], raw_b[1], raw_b[2], raw_b[0], raw_b[3], raw_b[4], raw_b[5], raw_b[6]]
+            elif len(raw_b) == 9 and d_ev == 7:
+                mapped_b = [raw_b[0], raw_b[1], raw_b[3], raw_b[5], raw_b[6], raw_b[7], raw_b[8]]
+            elif len(raw_b) < d_ev:
+                mapped_b = raw_b + [50.0] * (d_ev - len(raw_b))
+            else:
+                mapped_b = raw_b[:d_ev]
+            base_vec = torch.tensor(mapped_b, dtype=torch.float32)
             if self.has_eval_head:
                 bp_ids = torch.tensor([int(sb_spec["bp_id"])], dtype=torch.long, device=device)
                 t_one = torch.ones((1,), dtype=torch.float32, device=device)
@@ -1695,8 +1924,14 @@ class LapeFlowTransformer(nn.Module):
         raw_dm_sc = sb_spec.get("depth_means_scale")
         l_anchor = int(raw_dm.shape[0])
 
-        tau = l_idx / float(max(n_blocks - 1, 1))
-        alpha = tau * float(max(l_anchor - 1, 0))
+        from .tangent_manifold import interpolate_expanded_depth_coordinate
+
+        bp_fam = self._infer_depth_family_from_blueprint(
+            blueprint_name, str(sb_spec.get("layer_prefix", ""))
+        )
+        alpha = interpolate_expanded_depth_coordinate(
+            l_idx, l_anchor, n_blocks, family=bp_fam
+        )
         i0 = min(l_anchor - 1, max(0, int(math.floor(alpha))))
         i1 = min(l_anchor - 1, i0 + 1)
         w = alpha - float(i0)
@@ -1751,88 +1986,32 @@ class LapeFlowTransformer(nn.Module):
         seed: int,
         eval_weights: torch.Tensor | None = None,
         eval_guidance_scale: float = 0.85,
+        blueprint_name: str = "",
+        repaint_inpaint: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Synthesize arbitrary-depth `small`-tier body latents via SlidingBlockFlowNet."""
-        device = next(self.parameters()).device
-        dtype = next(self.parameters()).dtype
-        r_max = self.config.sliding_block_rank
-        bp_id = int(sb_spec["bp_id"])
+        """Synthesize arbitrary-depth `small`-tier body latents via SlidingBlockFlowNet (with RePaint masked inpainting when `L > L_anchor`)."""
+        from .tangent_manifold import (
+            interpolate_expanded_depth_coordinate,
+            partition_expanded_depth_layers,
+        )
+
         r_nb = int(sb_spec["r_nb"])
         r_blk = int(sb_spec["r_blk"])
         n_blocks = len(block_masks)
-        w_len = 1 + n_blocks
-
-        p_emb = (prompt_emb.unsqueeze(0) if prompt_emb.ndim == 1 else prompt_emb).to(device=device, dtype=dtype)
-        p_tok = (
-            (prompt_tokens.unsqueeze(0) if prompt_tokens.ndim == 2 else prompt_tokens).to(device=device, dtype=dtype)
-            if prompt_tokens is not None
-            else None
+        c_cpu = self._integrate_sliding_block_ode(
+            sb_spec=sb_spec,
+            n_blocks=n_blocks,
+            prompt_emb=prompt_emb,
+            prompt_tokens=prompt_tokens,
+            prompt_mask=prompt_mask,
+            steps=steps,
+            cfg_scale=cfg_scale,
+            seed=seed,
+            eval_weights=eval_weights,
+            eval_guidance_scale=eval_guidance_scale,
+            blueprint_name=blueprint_name,
+            repaint_inpaint=repaint_inpaint,
         )
-        p_mask = (
-            (prompt_mask.unsqueeze(0) if prompt_mask.ndim == 1 else prompt_mask).to(device=device)
-            if prompt_mask is not None
-            else None
-        )
-        ev_cond = (
-            (eval_weights.to(device=device, dtype=dtype) * 1.35)
-            if (self.has_eval_head and eval_weights is not None and float(eval_weights.abs().sum().item()) > 1e-6)
-            else None
-        )
-
-        gen = torch.Generator(device="cpu").manual_seed(seed)
-        c = torch.randn((1, w_len, r_max), generator=gen, dtype=torch.float32).to(device=device, dtype=dtype)
-        mode_mask = torch.zeros((1, w_len, r_max), dtype=torch.bool, device=device)
-        mode_mask[:, 0, :r_nb] = True
-        if n_blocks > 0:
-            mode_mask[:, 1:, :r_blk] = True
-        win_valid = torch.ones((1, w_len), dtype=torch.bool, device=device)
-        n_blk_vec = torch.tensor([n_blocks], dtype=torch.long, device=device)
-        c = c * mode_mask.to(c.dtype)
-        bp_ids = torch.tensor([bp_id], dtype=torch.long, device=device)
-
-        dt = 1.0 / max(steps, 1)
-
-        def guided_vs(c_cur: torch.Tensor, t_scalar: float) -> torch.Tensor:
-            t_vec = torch.full((1,), t_scalar, device=device, dtype=torch.float32)
-            v_cond = self.forward_sliding_blocks(
-                c_cur,
-                t_vec,
-                bp_ids,
-                p_emb,
-                prompt_tokens=p_tok,
-                prompt_mask=p_mask,
-                window_valid_mask=win_valid,
-                mode_mask=mode_mask,
-                num_blocks_vec=n_blk_vec,
-                eval_cond=ev_cond,
-                force_unconditional=False,
-            )
-            if abs(cfg_scale - 1.0) < 1e-5:
-                v_base = v_cond
-            else:
-                v_uncond = self.forward_sliding_blocks(
-                    c_cur,
-                    t_vec,
-                    bp_ids,
-                    None,
-                    window_valid_mask=win_valid,
-                    mode_mask=mode_mask,
-                    num_blocks_vec=n_blk_vec,
-                    force_unconditional=True,
-                )
-                v_base = v_uncond + cfg_scale * (v_cond - v_uncond)
-            return v_base + self._apply_eval_value_guidance(
-                c_cur, t_scalar, bp_ids, win_valid, mode_mask, eval_weights, eval_guidance_scale
-            )
-
-        for step_idx in range(max(steps, 1)):
-            t0 = step_idx * dt
-            v0 = guided_vs(c, t0)
-            c_mid = c + 0.5 * dt * v0
-            v_mid = guided_vs(c_mid, min(t0 + 0.5 * dt, 1.0))
-            c = c + dt * v_mid
-
-        c_cpu = c[0].float().cpu()
         out = torch.zeros((total_tokens, self.config.latent_dim), dtype=torch.float32)
         filled_mask = torch.zeros(total_tokens, dtype=torch.bool)
 
@@ -1854,10 +2033,16 @@ class LapeFlowTransformer(nn.Module):
             out[nonblock_mask] = nb_mean
         filled_mask |= nonblock_mask
 
-        # 2. Reconstruct each repeater block l in 0 .. n_blocks - 1 with norm-preserving depth interpolation
+        # 2. Reconstruct each repeater block l in 0 .. n_blocks - 1 with anchor-exact + norm-preserving depth interpolation
         raw_dm = sb_spec["depth_means"]
         raw_dm_sc = sb_spec.get("depth_means_scale")
         l_anchor = int(raw_dm.shape[0])
+        bp_fam = self._infer_depth_family_from_blueprint(
+            blueprint_name, str(sb_spec.get("layer_prefix", ""))
+        )
+        exp_anc_map: dict[int, int] | None = None
+        if l_anchor >= 2 and n_blocks > l_anchor:
+            exp_anc_map, _ = partition_expanded_depth_layers(l_anchor, n_blocks, family=bp_fam)
         has_blk_basis = (
             r_blk > 0
             and "blk_basis_vh" in sb_spec
@@ -1872,8 +2057,13 @@ class LapeFlowTransformer(nn.Module):
         )
 
         for l_idx, b_mask in enumerate(block_masks):
-            tau = l_idx / float(max(n_blocks - 1, 1))
-            alpha = tau * float(max(l_anchor - 1, 0))
+            alpha = interpolate_expanded_depth_coordinate(
+                l_idx,
+                l_anchor,
+                n_blocks,
+                family=bp_fam,
+                anchor_slot_to_src=exp_anc_map,
+            )
             i0 = min(l_anchor - 1, max(0, int(math.floor(alpha))))
             i1 = min(l_anchor - 1, i0 + 1)
             w = alpha - float(i0)
@@ -1953,6 +2143,7 @@ class LapeFlowTransformer(nn.Module):
                     seed=seed,
                     eval_weights=eval_weights,
                     eval_guidance_scale=eval_guidance_scale,
+                    blueprint_name=blueprint_name,
                 )
                 head_mask = h_mask
 

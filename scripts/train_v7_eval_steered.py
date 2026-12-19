@@ -359,8 +359,9 @@ def main() -> int:
     ap.add_argument(
         "--out-checkpoint",
         type=Path,
-        default=ROOT / "checkpoints" / "mvm-theta3b-v0.7",
+        default=ROOT / "checkpoints" / "mvm-theta3b-v0.8",
     )
+    ap.add_argument("--ckpt-version", type=str, default="0.8.0")
     ap.add_argument("--mirror-default", action="store_true", default=True)
     args = ap.parse_args()
 
@@ -733,7 +734,7 @@ def main() -> int:
     final_flow_loss = round(sum(loss_hist[-80:]) / len(loss_hist[-80:]), 5)
 
     ckpt_meta: dict[str, Any] = {
-        "version": "0.7.0",
+        "version": str(args.ckpt_version),
         "prompt_encoder": PromptEncoder.DEFAULT_MODEL_ID,
         "prompt_max_input_tokens": PromptEncoder.MAX_INPUT_TOKENS,
         "prompt_span_tokens": cfg.max_prompt_tokens,

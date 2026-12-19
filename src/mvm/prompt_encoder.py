@@ -144,6 +144,26 @@ class PromptEncoder:
         self._model = model
         _ENCODER_CACHE[cache_key] = (tok, model)
 
+    def _ensure_on_device(self) -> None:
+        if self.use_hash_fallback or self._model is None or self.device.type != "cuda":
+            return
+        param = next(self._model.parameters(), None)
+        if param is not None and (
+            param.device.type != self.device.type
+            or (self.device.index is not None and param.device.index != self.device.index)
+        ):
+            dtype = torch.bfloat16 if self.is_embeddinggemma else None
+            self._model.to(device=self.device, dtype=dtype)
+
+    def offload_to_cpu(self) -> None:
+        """Park `EmbeddingGemma-2` in host RAM once prompt conditioning tensors are materialized."""
+        if self.use_hash_fallback or self._model is None or self.device.type != "cuda":
+            return
+        param = next(self._model.parameters(), None)
+        if param is not None and param.device.type == "cuda":
+            self._model.to(device="cpu")
+            torch.cuda.empty_cache()
+
     @torch.inference_mode()
     def encode(
         self,
@@ -199,6 +219,7 @@ class PromptEncoder:
             )
 
         self._ensure_loaded()
+        self._ensure_on_device()
         assert self._tokenizer is not None and self._model is not None
 
         if not self.is_embeddinggemma:

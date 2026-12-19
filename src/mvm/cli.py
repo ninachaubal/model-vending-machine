@@ -15,8 +15,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mvm",
         description=(
-            "Model Vending Machine (mvm v0.7.1): eval-steered & subspace-outpainted spec-to-weights "
-            "compiler for 1B-class Hugging Face AutoModels and universal PEFT AutoLoRAs."
+            "Model Vending Machine (mvm v0.8): eval-steered & subspace-outpainted spec-to-weights "
+            "compiler for 1B-4B+ Hugging Face AutoModels and universal PEFT AutoLoRAs."
         ),
     )
     prompt_group = parser.add_mutually_exclusive_group(required=False)
@@ -43,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--list-menu",
         action="store_true",
-        help="Print the mvm v0.7 model & AutoLoRA menu (86M -> 2.2B+ standalone AutoModels + Universal AutoLoRA) and exit.",
+        help="Print the mvm v0.8 model & AutoLoRA menu (86M -> 4B+ standalone AutoModels + Universal AutoLoRA) and exit.",
     )
     parser.add_argument(
         "--slot",
@@ -118,7 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--size",
         type=str,
         default="auto",
-        choices=["auto", "micro", "mini", "small", "base", "compact"],
+        choices=["auto", "micro", "mini", "small", "base", "compact", "large"],
         help="Optional scale preset (retained for CLI compatibility; default 'auto').",
     )
     parser.add_argument(
@@ -126,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-blueprint",
         dest="hf_auto",
         action="store_true",
-        help="Dispense a standard Hugging Face AutoConfig/AutoModel directory (default for all standalone slots in v0.7).",
+        help="Dispense a standard Hugging Face AutoConfig/AutoModel directory (default for all standalone slots in v0.8).",
     )
     parser.add_argument(
         "--morph-from",

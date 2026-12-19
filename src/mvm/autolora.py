@@ -1229,6 +1229,17 @@ def distill_spec_tangent_deltas(
     linear_targets, _ = discover_autolora_targets(base_lm, attention_only=False)
     eff_rank = max(1, int(rank))
     scaling = 2.0
+    is_unit_post_norm = any("gemma" in type(m).__name__.lower() for m in base_lm.modules())
+    w_rms_vals = sorted(
+        float(lin.weight.detach().float().pow(2).mean().sqrt().item())
+        for _, lin in linear_targets
+        if hasattr(lin, "weight") and isinstance(lin.weight, torch.Tensor) and lin.weight.numel() > 0
+    )
+    med_w_rms = w_rms_vals[len(w_rms_vals) // 2] if w_rms_vals else 0.016
+    w_rms_scale = max(0.28, min(1.0, med_w_rms / 0.016))
+    eff_lr = float(lr) * (w_rms_scale * 0.65 if is_unit_post_norm else w_rms_scale)
+    eff_max_l2 = float(max_total_l2) * (w_rms_scale * 0.42 if is_unit_post_norm else w_rms_scale)
+    eff_min_l2 = 1.35 * (w_rms_scale * 0.42 if is_unit_post_norm else w_rms_scale)
 
     spec_clean = spec_text.strip()
     max_t_ctx = min(
@@ -1290,10 +1301,14 @@ def distill_spec_tangent_deltas(
                 continue
             if eos_id is not None and int(a_ids[-1].item()) != int(eos_id):
                 a_ids = torch.cat([a_ids, torch.tensor([int(eos_id)], dtype=a_ids.dtype)])
-            t_plain = f"### Specification\n{spec_clean}\n\n### User\n{q_cal}\n\n### Assistant\n"
-            s_plain = f"### User\n{q_cal}\n\n### Assistant\n"
-            _add_pair(t_plain, s_plain, a_ids, ce_weight=0.30)
-            if bool(getattr(tokenizer, "chat_template", None)):
+            has_chat_tpl = bool(getattr(tokenizer, "chat_template", None))
+            if not (is_unit_post_norm and has_chat_tpl):
+                t_plain = f"### Specification\n{spec_clean}\n\n### User\n{q_cal}\n\n### Assistant\n"
+                s_plain = f"### User\n{q_cal}\n\n### Assistant\n"
+                _add_pair(t_plain, s_plain, a_ids, ce_weight=0.30)
+            else:
+                s_plain = ""
+            if has_chat_tpl:
                 t_chat = _format_chat_or_plain(tokenizer, q_cal, system_spec=spec_clean)
                 s_chat = _format_chat_or_plain(tokenizer, q_cal, system_spec=None)
                 if s_chat != s_plain:
@@ -1301,7 +1316,8 @@ def distill_spec_tangent_deltas(
 
         queries = build_synthetic_spec_queries(spec_clean, num_queries=num_probes, seed=seed)
         for idx_q, q_str in enumerate(queries):
-            use_plain = (idx_q % 2 == 0) or not bool(getattr(tokenizer, "chat_template", None))
+            has_chat_tpl = bool(getattr(tokenizer, "chat_template", None))
+            use_plain = (not is_unit_post_norm and (idx_q % 2 == 0)) or not has_chat_tpl
             if use_plain:
                 t_prefix_str = (
                     f"### Specification\n{spec_clean}\n\n### User\n{q_str}\n\n### Assistant\n"
@@ -1326,6 +1342,48 @@ def distill_spec_tangent_deltas(
             if resp_1d.numel() >= 2:
                 _add_pair(t_prefix_str, s_prefix_str, resp_1d, ce_weight=0.10)
 
+        anchor_items: list[dict[str, Any]] = []
+        is_tiny_vocab = int(getattr(base_lm.config, "vocab_size", 32000)) < 2000
+        if is_unit_post_norm and not is_tiny_vocab:
+            raw_anch_prefs = [
+                _format_chat_or_plain(
+                    tokenizer,
+                    "Solve step by step: A rack has 14 shelves with 12 drives each. After removing 29 drives, how many remain? End with #### <number>.",
+                    system_spec=None,
+                ),
+                _format_chat_or_plain(
+                    tokenizer,
+                    "Write a Python function `binary_search(xs, target)` returning the index of `target` in sorted list `xs` or -1.",
+                    system_spec=None,
+                ),
+                "Question: A train travels 150 km in 2.5 hours. At the same speed, how far does it travel in 4 hours?\nAnswer:",
+                "```python\ndef clamp_bounds(xs: list[int], lo: int, hi: int) -> list[int]:\n    \"\"\"Clamp each integer in xs to [lo, hi].\"\"\"\n",
+            ]
+            for ap_str in raw_anch_prefs:
+                ap_ids = tokenizer(ap_str, truncation=True, max_length=512, return_tensors="pt")["input_ids"].to(dev)
+                ag_ids = base_lm.generate(
+                    input_ids=ap_ids,
+                    attention_mask=torch.ones_like(ap_ids),
+                    max_new_tokens=48,
+                    do_sample=False,
+                    pad_token_id=pad_id,
+                )
+                ar_1d = ag_ids[0, ap_ids.shape[1] :]
+                if ar_1d.numel() >= 2:
+                    a_full = torch.cat([ap_ids, ar_1d.unsqueeze(0)], dim=1)
+                    a_sl = _forward_response_logits(base_lm, a_full, int(ap_ids.shape[1]), int(ar_1d.numel()), use_amp=use_amp)
+                    ak_eff = min(top_k_distill, int(a_sl.shape[-1]))
+                    at_vals, at_idx = torch.topk(a_sl, k=ak_eff, dim=-1)
+                    anchor_items.append(
+                        {
+                            "s_full": a_full,
+                            "l_sp": int(ap_ids.shape[1]),
+                            "r_len": int(ar_1d.numel()),
+                            "top_idx": at_idx.detach(),
+                            "top_probs": F.softmax(at_vals, dim=-1).detach(),
+                        }
+                    )
+
     gen_init = torch.Generator(device="cpu").manual_seed(seed + 19)
     lora_params: list[nn.Parameter] = []
     peft_pairs: list[tuple[str, nn.Parameter, nn.Parameter]] = []
@@ -1348,9 +1406,9 @@ def distill_spec_tangent_deltas(
     try:
         if compile_steps > 0 and distill_items:
             with torch.enable_grad():
-                opt = torch.optim.AdamW(lora_params, lr=lr, weight_decay=2e-4)
+                opt = torch.optim.AdamW(lora_params, lr=eff_lr, weight_decay=2e-4)
                 sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-                    opt, T_max=compile_steps, eta_min=lr * 0.15
+                    opt, T_max=compile_steps, eta_min=eff_lr * 0.15
                 )
                 batch_sz = min(4, len(distill_items))
                 for step_idx in range(compile_steps):
@@ -1372,6 +1430,15 @@ def distill_spec_tangent_deltas(
                         w_ce = item["ce_weight"]
                         sub_loss = ((1.0 - w_ce) * kl_loss + w_ce * ce_loss) / float(batch_sz)
                         sub_loss.backward()
+                    if anchor_items:
+                        a_it = anchor_items[step_idx % len(anchor_items)]
+                        a_sl_s = _forward_response_logits(
+                            base_lm, a_it["s_full"], a_it["l_sp"], a_it["r_len"], use_amp=use_amp
+                        )
+                        a_lp = F.log_softmax(a_sl_s, dim=-1).gather(-1, a_it["top_idx"])
+                        atp = a_it["top_probs"]
+                        a_kl = (atp * (atp.clamp(min=1e-8).log() - a_lp)).sum(dim=-1).mean()
+                        a_kl.backward()
                     torch.nn.utils.clip_grad_norm_(lora_params, 1.0)
                     opt.step()
                     sched.step()
@@ -1388,10 +1455,10 @@ def distill_spec_tangent_deltas(
             deltas[f"{mod_path}.weight"] = dw.cpu().contiguous()
 
     tot_l2 = math.sqrt(max(sq_total, 0.0))
-    if tot_l2 > max_total_l2 and tot_l2 > 1e-8:
-        clamp_scale = max_total_l2 / tot_l2
+    if tot_l2 > eff_max_l2 and tot_l2 > 1e-8:
+        clamp_scale = eff_max_l2 / tot_l2
         deltas = {k: (v * clamp_scale).contiguous() for k, v in deltas.items()}
-    elif tot_l2 < 1.35 and tot_l2 > 1e-6:
-        lift_scale = 1.35 / tot_l2
+    elif tot_l2 < eff_min_l2 and tot_l2 > 1e-6:
+        lift_scale = eff_min_l2 / tot_l2
         deltas = {k: (v * lift_scale).contiguous() for k, v in deltas.items()}
     return deltas

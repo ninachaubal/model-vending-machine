@@ -16,7 +16,7 @@ mvm --list-menu
 ```
 
 - **If `mvm` is not installed:** activate the repository virtualenv and run `pip install -e .` (on ROCm machines, ensure the ROCm `torch` wheel is already installed in the venv first so `pip` does not replace it with a CUDA build).
-- **Hardware & first run:** GPU synthesis requires Python 3.11+ and ~10 GB VRAM (`--device cpu` works with ~16 GB RAM, much slower). The first run downloads ~8 GB of cached models (`ninachaubal/mvm-theta3b`, `weightspacelabs/theta-3B`, `google/embeddinggemma-2`, and the selected base trunk) to `~/.cache/huggingface`.
+- **Hardware & first run:** GPU synthesis requires Python 3.11+ and ~8.5 GB VRAM (`--device cpu` works with ~16 GB RAM, much slower). The first run downloads ~8 GB of cached models (`ninachaubal/mvm-theta3b`, `weightspacelabs/theta-3B`, `google/embeddinggemma-2`, and the selected base trunk) to `~/.cache/huggingface`.
 - **Typical GPU runtimes:** classifiers or `--pure-flow` 1B LLMs take ~30–60s; standard 1B LLMs take ~1.5–2.5 min; widened LLMs with `--docs` and `--eval` take ~3.5–5.5 min; standalone `--eval-dir` takes ~30–50s.
 
 ## 2. Model Families and Baseline Sizes
@@ -71,8 +71,8 @@ Always check a family's starting depth and width before passing `--layers` or `-
    - **Gate threshold scale:** write thresholds on a 0–100 percentage scale above 1 (e.g. `45.0` or `"45%"`). Bare numbers in `(0, 1]` — including `1` — are parsed as fractions (`0.45` -> `45%`, `1` -> `100%`; use `"1%"` if you literally want 1%).
    - **Important rubric defaults:**
      - `probe_pass_rate_min` defaults to `100.0` (one failed probe fails `passed_val` unless you lower `"probe_pass_rate_min"`).
-     - `max_regression_pct` defaults to `4.0` (any base capability dropping more than 4.0 points below the stock trunk on `val` fails with `regression:<axis>`).
-   - **Recognized `gates` keys:** `mc_reasoning`, `arc_easy`, `arc_challenge`, `piqa`, `hellaswag`, `coding` (`mbpp`), `math` (`gsm8k`, `gsm8k_strict`), `tool_active`, `tool_abstain`, `tool_json`, `tool_strict`, `ifeval`, `ifeval_prompt`, `conciseness`, `accuracy` (classifiers).
+     - `max_regression_pct` defaults to `4.0` (any base capability dropping more than 4.0 points below the stock trunk on `val` emits a regression diagnostic in `eval.trunk_regression_deltas` and `eval.recommendations`; add explicit `gates` on axes you want enforced as hard pass/fail checks).
+   - **Recognized `gates` keys:** `mc_reasoning`, `arc_easy`, `arc_challenge`, `piqa`, `hellaswag`, `coding` (`mbpp`), `humaneval` (`human_eval`), `math` (`gsm8k`, `gsm8k_strict`), `bbh`, `docs_recall` (`docs_exact`), `tool_active`, `tool_abstain`, `tool_json`, `tool_strict`, `ifeval`, `ifeval_prompt`, `conciseness`, `accuracy` (classifiers).
    - **Recognized `probes` keys (unknown keys raise `ValueError`):** `"prompt"` (required), optional `"id"` and `"system"`, plus at least one check: `"must_contain"` (alias `"expect_contains"`), `"must_not_contain"` (alias `"expect_not_contains"`), `"regex"` (alias `"expect_regex"`), `"valid_json"`, `"required_json_keys"`, `"expect_tool_call"` (`{"name": ..., "arguments": {...}}`), `"expect_abstain"`, `"python_assert"`.
 
 ````markdown
@@ -114,14 +114,14 @@ Budget **at most 3–4 GPU synthesis runs** (~1.5–5 minutes each). Tune strict
      --json
    ```
 2. **Read the `val` result (`stdout` JSON under `eval`, and `<out_dir>/eval_report.json`):**
-   - `eval.passed_val`: `true` only when every gate, `probe_pass_rate_min`, and `max_regression_pct` check passes on `val`.
-   - `eval.failed_gates`: exact gate, probe rate, or `regression:<axis>` items that failed.
-   - `eval.val_metrics`, `eval.trunk_regression_deltas`, and `eval.recommendations`: diagnostic breakdown.
+   - `eval.passed_val`: `true` only when every `gates` threshold and `probe_pass_rate_min` check passes on `val`.
+   - `eval.failed_gates`: exact gate or `custom_probes` items that missed their target threshold.
+   - `eval.val_metrics`, `eval.trunk_regression_deltas`, and `eval.recommendations`: diagnostic breakdown (including warnings whenever any axis drops below `-max_regression_pct`).
    - If `eval.passed_val` is `true`, stop iterating and jump to Step 4.
 3. **Diagnose and adjust (up to 3–4 runs total):**
    - **Format, JSON, or abstention probe failed:** tighten the wording in `spec.md`, verify `---` closes the last `### Assistant` block, or add one short format example matching the target structure.
    - **`--docs` fact probe missed one of several fields:** inspect `outpaint.autonomous_doc_entries` and `outpaint.self_audit_trace_pct`; merge split fields for that concept into a single bullet/section in `--docs`, or widen `--hidden-size` one step above the selected family's native width (see table in Section 2).
-   - **`regression:<axis>` failed (`trunk_regression_deltas` below `-max_regression_pct`):** widen `--hidden-size` above native width so new behavior writes into extra channels instead of overwriting trunk weights, or use `--lora --lora-rank 4`.
+   - **Base capability regression (`trunk_regression_deltas` below `-max_regression_pct`):** widen `--hidden-size` above native width so new behavior writes into extra channels instead of overwriting trunk weights, or use `--lora --lora-rank 4`.
    - **Benchmark gate missed by ~2–5 points:** emphasize the missing axis in `--optimize-for` and add `--candidates 3` (samples 3 seeds/guidance scales and picks the `val` winner), or add +4 layers above `topology.layers`.
    - **Still failing after 3–4 runs:** stop burning GPU, report the best `val_metrics` and remaining `failed_gates` to the user, and ask whether to relax thresholds or move to `--lora --base-model` on a larger trunk.
 4. **Run the one-time final `test` audit (~30–50s, no re-synthesis):**

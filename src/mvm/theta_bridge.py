@@ -154,6 +154,25 @@ class ThetaBridge:
             raise RuntimeError("Theta checkpoint is missing preprocessing/lape.safetensors store.")
         self.lape_fallback = OfflineLAPEFallback(self.pipeline.lape_resolver.store)
 
+    def _ensure_on_device(self) -> None:
+        if self.device.type != "cuda":
+            return
+        param = next(self.pipeline.model.parameters(), None)
+        if param is not None and (
+            param.device.type != self.device.type
+            or (self.device.index is not None and param.device.index != self.device.index)
+        ):
+            self.pipeline.model.to(device=self.device, dtype=torch.bfloat16)
+
+    def offload_to_cpu(self) -> None:
+        """Park `Theta-3B` (~6.5 GiB bf16) in host RAM during LLM adaptation / smoke passes."""
+        if self.device.type != "cuda":
+            return
+        param = next(self.pipeline.model.parameters(), None)
+        if param is not None and param.device.type == "cuda":
+            self.pipeline.model.to(device="cpu")
+            torch.cuda.empty_cache()
+
     def prepare_single_window(
         self,
         model_or_state_dict: nn.Module | dict[str, torch.Tensor],
@@ -276,6 +295,7 @@ class ThetaBridge:
         *,
         force_native_windows: bool = False,
     ) -> tuple[torch.Tensor, PreparedSingleWindow]:
+        self._ensure_on_device()
         prep = self.prepare_single_window(
             model_or_state_dict, pad_to_window=pad_to_window, window_size=window_size
         )
@@ -298,7 +318,7 @@ class ThetaBridge:
                         [prep.tokens[s:e] for s, e in full_spans],
                         [prep.pos[s:e] for s, e in full_spans],
                         signals=[{k: v[s:e] for k, v in prep.signals.items()} for s, e in full_spans],
-                        batch_size=32,
+                        batch_size=8,
                     )
                     for (s, _), z_i in zip(full_spans, zs_full, strict=True):
                         z_chunks[s] = z_i.float().cpu()
@@ -342,6 +362,7 @@ class ThetaBridge:
         *,
         force_native_windows: bool = False,
     ) -> dict[str, torch.Tensor]:
+        self._ensure_on_device()
         signals = dict(prep.signals)
         if description is not None:
             from theta.prompt import prepare_description
@@ -368,7 +389,7 @@ class ThetaBridge:
                         torch.stack([latents[s:e] for s, e in full_spans], dim=0),
                         torch.stack([prep.pos[s:e] for s, e in full_spans], dim=0),
                         signals={k: torch.stack([v[s:e] for s, e in full_spans], dim=0) for k, v in signals.items()},
-                        batch_size=32,
+                        batch_size=8,
                     ).float().cpu()
                     for idx_f, (s, _) in enumerate(full_spans):
                         dec_chunks[s] = decs_full[idx_f]

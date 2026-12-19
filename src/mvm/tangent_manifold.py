@@ -262,6 +262,106 @@ _NATIVE_HEAD_KEYS = frozenset(
 )
 
 
+@torch.no_grad()
+def pack_multi_draw_tangent_sds(
+    draws: list[dict[str, torch.Tensor]],
+    *,
+    max_rank: int | None = None,
+    energy_gain: float = 1.12,
+) -> dict[str, torch.Tensor]:
+    """Pack `M >= 1` unscaled low-rank tangent draws (`rank r` each) into an orthogonalized `rank <= M*r` tangent dict.
+
+    Computes the exact reduced-QR SVD of `sum_m B_m^T A_m` in `O((M*r)^2 * (d_out + d_in))` without materializing
+    dense `[d_out, d_in]` matrices, capping shared dominant singular modes so common directions do not double-inflate
+    while retaining novel higher-rank orthogonal modes (`rank 24..36`).
+    """
+    if not draws:
+        return {}
+    if len(draws) == 1:
+        return {k: v.detach().float().cpu().clone() for k, v in draws[0].items()}
+
+    out: dict[str, torch.Tensor] = {}
+    ref = draws[0]
+    for k in ref:
+        if k.endswith(".lora_A.weight"):
+            continue
+        if k.endswith(".lora_B.weight"):
+            ka = k[: -len(".lora_B.weight")] + ".lora_A.weight"
+            pairs = [
+                (d[k].detach().float().cpu(), d[ka].detach().float().cpu())
+                for d in draws
+                if (k in d and ka in d)
+            ]
+            if not pairs:
+                continue
+            if len(pairs) == 1:
+                out[k] = pairs[0][0].contiguous()
+                out[ka] = pairs[0][1].contiguous()
+                continue
+
+            d_out = int(pairs[0][0].shape[1])
+            d_in = int(pairs[0][1].shape[1])
+            b_cat = torch.cat([bp for bp, _ in pairs], dim=0)  # [R_tot, d_out]
+            a_cat = torch.cat([ap for _, ap in pairs], dim=0)  # [R_tot, d_in]
+            r_tot = int(b_cat.shape[0])
+            eff_r = min(
+                r_tot,
+                d_out,
+                d_in,
+                int(max_rank) if max_rank is not None else r_tot,
+            )
+
+            energies: list[float] = []
+            top_svs: list[float] = []
+            for bp, ap in pairs:
+                e_val = float(((bp @ bp.T) * (ap @ ap.T)).sum().clamp(min=0.0).item())
+                energies.append(e_val)
+                if e_val > 1e-14:
+                    _, rb_i = torch.linalg.qr(bp.T, mode="reduced")
+                    _, ra_i = torch.linalg.qr(ap.T, mode="reduced")
+                    sv_i = torch.linalg.svdvals(rb_i @ ra_i.T)
+                    top_svs.append(float(sv_i[0].item()) if sv_i.numel() > 0 else 0.0)
+            mean_e = sum(energies) / float(len(energies))
+            if mean_e <= 1e-14 or eff_r <= 0:
+                out[k] = torch.zeros((max(1, eff_r), d_out), dtype=torch.float32)
+                out[ka] = torch.zeros((max(1, eff_r), d_in), dtype=torch.float32)
+                continue
+
+            qb, rb = torch.linalg.qr(b_cat.T, mode="reduced")  # qb: [d_out, r_qb], rb: [r_qb, R_tot]
+            qa, ra = torch.linalg.qr(a_cat.T, mode="reduced")  # qa: [d_in, r_qa], ra: [r_qa, R_tot]
+            u_s, s_s, vh_s = torch.linalg.svd(rb @ ra.T, full_matrices=False)
+            eff_r = min(eff_r, int(s_s.shape[0]))
+            u_r = u_s[:, :eff_r]
+            s_r = s_s[:eff_r].clamp(min=0.0)
+            vh_r = vh_s[:eff_r, :]
+
+            max_single_sv = max(top_svs) if top_svs else float(s_r[0].item())
+            sv_cap = max(max_single_sv * 1.18, 1e-8)
+            s_tempered = s_r.clamp(max=sv_cap)
+            cur_norm = float(s_tempered.pow(2).sum().sqrt().item())
+            target_norm = math.sqrt(mean_e) * float(energy_gain)
+            if cur_norm > 1e-8:
+                s_tempered = (s_tempered * (target_norm / cur_norm)).clamp(max=max_single_sv * 1.35)
+
+            u_full = qb @ u_r      # [d_out, eff_r]
+            v_full = vh_r @ qa.T   # [eff_r, d_in]
+            max_idx = u_full.abs().argmax(dim=0)
+            signs = torch.sign(u_full[max_idx, torch.arange(eff_r)])
+            signs = torch.where(signs == 0, torch.ones_like(signs), signs)
+            u_full = u_full * signs.unsqueeze(0)
+            v_full = v_full * signs.unsqueeze(1)
+
+            sqrt_s = s_tempered.sqrt()
+            out[k] = (u_full * sqrt_s.unsqueeze(0)).T.contiguous()
+            out[ka] = (sqrt_s.unsqueeze(1) * v_full).contiguous()
+        else:
+            tensors = [d[k].detach().float().cpu() for d in draws if k in d]
+            if tensors:
+                out[k] = (sum(tensors) / float(len(tensors))).contiguous()
+
+    return out
+
+
 def compute_family_tangent_scales(
     raw_tangent_sds: list[dict[str, torch.Tensor]],
     *,
@@ -334,6 +434,12 @@ def unscale_tangent_sd_from_theta(
             if b_seg.isdigit():
                 max_tgt_blk = max(max_tgt_blk, int(b_seg))
 
+    l_anc_cnt = max_anchor_blk + 1
+    l_tgt_cnt = max_tgt_blk + 1
+    exp_anc_map: dict[int, int] | None = None
+    if l_anc_cnt >= 2 and l_tgt_cnt > l_anc_cnt:
+        exp_anc_map, _ = partition_expanded_depth_layers(l_anc_cnt, l_tgt_cnt, family=fam)
+
     out: dict[str, torch.Tensor] = {}
     for dk, dv in decoded_tan_sd.items():
         if dk in _NATIVE_HEAD_KEYS:
@@ -346,10 +452,14 @@ def unscale_tangent_sd_from_theta(
             b_seg, suffix = rest.split(".", 1)
             if b_seg.isdigit():
                 bi_t = int(b_seg)
-                bi_a = min(
-                    max_anchor_blk,
-                    int(round(bi_t * max_anchor_blk / float(max(max_tgt_blk, 1)))),
+                alpha_a = interpolate_expanded_depth_coordinate(
+                    bi_t,
+                    l_anc_cnt,
+                    l_tgt_cnt,
+                    family=fam,
+                    anchor_slot_to_src=exp_anc_map,
                 )
+                bi_a = min(max_anchor_blk, max(0, int(round(alpha_a))))
                 sc = anchor_blk_scales.get((bi_a, suffix), float(tangent_scales.get(dk, 0.01)))
             else:
                 sc = float(tangent_scales.get(dk, 0.01))
@@ -357,6 +467,211 @@ def unscale_tangent_sd_from_theta(
             sc = float(tangent_scales.get(dk, 0.01))
         out[dk] = (dv.float().cpu() * sc).contiguous()
     return out
+
+
+def partition_expanded_depth_layers(
+    l_anchor: int,
+    l_target: int,
+    *,
+    family: str = "llama",
+) -> tuple[dict[int, int], list[int]]:
+    """Map `l_anchor` trunk layers 1-to-1 onto `l_target > l_anchor` slots and return `(anchor_slot_to_src, interstitial_slots)`."""
+    fam = normalize_hf_family_name(family)
+    if l_anchor <= 0 or l_target <= l_anchor:
+        return {i: i for i in range(max(0, l_target))}, []
+    anchor_slot_to_src: dict[int, int] = {}
+    if l_anchor == 1:
+        anchor_slot_to_src[0] = 0
+    elif fam == "modernbert" and l_anchor >= 3:
+        # Preserve ModernBERT's period-3 (`idx % 3 == 0` global, `idx % 3 in (1, 2)` local) attention schedule
+        # while keeping layer 0 pinned at slot 0 (`anchor_slot_to_src[0] = 0`) and strict depth monotonicity!
+        n_ep_a = l_anchor // 3
+        rem_a = l_anchor % 3
+        n_ep_t = l_target // 3
+
+        def _tail_fits_rem(after_slot: int) -> bool:
+            if rem_a == 0:
+                return True
+            glob_tail = [lt for lt in range(after_slot, l_target) if lt % 3 == 0]
+            if not glob_tail:
+                return False
+            if rem_a == 1:
+                return True
+            return any(lt % 3 != 0 for lt in range(glob_tail[0] + 1, l_target))
+
+        valid_ep_t = [et for et in range(n_ep_t) if _tail_fits_rem(3 * et + 3)]
+        last_slot = -1
+        if n_ep_a > 0 and len(valid_ep_t) >= n_ep_a and valid_ep_t[0] == 0:
+            chosen_eps: list[int] = [0]
+            for ea in range(1, n_ep_a):
+                pick_pos = int(round(ea * (len(valid_ep_t) - 1) / float(max(n_ep_a - 1, 1))))
+                et_cand = valid_ep_t[pick_pos]
+                while et_cand in chosen_eps and pick_pos + 1 < len(valid_ep_t):
+                    pick_pos += 1
+                    et_cand = valid_ep_t[pick_pos]
+                chosen_eps.append(et_cand)
+            for ea, et in enumerate(sorted(chosen_eps)):
+                for off in range(3):
+                    anchor_slot_to_src[3 * et + off] = 3 * ea + off
+                    last_slot = max(last_slot, 3 * et + off)
+            if rem_a >= 1:
+                g_slot = next((lt for lt in range(last_slot + 1, l_target) if lt % 3 == 0), None)
+                if g_slot is not None:
+                    anchor_slot_to_src[g_slot] = 3 * n_ep_a
+                    last_slot = g_slot
+                    if rem_a == 2:
+                        l_slot = next((lt for lt in range(last_slot + 1, l_target) if lt % 3 != 0), None)
+                        if l_slot is not None:
+                            anchor_slot_to_src[l_slot] = 3 * n_ep_a + 1
+        if len(anchor_slot_to_src) != l_anchor:
+            anchor_slot_to_src = {0: 0}
+            for g_idx in range(1, l_anchor):
+                mapped = 1 + int(round((g_idx - 1) * (l_target - 2) / float(max(l_anchor - 2, 1))))
+                while mapped in anchor_slot_to_src and mapped + 1 < l_target:
+                    mapped += 1
+                anchor_slot_to_src[mapped] = g_idx
+    elif fam == "gemma":
+        # Preserve Gemma-3's `(idx + 1) % 6 == 0` hybrid global (`theta=1e6`) vs local (`theta=1e4`) RoPE schedule!
+        n_ep_a = l_anchor // 6
+        rem_a = l_anchor % 6
+        n_ep_t = l_target // 6
+        valid_ep_t = [
+            et
+            for et in range(n_ep_t)
+            if sum(1 for lt in range(6 * et + 6, l_target) if (lt + 1) % 6 != 0) >= rem_a
+        ]
+        last_slot = -1
+        if n_ep_a > 0 and len(valid_ep_t) >= n_ep_a:
+            chosen_eps: list[int] = []
+            for ea in range(n_ep_a):
+                pick_pos = int(round(ea * (len(valid_ep_t) - 1) / float(max(n_ep_a - 1, 1))))
+                et_cand = valid_ep_t[pick_pos]
+                while et_cand in chosen_eps and pick_pos + 1 < len(valid_ep_t):
+                    pick_pos += 1
+                    et_cand = valid_ep_t[pick_pos]
+                chosen_eps.append(et_cand)
+            for ea, et in enumerate(sorted(chosen_eps)):
+                for off in range(6):
+                    anchor_slot_to_src[6 * et + off] = 6 * ea + off
+                    last_slot = max(last_slot, 6 * et + off)
+        if rem_a > 0:
+            rem_local_slots = [
+                lt for lt in range(last_slot + 1, l_target) if (lt + 1) % 6 != 0
+            ]
+            if len(rem_local_slots) >= rem_a:
+                used_pos: set[int] = set()
+                for r_i in(range(rem_a)):
+                    p_i = int(round(r_i * (len(rem_local_slots) - 1) / float(max(rem_a - 1, 1))))
+                    while p_i in used_pos and p_i + 1 < len(rem_local_slots):
+                        p_i += 1
+                    used_pos.add(p_i)
+                    anchor_slot_to_src[rem_local_slots[p_i]] = 6 * n_ep_a + r_i
+        if len(anchor_slot_to_src) != l_anchor:
+            anchor_slot_to_src.clear()
+            for g_idx in range(l_anchor):
+                mapped = int(round(g_idx * (l_target - 1) / float(max(l_anchor - 1, 1))))
+                while mapped in anchor_slot_to_src and mapped + 1 < l_target:
+                    mapped += 1
+                anchor_slot_to_src[mapped] = g_idx
+    elif l_anchor >= 8:
+        # Middle-circuit depth unrolling: preserve early lexical/induction stem (`0 .. k_early-1`)
+        # and late unembedding-alignment layers (`l_anchor - k_late .. l_anchor - 1`) contiguously,
+        # placing all new interstitial blocks evenly inside the middle reasoning band!
+        k_early = max(2, l_anchor // 4)
+        k_late = max(2, l_anchor // 4)
+        n_mid_a = l_anchor - k_early - k_late
+        n_mid_t = l_target - k_early - k_late
+        for g_idx in range(k_early):
+            anchor_slot_to_src[g_idx] = g_idx
+        for off in range(k_late):
+            anchor_slot_to_src[l_target - k_late + off] = l_anchor - k_late + off
+        for m_i in range(n_mid_a):
+            rel = int(round(m_i * (n_mid_t - 1) / float(max(n_mid_a - 1, 1))))
+            slot = k_early + rel
+            while slot in anchor_slot_to_src and slot + 1 < l_target - k_late:
+                slot += 1
+            anchor_slot_to_src[slot] = k_early + m_i
+    else:
+        for g_idx in range(l_anchor):
+            mapped = int(round(g_idx * (l_target - 1) / float(max(l_anchor - 1, 1))))
+            while mapped in anchor_slot_to_src and mapped + 1 < l_target:
+                mapped += 1
+            anchor_slot_to_src[mapped] = g_idx
+    interstitial = sorted(lt for lt in range(l_target) if lt not in anchor_slot_to_src)
+    return anchor_slot_to_src, interstitial
+
+
+def interpolate_expanded_depth_coordinate(
+    lt_idx: int,
+    l_anchor: int,
+    l_target: int,
+    *,
+    family: str = "llama",
+    anchor_slot_to_src: dict[int, int] | None = None,
+) -> float:
+    """Return continuous source depth coordinate `alpha in [0, l_anchor - 1]` aligned 1-to-1 with `anchor_slot_to_src`."""
+    if l_anchor <= 1 or l_target <= 1:
+        return 0.0
+    if l_target <= l_anchor:
+        return float(lt_idx) * float(l_anchor - 1) / float(max(l_target - 1, 1))
+    fam = normalize_hf_family_name(family)
+    anc_map = (
+        anchor_slot_to_src
+        if anchor_slot_to_src is not None
+        else partition_expanded_depth_layers(l_anchor, l_target, family=fam)[0]
+    )
+    if lt_idx in anc_map:
+        return float(anc_map[lt_idx])
+    if fam == "gemma" and l_anchor >= 6:
+        # Phase-match Gemma-3's 6-layer `[5 local (theta=1e4) + 1 global (theta=1e6)]` hybrid RoPE epoch
+        # so inserted local slots (`(lt + 1) % 6 != 0`) initialize from local Q/K weights and global slots
+        # (`(lt + 1) % 6 == 0`) initialize from global Q/K weights trained at the incoming residual-stream depth!
+        off = lt_idx % 6
+        is_full_t = ((lt_idx + 1) % 6) == 0
+        same_phase_after = [
+            s
+            for s in anc_map
+            if s > lt_idx and (s % 6) == off and (((anc_map[s] + 1) % 6 == 0) == is_full_t)
+        ]
+        if same_phase_after:
+            return float(anc_map[min(same_phase_after)])
+        same_phase_before = [
+            s
+            for s in anc_map
+            if s < lt_idx and (s % 6) == off and (((anc_map[s] + 1) % 6 == 0) == is_full_t)
+        ]
+        if same_phase_before:
+            return float(anc_map[max(same_phase_before)])
+        same_type_slots = [s for s in anc_map if (((anc_map[s] + 1) % 6 == 0) == is_full_t)]
+        if same_type_slots:
+            return float(anc_map[min(same_type_slots, key=lambda s: abs(s - lt_idx))])
+    elif fam == "modernbert" and l_anchor >= 3:
+        is_glob_t = (lt_idx % 3) == 0
+        off3 = lt_idx % 3
+        same_phase3_after = [
+            s
+            for s in anc_map
+            if s > lt_idx and s > 0 and (s % 3) == off3 and ((anc_map[s] % 3 == 0) == is_glob_t)
+        ]
+        if same_phase3_after:
+            return float(anc_map[min(same_phase3_after)])
+        same_type3 = [
+            s
+            for s in anc_map
+            if (anc_map[s] > 0 or is_glob_t) and ((anc_map[s] % 3 == 0) == is_glob_t)
+        ]
+        if same_type3:
+            return float(anc_map[min(same_type3, key=lambda s: abs(s - lt_idx))])
+    s_lo = max((s for s in anc_map if s < lt_idx), default=None)
+    s_hi = min((s for s in anc_map if s > lt_idx), default=None)
+    if s_lo is not None and s_hi is not None and s_hi > s_lo:
+        w = float(lt_idx - s_lo) / float(s_hi - s_lo)
+        return float(anc_map[s_lo]) * (1.0 - w) + float(anc_map[s_hi]) * w
+    if s_lo is not None:
+        return float(anc_map[s_lo])
+    if s_hi is not None:
+        return float(anc_map[s_hi])
+    return float(lt_idx) * float(l_anchor - 1) / float(max(l_target - 1, 1))
 
 
 @torch.no_grad()
@@ -368,6 +683,10 @@ def merge_tangent_into_standalone_sd(
     trunk_sd: dict[str, torch.Tensor] | None = None,
     device: str | torch.device = "cpu",
     out_dtype: torch.dtype | None = None,
+    core_delta_scale: float = 1.0,
+    zero_drift_interstitial: bool = False,
+    specialist_unscaled_tangent_sds: list[dict[str, torch.Tensor]] | None = None,
+    specialist_delta_scale: float = 1.15,
 ) -> dict[str, torch.Tensor]:
     """Merge `Theta-3B`-decoded tangent specialization weights onto canonical trunk (supporting arbitrary slid `--layers L`)."""
     fam = normalize_hf_family_name(family)
@@ -409,10 +728,17 @@ def merge_tangent_into_standalone_sd(
             int(round(lt_idx * (l_anchor - 1) / float(max(l_target - 1, 1)))),
         )
 
-    # Exact Depth-ODE per-anchor multiplicity step-splitting: when l_target > l_anchor, unsplit blocks keep
-    # step_scale = 1.0 while blocks split across m twin layers each step by 1/m (0.5 + 0.5 = 1.0)!
+    # Exact Depth-ODE per-anchor multiplicity step-splitting (or zero-drift identity interstitial insertion in v0.8!):
+    use_zero_drift_depth = bool(zero_drift_interstitial and l_anchor > 0 and l_target > l_anchor)
+    anchor_slot_to_src: dict[int, int] = {}
+    interstitial_rank_map: dict[int, int] = {}
     anchor_mult: dict[int, int] = {}
-    if l_anchor > 0 and l_target > 0:
+    if use_zero_drift_depth:
+        anchor_slot_to_src, inter_list = partition_expanded_depth_layers(
+            l_anchor, l_target, family=fam
+        )
+        interstitial_rank_map = {lt_i: idx for idx, lt_i in enumerate(inter_list)}
+    elif l_anchor > 0 and l_target > 0:
         for lt_i in range(l_target):
             lg_i = _map_target_to_anchor_layer(lt_i)
             anchor_mult[lg_i] = anchor_mult.get(lg_i, 0) + 1
@@ -444,17 +770,48 @@ def merge_tangent_into_standalone_sd(
         # Map target key `k` to trunk source key `src_k` (supporting arbitrary slid layer counts L != L_anchor!)
         src_k = k
         layer_step_scale = 1.0
+        is_interstitial_layer = False
+        active_tan_sd = unscaled_tangent_sd
+        eff_delta_scale = float(core_delta_scale)
+        tan_lookup_layer: int | None = None
+        tan_anchor_fallback: int | None = None
         if k.startswith(raw_pfx) and l_anchor > 0:
             rest = k[len(raw_pfx) :]
             b_seg, suffix = rest.split(".", 1)
             if b_seg.isdigit():
                 lt = int(b_seg)
-                lg = _map_target_to_anchor_layer(lt)
-                src_k = f"{raw_pfx}{lg}.{suffix}"
-                if l_target > l_anchor:
-                    layer_step_scale = 1.0 / float(max(anchor_mult.get(lg, 1), 1))
-                elif l_target < l_anchor:
-                    layer_step_scale = compress_res_scale
+                if use_zero_drift_depth:
+                    if lt in anchor_slot_to_src:
+                        lg = anchor_slot_to_src[lt]
+                        src_k = f"{raw_pfx}{lg}.{suffix}"
+                        layer_step_scale = 1.0
+                        tan_lookup_layer = lt
+                        tan_anchor_fallback = lg
+                    else:
+                        is_interstitial_layer = True
+                        alpha_lt = interpolate_expanded_depth_coordinate(
+                            lt,
+                            l_anchor,
+                            l_target,
+                            family=fam,
+                            anchor_slot_to_src=anchor_slot_to_src,
+                        )
+                        lg = min(l_anchor - 1, max(0, int(round(alpha_lt))))
+                        src_k = f"{raw_pfx}{lg}.{suffix}"
+                        layer_step_scale = 1.0
+                        tan_lookup_layer = lt
+                        tan_anchor_fallback = lg
+                        eff_delta_scale = float(specialist_delta_scale)
+                        if specialist_unscaled_tangent_sds:
+                            sp_idx = interstitial_rank_map[lt] % len(specialist_unscaled_tangent_sds)
+                            active_tan_sd = specialist_unscaled_tangent_sds[sp_idx]
+                else:
+                    lg = _map_target_to_anchor_layer(lt)
+                    src_k = f"{raw_pfx}{lg}.{suffix}"
+                    if l_target > l_anchor:
+                        layer_step_scale = 1.0 / float(max(anchor_mult.get(lg, 1), 1))
+                    elif l_target < l_anchor:
+                        layer_step_scale = compress_res_scale
 
         if src_k in trunk_sd and tuple(trunk_sd[src_k].shape) == tuple(meta_v.shape):
             w_base = trunk_sd[src_k].float()
@@ -466,19 +823,68 @@ def merge_tangent_into_standalone_sd(
         bk = k.removesuffix(".weight")
         kb = f"base_model.model.{bk}.lora_B.weight"
         ka = f"base_model.model.{bk}.lora_A.weight"
-        if kb in unscaled_tangent_sd and ka in unscaled_tangent_sd:
-            b_w = unscaled_tangent_sd[kb].to(device=dev, dtype=torch.float32)
-            a_w = unscaled_tangent_sd[ka].to(device=dev, dtype=torch.float32)
-            dw = (b_w.T @ a_w).cpu()
+        if kb not in active_tan_sd and tan_lookup_layer is not None and k.startswith(raw_pfx):
+            # Allow anchor-depth specialist dicts (`L_anchor` blocks) to index cleanly via `lg` as well as `lt`
+            lg_fb = (
+                tan_anchor_fallback
+                if tan_anchor_fallback is not None
+                else anchor_slot_to_src.get(tan_lookup_layer, _map_target_to_anchor_layer(tan_lookup_layer))
+            )
+            suffix_fb = k[len(raw_pfx) :].split(".", 1)[1].removesuffix(".weight")
+            bk_fb = f"{raw_pfx}{lg_fb}.{suffix_fb}"
+            kb = f"base_model.model.{bk_fb}.lora_B.weight"
+            ka = f"base_model.model.{bk_fb}.lora_A.weight"
+
+        if kb in active_tan_sd and ka in active_tan_sd:
+            b_w = active_tan_sd[kb].to(device=dev, dtype=torch.float32)
+            a_w = active_tan_sd[ka].to(device=dev, dtype=torch.float32)
+            dw = (b_w.T @ a_w).cpu() * eff_delta_scale
             w_out = w_base + dw
         else:
             pk = f"base_model.model.{k}" if k.startswith(raw_pfx) else k
-            if pk in unscaled_tangent_sd and w_base.ndim == 1:
-                w_out = w_base + unscaled_tangent_sd[pk].float().cpu()
+            if pk not in active_tan_sd and tan_lookup_layer is not None and k.startswith(raw_pfx):
+                lg_fb = (
+                    tan_anchor_fallback
+                    if tan_anchor_fallback is not None
+                    else anchor_slot_to_src.get(tan_lookup_layer, _map_target_to_anchor_layer(tan_lookup_layer))
+                )
+                suffix_fb = k[len(raw_pfx) :].split(".", 1)[1]
+                pk = f"base_model.model.{raw_pfx}{lg_fb}.{suffix_fb}"
+            if pk in active_tan_sd and w_base.ndim == 1:
+                w_out = w_base + active_tan_sd[pk].float().cpu() * eff_delta_scale
             else:
                 w_out = w_base
 
-        if layer_step_scale != 1.0:
+        if is_interstitial_layer:
+            # Zero-drift identity residual write at step 0:
+            # - Post-sublayer-norm architectures (OLMo-2, Gemma-3): keep `o_proj`/`down_proj` full-rank so RMS(y) is
+            #   well-conditioned, and zero the effective post-norm gain (`0.0` on OLMo-2, `-1.0` on unit-offset Gemma-3).
+            # - Pre-norm architectures (Llama, Qwen): zero `o_proj` and `down_proj` directly.
+            if has_post_sublayer_norm:
+                if k.endswith(("post_attention_layernorm.weight", "post_feedforward_layernorm.weight")):
+                    w_out = (
+                        torch.full_like(w_out, -1.0)
+                        if is_gemma_unit_offset_norm
+                        else torch.zeros_like(w_out)
+                    )
+            elif k.endswith(
+                (
+                    "self_attn.o_proj.weight",
+                    "self_attn.out_proj.weight",
+                    "self_attn.out_proj.bias",
+                    "attention.o_proj.weight",
+                    "attention.o_proj.bias",
+                    "attn.Wo.weight",
+                    "mlp.down_proj.weight",
+                    "mlp.Wo.weight",
+                    "mlp.fc2.weight",
+                    "mlp.fc2.bias",
+                    "fc2.weight",
+                    "fc2.bias",
+                )
+            ):
+                w_out = torch.zeros_like(w_out)
+        elif layer_step_scale != 1.0:
             if has_post_sublayer_norm:
                 if k.endswith(
                     (

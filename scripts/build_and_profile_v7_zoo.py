@@ -156,8 +156,18 @@ V7_WILD_ROSTER: list[dict[str, Any]] = [
             "CodeAtCMU/OLMo-2-0425-1B_full_sft_Python_data_12K",
             "CodeAtCMU/OLMo-2-0425-1B_full_sft_JavaScript_data_12K",
             "CodeAtCMU/OLMo-2-0425-1B_full_sft_Java_data_12K",
+            "CodeAtCMU/OLMo-2-0425-1B_full_sft_code_data_120K_good_comments_docs",
+            "CodeAtCMU/OLMo-2-0425-1B_full_sft_Rust_data_12K",
+            "CodeAtCMU/OLMo-2-0425-1B_full_sft_TypeScript_data_12K",
+            "CodeAtCMU/OLMo-2-0425-1B_full_sft_Go_data_12K",
+            "CodeAtCMU/OLMo-2-0425-1B_full_sft_CPP_data_12K",
+            "CodeAtCMU/OLMo-2-0425-1B_full_sft_CSharp_data_12K",
+            "CodeAtCMU/OLMo-2-0425-1B_full_sft_C_data_12K",
             "jahyungu/OLMo-2-0425-1B-Instruct_mbpp",
             "LeoZotos/OLMo-2-0425-1B_math_textbooks_qa_20261117_223500_a043ba",
+            "LeoZotos/OLMo-2-0425-1B_math_textbooks_qa_20261117_222528_a043ba",
+            "LeoZotos/OLMo-2-0425-1B_math_textbooks_qa_20261126_183316_a043ba",
+            "LeoZotos/OLMo-2-0425-1B-mcq-adaptation",
             "th135/OLMo-2-0425-1B-alpha0.0-wd0.0-5B-mmluprocot",
             "th135/OLMo-2-0425-1B-alpha0.5-wd0.3-3B-medmcqa",
             "HMC83/OLMo-2-0425-1B-Instruct-ICO-merged",
@@ -368,6 +378,7 @@ def process_and_encode_family(
     encoded_out_dir: Path,
     device: torch.device,
     rebuild: bool = False,
+    reencode: bool = False,
 ) -> dict[str, Any]:
     family = str(fam_group["family"])
     blueprint = str(fam_group["blueprint"])
@@ -377,7 +388,7 @@ def process_and_encode_family(
 
     enc_st_path = encoded_out_dir / f"{blueprint}.safetensors"
     enc_js_path = encoded_out_dir / f"{blueprint}.json"
-    if enc_st_path.is_file() and enc_js_path.is_file() and not rebuild:
+    if enc_st_path.is_file() and enc_js_path.is_file() and (not rebuild) and (not reencode):
         meta_cached = json.loads(enc_js_path.read_text(encoding="utf-8"))
         log(f"[Cached {blueprint:18s}] {len(meta_cached['items'])} encoded models at {enc_st_path}")
         return meta_cached
@@ -698,6 +709,11 @@ def main() -> int:
     ap.add_argument("--summary-out", type=Path, default=ROOT / "data" / "v7_wild_roster_and_evals.json")
     ap.add_argument("--family", type=str, default=None)
     ap.add_argument("--rebuild", action="store_true")
+    ap.add_argument(
+        "--reencode",
+        action="store_true",
+        help="Re-encode family shard into --out-dir while reusing existing --raw-cache items.",
+    )
     args = ap.parse_args()
 
     t0 = time.time()
@@ -723,6 +739,7 @@ def main() -> int:
             encoded_out_dir=args.out_dir,
             device=device,
             rebuild=args.rebuild,
+            reencode=args.reencode,
         )
         tot_models += len(fam_man["items"])
         summary_families.append(
@@ -746,14 +763,35 @@ def main() -> int:
         )
 
     args.summary_out.parent.mkdir(parents=True, exist_ok=True)
+    merged_families = list(summary_families)
+    if args.family and args.summary_out.is_file():
+        try:
+            prev_payload = json.loads(args.summary_out.read_text(encoding="utf-8"))
+            updated_by_bp = {f["blueprint"]: f for f in summary_families}
+            merged_families = []
+            seen_bps: set[str] = set()
+            for pf in prev_payload.get("families") or []:
+                bp_k = pf.get("blueprint")
+                if bp_k in updated_by_bp:
+                    merged_families.append(updated_by_bp[bp_k])
+                    seen_bps.add(bp_k)
+                else:
+                    merged_families.append(pf)
+            for bp_k, nf in updated_by_bp.items():
+                if bp_k not in seen_bps:
+                    merged_families.append(nf)
+            tot_models = sum(int(f.get("count", 0)) for f in merged_families)
+        except Exception:
+            merged_families = list(summary_families)
+
     args.summary_out.write_text(
         json.dumps(
             {
-                "version": "0.7.0",
+                "version": "0.8.0",
                 "eval_axes": list(CAPABILITY_AXES),
                 "total_encoded_models": tot_models,
                 "elapsed_seconds": round(time.time() - t0, 2),
-                "families": summary_families,
+                "families": merged_families,
             },
             indent=2,
         )

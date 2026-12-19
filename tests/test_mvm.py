@@ -190,6 +190,7 @@ def test_autoconfig_planner_families_gemma_divisors_and_decoupled_compression(tm
     assert parse_param_budget("90M") == 90_000_000
     assert parse_param_budget("1.24B") == 1_240_000_000
     assert normalize_hf_family_name("bert") == "modernbert"
+    assert normalize_hf_family_name("gemma3_text") == "gemma"
 
     bn_types = (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm)
     for fam in HF_SUPPORTED_FAMILIES:
@@ -1017,7 +1018,8 @@ def test_eval_steered_flow_head_conditioning_and_auto_arch_ranking() -> None:
     opt_v = parse_optimize_for("coding,tool_json=2.0")
     assert opt_v.shape == (len(CAPABILITY_AXES),) and abs(float(opt_v.sum().item()) - 1.0) < 1e-5
     opt_gate_aliases = parse_optimize_for("arc_challenge=0.8,gsm8k_strict=1.0,tool_strict=0.5,ifeval_prompt=0.6")
-    assert opt_gate_aliases[0] > 0.0 and opt_gate_aliases[2] > 0.0 and opt_gate_aliases[3] > 0.0 and opt_gate_aliases[5] > 0.0
+    for req_ax in ("mc_reasoning", "math", "tool_active", "ifeval"):
+        assert opt_gate_aliases[CAPABILITY_AXES.index(req_ax)] > 0.0
 
     cfg = FlowGeneratorConfig(
         d_model=64,
@@ -1552,5 +1554,1255 @@ def test_best_of_n_candidate_search_preserves_existing_out_dir_files(
     )
     assert "locked_test" in res_both["eval"]
     assert "passed_locked_test" in res_both["summary"]["eval"]
+
+
+def test_zero_drift_specialist_depth_insertion_prenorm_and_postnorm() -> None:
+    from transformers import Gemma3TextConfig, LlamaConfig, Olmo2Config
+    from mvm.outpaint import outpaint_causal_lm
+    from mvm.tangent_manifold import partition_expanded_depth_layers
+    from mvm.theseus import warm_start_target_from_guide
+
+    class _MiniTok:
+        pad_token_id = 0
+        eos_token_id = 2
+        unk_token_id = 3
+        eos_token = "<eos>"
+        pad_token = "<pad>"
+        unk_token = "<unk>"
+        padding_side = "right"
+        chat_template = None
+
+        def convert_tokens_to_ids(self, _s: str) -> int:
+            return self.unk_token_id
+
+        def __call__(
+            self,
+            texts: str | list[str],
+            *,
+            padding: bool = False,
+            truncation: bool = True,
+            max_length: int = 256,
+            add_special_tokens: bool = True,
+            return_tensors: str = "pt",
+        ) -> dict[str, torch.Tensor]:
+            del truncation, return_tensors
+            batch = [texts] if isinstance(texts, str) else list(texts)
+            rows = []
+            for t in batch:
+                ids = [4 + (b % 240) for b in t.encode("utf-8")[: max(1, max_length - 1)]]
+                if add_special_tokens:
+                    ids = [1] + ids[: max(1, max_length - 1)]
+                rows.append(ids or [4])
+            max_l = len(rows[0]) if (not padding or len(rows) == 1) else max(len(r) for r in rows)
+            id_mat, mask_mat = [], []
+            for r in rows:
+                pad_n = max_l - len(r)
+                if self.padding_side == "left":
+                    id_mat.append([0] * pad_n + r)
+                    mask_mat.append([0] * pad_n + [1] * len(r))
+                else:
+                    id_mat.append(r + [0] * pad_n)
+                    mask_mat.append([1] * len(r) + [0] * pad_n)
+            return {
+                "input_ids": torch.tensor(id_mat, dtype=torch.long),
+                "attention_mask": torch.tensor(mask_mat, dtype=torch.long),
+            }
+
+        def decode(self, ids: torch.Tensor | list[int], skip_special_tokens: bool = True) -> str:
+            del skip_special_tokens
+            seq = ids.tolist() if torch.is_tensor(ids) else list(ids)
+            bs = bytes([max(32, min(126, (int(v) - 4) % 95 + 32)) for v in seq if int(v) >= 4])
+            return bs.decode("ascii", errors="ignore") or "ok"
+
+    anc_4_6, inter_4_6 = partition_expanded_depth_layers(4, 6, family="llama")
+    assert len(anc_4_6) == 4 and inter_4_6 == [1, 4]
+    anc_mb, inter_mb = partition_expanded_depth_layers(6, 9, family="modernbert")
+    assert anc_mb[0] == 0 and len(anc_mb) == 6 and len(inter_mb) == 3
+
+    tok = _MiniTok()
+    x_ids = torch.tensor([[1, 17, 42, 88, 105, 19]], dtype=torch.long)
+
+    # 1. Pre-norm (Llama), Post-norm (OLMo-2), and Unit-offset Post-norm (Gemma-3): exact 0.0 step-0 logit identity
+    family_specs = [
+        (
+            "llama",
+            LlamaConfig(
+                vocab_size=256,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+                max_position_embeddings=512,
+            ),
+            LlamaConfig(
+                vocab_size=256,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=6,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+                max_position_embeddings=512,
+            ),
+        ),
+        (
+            "olmo",
+            Olmo2Config(
+                vocab_size=256,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+                head_dim=16,
+                max_position_embeddings=256,
+                pad_token_id=0,
+                bos_token_id=1,
+                eos_token_id=2,
+            ),
+            Olmo2Config(
+                vocab_size=256,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=6,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+                head_dim=16,
+                max_position_embeddings=256,
+                pad_token_id=0,
+                bos_token_id=1,
+                eos_token_id=2,
+            ),
+        ),
+        (
+            "gemma",
+            Gemma3TextConfig(
+                vocab_size=256,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+                max_position_embeddings=128,
+            ),
+            Gemma3TextConfig(
+                vocab_size=256,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=6,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+                max_position_embeddings=128,
+            ),
+        ),
+    ]
+
+    for fam, cfg_4, cfg_6 in family_specs:
+        torch.manual_seed(31)
+        base_4 = instantiate_hf_model(cfg_4).float().eval()
+        trunk_sd = {k: v.detach().float().clone() for k, v in base_4.state_dict().items()}
+        skel_6 = build_tangent_skeleton_state_dict(cfg_6, fam)
+        core_tan = {k: torch.randn_like(v) * 0.015 for k, v in skel_6.items()}
+        sp1 = {k: torch.randn_like(v) * 0.025 for k, v in skel_6.items()}
+        sp2 = {k: torch.randn_like(v) * 0.025 for k, v in skel_6.items()}
+
+        # Build 4L reference with identical per-anchor deltas mapped via `fam`'s exact anchor partition
+        anc_fam, _ = partition_expanded_depth_layers(4, 6, family=fam)
+        skel_4 = build_tangent_skeleton_state_dict(cfg_4, fam)
+        ref_tan_4: dict[str, torch.Tensor] = {}
+        inv_map = {src_l: slot_l for slot_l, src_l in anc_fam.items()}
+        for k4, v4 in skel_4.items():
+            mapped_k6 = k4
+            for src_l, slot_l in inv_map.items():
+                if f".layers.{src_l}." in k4:
+                    mapped_k6 = k4.replace(f".layers.{src_l}.", f".layers.{slot_l}.")
+                    break
+            ref_tan_4[k4] = core_tan.get(mapped_k6, torch.zeros_like(v4))
+
+        sd_4 = merge_tangent_into_standalone_sd(
+            target_config=cfg_4,
+            family=fam,
+            unscaled_tangent_sd=ref_tan_4,
+            trunk_sd=trunk_sd,
+            out_dtype=torch.float32,
+            core_delta_scale=0.5,
+        )
+        sd_6 = merge_tangent_into_standalone_sd(
+            target_config=cfg_6,
+            family=fam,
+            unscaled_tangent_sd=core_tan,
+            trunk_sd=trunk_sd,
+            out_dtype=torch.float32,
+            core_delta_scale=0.5,
+            zero_drift_interstitial=True,
+            specialist_unscaled_tangent_sds=[sp1, sp2],
+        )
+        m4 = instantiate_hf_model(cfg_4).float().eval()
+        m4.load_state_dict(sd_4, strict=True)
+        m6 = instantiate_hf_model(cfg_6).float().eval()
+        m6.load_state_dict(sd_6, strict=True)
+
+        with torch.no_grad():
+            diff = float((m4(x_ids).logits - m6(x_ids).logits).abs().max().item())
+        assert diff < 1e-5, f"{fam} zero-drift depth insertion drifted at step 0 by {diff}"
+
+        if fam in ("llama", "olmo"):
+            rep = outpaint_causal_lm(
+                guide_lm=None,
+                target_lm=m6,
+                family=fam,
+                tokenizer=tok,
+                spec_text="# Spec\nSolve Python and math problems.\n### User\nPing\n### Assistant\nPong\n---\n",
+                d_guide_override=64,
+                l_guide_override=4,
+                skip_warm_start=True,
+                rank=6,
+                compile_steps=2,
+                num_probes=2,
+                specialist_grafts=[("coding", sp1), ("math", sp2)],
+                seed=13,
+                device="cpu",
+            )
+            assert rep.grafted_specialists == ["coding", "math"]
+            if fam == "llama":
+                assert float(m6.model.layers[1].self_attn.o_proj.weight.abs().max().item()) > 0.0
+            else:
+                assert float(m6.model.layers[1].post_attention_layernorm.weight.abs().max().item()) > 0.0
+
+    # 2. Simultaneous width + depth expansion (`4L, d=64 -> 6L, d=96`) preserves step-0 logits to < 1e-5
+    for fam, g_c, t_c in [
+        (
+            "llama",
+            LlamaConfig(
+                vocab_size=256,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+                max_position_embeddings=256,
+                rms_norm_eps=1e-10,
+            ),
+            LlamaConfig(
+                vocab_size=256,
+                hidden_size=96,
+                intermediate_size=192,
+                num_hidden_layers=6,
+                num_attention_heads=6,
+                num_key_value_heads=3,
+                head_dim=16,
+                max_position_embeddings=256,
+                rms_norm_eps=1e-10,
+            ),
+        ),
+        (
+            "olmo",
+            Olmo2Config(
+                vocab_size=256,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+                head_dim=16,
+                max_position_embeddings=256,
+                pad_token_id=0,
+                bos_token_id=1,
+                eos_token_id=2,
+                rms_norm_eps=1e-10,
+            ),
+            Olmo2Config(
+                vocab_size=256,
+                hidden_size=96,
+                intermediate_size=192,
+                num_hidden_layers=6,
+                num_attention_heads=6,
+                num_key_value_heads=6,
+                head_dim=16,
+                max_position_embeddings=256,
+                pad_token_id=0,
+                bos_token_id=1,
+                eos_token_id=2,
+                rms_norm_eps=1e-10,
+            ),
+        ),
+    ]:
+        torch.manual_seed(55)
+        gm = instantiate_hf_model(g_c).float().eval()
+        tm = instantiate_hf_model(t_c).float().eval()
+        warm_start_target_from_guide(gm, tm, fam, fam, seed=55)
+        with torch.no_grad():
+            wd_diff = float((gm(x_ids).logits - tm(x_ids).logits).abs().max().item())
+        assert wd_diff < 2e-4, f"{fam} simultaneous width+depth warm-start drifted by {wd_diff}"
+
+
+def test_multi_specialist_orthogonal_grafting_and_rmsnorm_decoupling() -> None:
+    from transformers import LlamaConfig
+    from mvm.outpaint import (
+        graft_specialist_tangent_into_slice,
+        outpaint_causal_lm,
+        partition_orthogonal_complement_slices,
+    )
+    from mvm.theseus import _project_1d_vec, warm_start_target_from_guide
+
+    # 1. Verify exact `RMSNorm` diagonal orthogonality `P_j.T @ diag(gamma) @ P_k = 0` & `P_k.T @ diag(gamma) @ P_iso = 0`
+    for d_g, d_t, n_sl in [(64, 128, 4), (32, 96, 3)]:
+        p_iso, slices, stats = partition_orthogonal_complement_slices(d_g, d_t, num_slices=n_sl, seed=19)
+        assert stats["max_p_iso_t_p_slice_err"] < 1e-6
+        assert stats["max_cross_slice_err"] < 1e-6
+        gamma_g = 0.5 + torch.rand(d_g, dtype=torch.float32) * 1.5
+        gamma_t = _project_1d_vec(gamma_g, p_iso, is_norm_weight=True, is_rmsnorm=True)
+        d_mat = torch.diag(gamma_t)
+        for i, sl_i in enumerate(slices):
+            assert float((sl_i.T @ d_mat @ p_iso).abs().max().item()) < 1e-5
+            for j, sl_j in enumerate(slices):
+                if i != j:
+                    assert float((sl_i.T @ d_mat @ sl_j).abs().max().item()) < 1e-6
+
+    # 2. Verify step-0 zero-drift specialist reader mounting + multi-slice specialist folding
+    torch.manual_seed(71)
+    g_cfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=3,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=128,
+    )
+    t_cfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=3,
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        head_dim=16,
+        max_position_embeddings=128,
+    )
+    guide = instantiate_hf_model(g_cfg).float().eval()
+    target = instantiate_hf_model(t_cfg).float().eval()
+    warm_start_target_from_guide(guide, target, "llama", "llama", seed=71)
+
+    skel_g = build_tangent_skeleton_state_dict(g_cfg, "llama")
+    sp_coding = {k: torch.randn_like(v) * 0.03 for k, v in skel_g.items()}
+    sp_math = {k: torch.randn_like(v) * 0.03 for k, v in skel_g.items()}
+
+    p_iso_w, w_slices, _ = partition_orthogonal_complement_slices(64, 128, num_slices=2, seed=71)
+    x_ids = torch.tensor([[1, 9, 24, 67, 111]], dtype=torch.long)
+    with torch.no_grad():
+        logits_pre = target(x_ids).logits.clone()
+    w_graft_map = graft_specialist_tangent_into_slice(
+        target, w_slices[0], sp_coding, d_guide=64, seed=71
+    )
+    assert len(w_graft_map) == 6  # 3 layers x (o_proj, down_proj)
+    with torch.no_grad():
+        logits_post_mount = target(x_ids).logits
+    assert float((logits_pre - logits_post_mount).abs().max().item()) < 1e-5
+    # Mounted reader responds on slice 0 (`P_0`) and leaves `P_iso` and `P_1` completely untouched
+    wq0 = target.model.layers[0].self_attn.q_proj.weight.detach()
+    assert float((wq0 @ w_slices[0]).abs().max().item()) > 1e-3
+    assert float((wq0 @ w_slices[1]).abs().max().item()) < 1e-6
+
+    # End-to-end 2-specialist orthogonal outpainting preserves `col(P_iso)` across all writers
+    class _ByteTok:
+        pad_token_id = 0
+        eos_token_id = 2
+        unk_token_id = 3
+        eos_token = "<eos>"
+        pad_token = "<pad>"
+        unk_token = "<unk>"
+        padding_side = "right"
+        chat_template = None
+
+        def convert_tokens_to_ids(self, _s: str) -> int:
+            return 3
+
+        def __call__(self, texts: str | list[str], *, padding: bool = False, truncation: bool = True, max_length: int = 256, add_special_tokens: bool = True, return_tensors: str = "pt") -> dict[str, torch.Tensor]:
+            del truncation, return_tensors
+            batch = [texts] if isinstance(texts, str) else list(texts)
+            rows = [[1] + [4 + (b % 240) for b in t.encode("utf-8")[: max(1, max_length - 2)]] if add_special_tokens else [4 + (b % 240) for b in t.encode("utf-8")[: max(1, max_length - 1)]] for t in batch]
+            rows = [r or [4] for r in rows]
+            max_l = len(rows[0]) if (not padding or len(rows) == 1) else max(len(r) for r in rows)
+            id_mat = [([0] * (max_l - len(r)) + r) if self.padding_side == "left" else (r + [0] * (max_l - len(r))) for r in rows]
+            mask_mat = [([0] * (max_l - len(r)) + [1] * len(r)) if self.padding_side == "left" else ([1] * len(r) + [0] * (max_l - len(r))) for r in rows]
+            return {"input_ids": torch.tensor(id_mat, dtype=torch.long), "attention_mask": torch.tensor(mask_mat, dtype=torch.long)}
+
+        def decode(self, ids: torch.Tensor | list[int], skip_special_tokens: bool = True) -> str:
+            del skip_special_tokens
+            seq = ids.tolist() if torch.is_tensor(ids) else list(ids)
+            return bytes([max(32, min(126, (int(v) - 4) % 95 + 32)) for v in seq if int(v) >= 4]).decode("ascii", errors="ignore") or "ok"
+
+    target_fresh = instantiate_hf_model(t_cfg).float().eval()
+    warm_start_target_from_guide(guide, target_fresh, "llama", "llama", seed=71)
+    ref_o0 = target_fresh.model.layers[0].self_attn.o_proj.weight.detach().clone()
+    rep_sp = outpaint_causal_lm(
+        guide_lm=None,
+        target_lm=target_fresh,
+        family="llama",
+        tokenizer=_ByteTok(),
+        spec_text="# Multi-Skill Spec\n### User\nHi\n### Assistant\nHello\n---\n",
+        d_guide_override=64,
+        l_guide_override=3,
+        skip_warm_start=True,
+        rank=8,
+        compile_steps=2,
+        num_probes=2,
+        specialist_grafts=[("coding", sp_coding), ("math", sp_math)],
+        seed=71,
+        device="cpu",
+    )
+    assert rep_sp.recursive_rounds == 2
+    assert rep_sp.grafted_specialists == ["coding", "math"]
+    dw_o0 = target_fresh.model.layers[0].self_attn.o_proj.weight.detach() - ref_o0
+    assert float(dw_o0.abs().max().item()) > 0.0
+    assert float((p_iso_w.T @ dw_o0).abs().max().item()) < 1e-5
+
+
+def test_multidomain_queries_and_self_verified_consensus_filtering() -> None:
+    from mvm.engine import _build_specialist_eval_profiles
+    from mvm.eval_harness import parse_optimize_for
+    from mvm.outpaint import _select_self_verified_candidate, build_multidomain_outpaint_queries
+
+    multi_spec = (
+        "# Assistant Spec\n"
+        "Write clean Python `def ` functions, solve quantitative word problems ending with `#### <number>`, "
+        'emit RFC-8259 JSON `{"tool_calls": ...}`, and obey `IFEval` no commas / lowercase constraints.\n'
+    )
+    qs = build_multidomain_outpaint_queries(multi_spec, num_queries=12, seed=42)
+    tags = [t for (t, _) in qs]
+    assert len(qs) == 12
+    assert set(tags) == {"coding", "math", "tool_json", "ifeval"}
+
+    dummy_ids = torch.tensor([10, 11, 12], dtype=torch.long)
+    # 1. Math `maj@4` consensus accepts majority answer (preferring `####`) and rejects 4-way disagreement
+    math_ok = _select_self_verified_candidate(
+        "math",
+        "Solve and end with #### <number>",
+        [
+            ("Step 1: 6 * 7 = 43. #### 43", dummy_ids),
+            ("6 * 7 = 42, plus 10 is 52.", dummy_ids),
+            ("First 6*7=42, then 42+10=52.\n#### 52", dummy_ids),
+            ("42 + 10 = 52.\n#### 52", dummy_ids),
+        ],
+    )
+    assert math_ok is not None and "#### 52" in math_ok
+    math_disagree = _select_self_verified_candidate(
+        "math",
+        "Solve and end with #### <number>",
+        [
+            ("#### 11", dummy_ids),
+            ("#### 12", dummy_ids),
+            ("#### 13", dummy_ids),
+            ("#### 14", dummy_ids),
+        ],
+    )
+    assert math_disagree is None
+
+    # 2. Coding AST validation accepts valid functions with `return` and rejects syntax errors / unsafe imports
+    code_ok = _select_self_verified_candidate(
+        "coding",
+        "Write add(a, b)",
+        [
+            ("```python\ndef add(a, b)\n    return a + b\n```", dummy_ids),
+            ("```python\nimport subprocess\ndef add(a, b):\n    return subprocess.call([])\n```", dummy_ids),
+            ("```python\ndef add(a: int, b: int) -> int:\n    return a + b\n```", dummy_ids),
+        ],
+    )
+    assert code_ok is not None and "return a + b" in code_ok
+    assert _select_self_verified_candidate("coding", "Write f()", [("def f():\n    pass", dummy_ids)]) is None
+
+    # 3. Tool JSON schema validation (active vs missing-parameter abstention)
+    active_q = 'User Request: Scale `api` to 3.\nRespond ONLY with valid JSON `{"tool_calls": ...}`.'
+    abstain_q = 'If any required parameter is missing, emit `{"tool_calls": []}`.'
+    assert (
+        _select_self_verified_candidate(
+            "tool_json",
+            active_q,
+            [('{"tool_calls": []}', dummy_ids), ('{"tool_calls": [{"name": "scale", "arguments": {"n": 3}}]}', dummy_ids)],
+        )
+        == '{"tool_calls": [{"name": "scale", "arguments": {"n": 3}}]}'
+    )
+    assert (
+        _select_self_verified_candidate(
+            "tool_json",
+            abstain_q,
+            [('{"tool_calls": [{"name": "x", "arguments": {}}]}', dummy_ids), ('{"tool_calls": []}', dummy_ids)],
+        )
+        == '{"tool_calls": []}'
+    )
+
+    # 4. IFEval formatting constraint check & specialist profile ranking
+    ifeval_q = "Explain hashing using only lowercase letters and no commas anywhere."
+    assert (
+        _select_self_verified_candidate(
+            "ifeval",
+            ifeval_q,
+            [("Hashing maps keys, fast.", dummy_ids), ("hashing maps keys to buckets in constant time.", dummy_ids)],
+        )
+        == "hashing maps keys to buckets in constant time."
+    )
+    profs = _build_specialist_eval_profiles(parse_optimize_for("math=2.0,coding=1.0"), max_specialists=3)
+    assert [name for name, _ in profs[:2]] == ["math", "coding"]
+
+    # 5. Staged GPU offloading interface check (`PromptEncoder.offload_to_cpu`)
+    pe_fb = PromptEncoder(use_hash_fallback=True)
+    pe_fb.offload_to_cpu()
+    pe_fb._ensure_on_device()
+    assert pe_fb.encode(["hello"]).shape == (1, 768)
+
+
+def test_v08_middle_band_depth_and_repaint_block_inpainting() -> None:
+    from mvm.flow_generator import FlowGeneratorConfig, LapeFlowTransformer
+    from mvm.tangent_manifold import (
+        interpolate_expanded_depth_coordinate,
+        partition_expanded_depth_layers,
+    )
+
+    # 1. `l_anchor >= 8` CausalLMs preserve early (`0..3`) and late (`12..15`) circuits 1-to-1
+    anc_map, inter_slots = partition_expanded_depth_layers(16, 20, family="llama")
+    assert len(anc_map) == 16
+    assert inter_slots == [5, 8, 11, 14]
+    for e_i in range(4):
+        assert anc_map[e_i] == e_i
+    for off in range(4):
+        assert anc_map[16 + off] == 12 + off
+    for lt in range(20):
+        alpha = interpolate_expanded_depth_coordinate(lt, 16, 20, family="llama", anchor_slot_to_src=anc_map)
+        if lt in anc_map:
+            assert abs(alpha - float(anc_map[lt])) < 1e-6
+        else:
+            assert 4.0 < alpha < 11.0
+
+    # 2. RePaint masked OT block flow inpainting pins anchor blocks identically to native `L_anchor` ODE
+    torch.manual_seed(91)
+    f_cfg = FlowGeneratorConfig(
+        latent_dim=16,
+        lape_dim=32,
+        prompt_dim=32,
+        max_prompt_tokens=4,
+        d_model=32,
+        num_layers=2,
+        num_heads=4,
+        subspace_rank=8,
+        subspace_layers=2,
+        sliding_block_rank=8,
+        sliding_block_layers=2,
+        eval_cond_dim=7,
+    )
+    gen = LapeFlowTransformer(f_cfg).float().eval()
+    gen.prior_bank["hf_llama_1b"] = {
+        "sliding_blocks": {
+            "bp_id": 0,
+            "r_nb": 4,
+            "r_blk": 6,
+            "anchor_num_layers": 4,
+            "layer_prefix": "base_model.model.model.layers.",
+            "nb_mean": torch.zeros((4, 16), dtype=torch.float32),
+            "nb_basis_vh": torch.eye(4, 64, dtype=torch.float32),
+            "nb_scales": torch.ones(4, dtype=torch.float32),
+            "depth_means": torch.zeros((4, 6, 16), dtype=torch.float32),
+            "blk_basis_vh": torch.eye(6, 96, dtype=torch.float32),
+            "blk_scales": torch.ones(6, dtype=torch.float32),
+        }
+    }
+    p_emb = torch.randn(32, dtype=torch.float32)
+    p_tok = torch.randn(4, 32, dtype=torch.float32)
+    p_msk = torch.ones(4, dtype=torch.bool)
+    ew = torch.tensor([0.2, 0.5, 0.3, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+
+    c_anc = gen.sample_sliding_coordinates(
+        blueprint_name="hf_llama_1b",
+        n_blocks=4,
+        prompt_emb=p_emb,
+        prompt_tokens=p_tok,
+        prompt_mask=p_msk,
+        steps=8,
+        cfg_scale=1.8,
+        seed=123,
+        eval_weights=ew,
+        repaint_inpaint=True,
+    )
+    c_exp = gen.sample_sliding_coordinates(
+        blueprint_name="hf_llama_1b",
+        n_blocks=6,
+        prompt_emb=p_emb,
+        prompt_tokens=p_tok,
+        prompt_mask=p_msk,
+        steps=8,
+        cfg_scale=1.8,
+        seed=123,
+        eval_weights=ew,
+        repaint_inpaint=True,
+    )
+    anc4, inter4 = partition_expanded_depth_layers(4, 6, family="llama")
+    assert float((c_exp[0] - c_anc[0]).abs().max().item()) < 1e-6
+    for lt_s, lg_s in anc4.items():
+        assert float((c_exp[1 + lt_s] - c_anc[1 + lg_s]).abs().max().item()) < 1e-6
+    for lt_i in inter4:
+        assert float(c_exp[1 + lt_i, :6].abs().max().item()) > 1e-4
+
+
+def test_v08_superposition_rank_packing_and_zero_order_subspace_gain() -> None:
+    from transformers import LlamaConfig, Olmo2Config
+    from mvm.outpaint import outpaint_causal_lm, partition_orthogonal_complement_slices
+    from mvm.tangent_manifold import build_tangent_skeleton_state_dict, pack_multi_draw_tangent_sds
+    from mvm.theseus import warm_start_target_from_guide
+
+    # 1. Multi-draw `rank > 12` packing doubles singular rank without double-inflating shared dominant modes
+    torch.manual_seed(104)
+    g_llama_cfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=3,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=128,
+        rms_norm_eps=1e-10,
+    )
+    t_llama_cfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=96,
+        intermediate_size=192,
+        num_hidden_layers=3,
+        num_attention_heads=6,
+        num_key_value_heads=3,
+        head_dim=16,
+        max_position_embeddings=128,
+        rms_norm_eps=1e-10,
+    )
+    skel = build_tangent_skeleton_state_dict(g_llama_cfg, "llama", rank=12)
+    draw1 = {k: torch.randn_like(v) * 0.04 for k, v in skel.items()}
+    draw2 = {k: torch.randn_like(v) * 0.04 for k, v in skel.items()}
+    packed = pack_multi_draw_tangent_sds([draw1, draw2])
+    kb_test = "base_model.model.model.layers.0.mlp.gate_proj.lora_B.weight"
+    ka_test = "base_model.model.model.layers.0.mlp.gate_proj.lora_A.weight"
+    assert packed[kb_test].shape[0] == 24
+    assert packed[ka_test].shape[0] == 24
+    dw_packed = packed[kb_test].T @ packed[ka_test]
+    sv_packed = torch.linalg.svdvals(dw_packed)
+    assert int((sv_packed > 1e-4).sum().item()) >= 20
+    sv1_top = float(torch.linalg.svdvals(draw1[kb_test].T @ draw1[ka_test])[0].item())
+    sv2_top = float(torch.linalg.svdvals(draw2[kb_test].T @ draw2[ka_test])[0].item())
+    assert float(sv_packed[0].item()) <= max(sv1_top, sv2_top) * 1.36
+
+    # 2. SwiGLU & GQA head superposition exact identity at `DeltaW == 0` across Llama & OLMo-2, plus non-linear diversity at `DeltaW != 0`
+    x_ids = torch.tensor([[1, 14, 33, 78, 120]], dtype=torch.long)
+    for fam, gc, tc in [
+        ("llama", g_llama_cfg, t_llama_cfg),
+        (
+            "olmo",
+            Olmo2Config(
+                vocab_size=256,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=3,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+                head_dim=16,
+                max_position_embeddings=128,
+                pad_token_id=0,
+                bos_token_id=1,
+                eos_token_id=2,
+                rms_norm_eps=1e-10,
+            ),
+            Olmo2Config(
+                vocab_size=256,
+                hidden_size=96,
+                intermediate_size=192,
+                num_hidden_layers=3,
+                num_attention_heads=6,
+                num_key_value_heads=6,
+                head_dim=16,
+                max_position_embeddings=128,
+                pad_token_id=0,
+                bos_token_id=1,
+                eos_token_id=2,
+                rms_norm_eps=1e-10,
+            ),
+        ),
+    ]:
+        gm = instantiate_hf_model(gc).float().eval()
+        tm_zero = instantiate_hf_model(tc).float().eval()
+        zero_sp = build_tangent_skeleton_state_dict(gc, fam, rank=12)
+        for zk in zero_sp:
+            zero_sp[zk] = torch.zeros_like(zero_sp[zk])
+        warm_start_target_from_guide(
+            gm,
+            tm_zero,
+            fam,
+            fam,
+            seed=42,
+            specialist_tangent_sds=[zero_sp, zero_sp],
+            superposition_alpha=0.25,
+        )
+        with torch.no_grad():
+            z_diff = float((gm(x_ids).logits - tm_zero(x_ids).logits).abs().max().item())
+        assert z_diff < 2e-4, f"{fam} zero-delta superposition drifted by {z_diff}"
+
+    gm_l = instantiate_hf_model(g_llama_cfg).float().eval()
+    tm_dup = instantiate_hf_model(t_llama_cfg).float().eval()
+    tm_sup = instantiate_hf_model(t_llama_cfg).float().eval()
+    warm_start_target_from_guide(gm_l, tm_dup, "llama", "llama", seed=42)
+    warm_start_target_from_guide(
+        gm_l,
+        tm_sup,
+        "llama",
+        "llama",
+        seed=42,
+        specialist_tangent_sds=[packed, draw2],
+        superposition_alpha=0.24,
+    )
+    # Extra SwiGLU rows (128..191) and extra GQA Q heads (64..95) now carry distinct specialist directions
+    assert (
+        float(
+            (
+                tm_sup.model.layers[0].mlp.gate_proj.weight[128:]
+                - tm_dup.model.layers[0].mlp.gate_proj.weight[128:]
+            )
+            .abs()
+            .max()
+            .item()
+        )
+        > 1e-3
+    )
+    assert (
+        float(
+            (
+                tm_sup.model.layers[0].self_attn.q_proj.weight[64:]
+                - tm_dup.model.layers[0].self_attn.q_proj.weight[64:]
+            )
+            .abs()
+            .max()
+            .item()
+        )
+        > 1e-3
+    )
+
+    # 3. Zero-backprop (`compile_steps=0`) & calibrated (`compile_steps=2`) subspace gain search
+    class _MiniTok:
+        pad_token_id = 0
+        eos_token_id = 2
+        unk_token_id = 3
+        eos_token = "<eos>"
+        pad_token = "<pad>"
+        unk_token = "<unk>"
+        padding_side = "right"
+        chat_template = None
+
+        def convert_tokens_to_ids(self, _s: str) -> int:
+            return 3
+
+        def __call__(self, texts: str | list[str], *, padding: bool = False, truncation: bool = True, max_length: int = 256, add_special_tokens: bool = True, return_tensors: str = "pt") -> dict[str, torch.Tensor]:
+            del truncation, return_tensors
+            batch = [texts] if isinstance(texts, str) else list(texts)
+            rows = [[1] + [4 + (b % 240) for b in t.encode("utf-8")[: max(1, max_length - 2)]] if add_special_tokens else [4 + (b % 240) for b in t.encode("utf-8")[: max(1, max_length - 1)]] for t in batch]
+            rows = [r or [4] for r in rows]
+            max_l = len(rows[0]) if (not padding or len(rows) == 1) else max(len(r) for r in rows)
+            id_mat = [([0] * (max_l - len(r)) + r) if self.padding_side == "left" else (r + [0] * (max_l - len(r))) for r in rows]
+            mask_mat = [([0] * (max_l - len(r)) + [1] * len(r)) if self.padding_side == "left" else ([1] * len(r) + [0] * (max_l - len(r))) for r in rows]
+            return {"input_ids": torch.tensor(id_mat, dtype=torch.long), "attention_mask": torch.tensor(mask_mat, dtype=torch.long)}
+
+        def decode(self, ids: torch.Tensor | list[int], skip_special_tokens: bool = True) -> str:
+            del skip_special_tokens
+            seq = ids.tolist() if torch.is_tensor(ids) else list(ids)
+            return bytes([max(32, min(126, (int(v) - 4) % 95 + 32)) for v in seq if int(v) >= 4]).decode("ascii", errors="ignore") or "ok"
+
+    p_iso_sup, _, _ = partition_orthogonal_complement_slices(64, 96, num_slices=2, seed=42)
+    ref_o0 = tm_sup.model.layers[0].self_attn.o_proj.weight.detach().clone()
+    rep_z = outpaint_causal_lm(
+        guide_lm=None,
+        target_lm=tm_sup,
+        family="llama",
+        tokenizer=_MiniTok(),
+        spec_text="# Spec\n### User\nSolve 2+2\n### Assistant\n4\n---\n",
+        d_guide_override=64,
+        l_guide_override=3,
+        skip_warm_start=True,
+        rank=8,
+        compile_steps=0,
+        num_probes=2,
+        specialist_grafts=[("coding", packed), ("math", draw2)],
+        seed=42,
+        device="cpu",
+    )
+    assert rep_z.compile_steps == 0
+    assert len(rep_z.subspace_gains) == 2
+    dw_z = tm_sup.model.layers[0].self_attn.o_proj.weight.detach() - ref_o0
+    assert float((p_iso_sup.T @ dw_z).abs().max().item()) < 1e-5
+
+
+def test_v08_humaneval_bbh_and_docs_recall_harness() -> None:
+    from transformers import LlamaConfig
+    from mvm.eval_harness import (
+        CAPABILITY_AXES,
+        KNOWN_GATE_KEYS,
+        assemble_humaneval_program,
+        evaluate_docs_recall,
+        extract_bbh_answer,
+        parse_eval_rubric,
+        parse_optimize_for,
+        run_humaneval_check,
+    )
+
+    assert "humaneval" in CAPABILITY_AXES and "bbh" in CAPABILITY_AXES
+    assert len(CAPABILITY_AXES) == 9
+    assert {"humaneval", "bbh", "docs_recall", "docs_exact"}.issubset(KNOWN_GATE_KEYS)
+
+    opt = parse_optimize_for("humaneval=1.0,bbh=1.0")
+    assert opt.shape == (9,)
+    idx_he = CAPABILITY_AXES.index("humaneval")
+    idx_bbh = CAPABILITY_AXES.index("bbh")
+    assert abs(float(opt[idx_he].item()) - 0.5) < 1e-6
+    assert abs(float(opt[idx_bbh].item()) - 0.5) < 1e-6
+
+    rub = parse_eval_rubric("## Eval\n- humaneval: 40%\n- bbh: 55%\n- docs_recall: 75%\n")
+    assert rub is not None
+    assert rub.gates == {"humaneval": 40.0, "bbh": 55.0, "docs_recall": 75.0}
+
+    # 1. HumanEval assembly + sandbox execution (both body continuation and full def re-emission)
+    he_prompt = (
+        "from typing import List\n\n\n"
+        "def double_evens(xs: List[int]) -> List[int]:\n"
+        '    """Double even integers and keep odd integers unchanged."""\n'
+    )
+    he_test = (
+        "def check(candidate):\n"
+        "    assert candidate([1, 2, 3, 4]) == [1, 4, 3, 8]\n"
+        "    assert candidate([]) == []\n"
+    )
+    prog_body = assemble_humaneval_program(
+        he_prompt, "    return [x * 2 if x % 2 == 0 else x for x in xs]\n```\n", "double_evens"
+    )
+    assert run_humaneval_check(prog_body, he_test, "double_evens")
+    prog_redef = assemble_humaneval_program(
+        he_prompt,
+        "def double_evens(xs: List[int]) -> List[int]:\n    return [x * 2 if x % 2 == 0 else x for x in xs]\n",
+        "double_evens",
+    )
+    assert run_humaneval_check(prog_redef, he_test, "double_evens")
+    prog_bad = assemble_humaneval_program(he_prompt, "    return xs\n", "double_evens")
+    assert not run_humaneval_check(prog_bad, he_test, "double_evens")
+
+    # 2. BBH answer extraction across boolean, option, and Yes/No formats
+    assert extract_bbh_answer("Step 1: True and False is False. Answer: False", "boolean_expressions") == "False"
+    assert extract_bbh_answer("Therefore Bob holds Lolita. Answer: (c)", "tracking_shuffled_objects_three_objects") == "(C)"
+    assert extract_bbh_answer("Maya lies so Liam tells the truth. Answer: yes", "web_of_lies") == "Yes"
+
+    # 3. Closed-book `evaluate_docs_recall`
+    class _FixedTok:
+        pad_token_id = 0
+        eos_token_id = 2
+        unk_token_id = 3
+        eos_token = "<eos>"
+        pad_token = "<pad>"
+        unk_token = "<unk>"
+        padding_side = "left"
+        chat_template = None
+
+        def convert_tokens_to_ids(self, _s: str) -> int:
+            return 3
+
+        def __call__(self, texts: str | list[str], *, padding: bool = False, truncation: bool = True, max_length: int = 256, add_special_tokens: bool = True, return_tensors: str = "pt") -> dict[str, torch.Tensor]:
+            del padding, truncation, max_length, add_special_tokens, return_tensors
+            batch = [texts] if isinstance(texts, str) else list(texts)
+            return {
+                "input_ids": torch.tensor([[1, 5, 6] for _ in batch], dtype=torch.long),
+                "attention_mask": torch.ones((len(batch), 3), dtype=torch.long),
+            }
+
+        def decode(self, _ids: Any, skip_special_tokens: bool = True) -> str:
+            del skip_special_tokens
+            return "Use port `8443` with flag `--tls-strict` and error code `ERR_QUORUM_42`."
+
+    tiny_m = instantiate_hf_model(
+        LlamaConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=16,
+            max_position_embeddings=64,
+        )
+    ).float().eval()
+    doc_md = "## Cluster TLS\n- **Quorum Endpoint**: Bind port `8443` with `--tls-strict` (halts with `ERR_QUORUM_42` on split brain).\n"
+    dr_val = evaluate_docs_recall(tiny_m, _FixedTok(), doc_md, split="val", max_new_tokens=4, device="cpu")
+    dr_tst = evaluate_docs_recall(tiny_m, _FixedTok(), doc_md, split="test", max_new_tokens=4, device="cpu")
+    assert dr_val["token_recall_pct"] == 100.0 and dr_val["entry_exact_pct"] == 100.0
+    assert dr_tst["token_recall_pct"] == 100.0 and dr_tst["entry_exact_pct"] == 100.0
+
+    # Multi-function HumanEval prompts preserve helper definitions when the model re-emits `def <entry_point>`
+    multi_he_prompt = (
+        "def is_palindrome(string: str) -> bool:\n"
+        "    return string == string[::-1]\n\n\n"
+        "def make_palindrome(string: str) -> str:\n"
+        '    """Find the shortest palindrome that begins with a supplied string."""\n'
+    )
+    multi_he_gen = (
+        "def make_palindrome(string: str) -> str:\n"
+        "    if not string:\n"
+        "        return ''\n"
+        "    i = 0\n"
+        "    while not is_palindrome(string[i:]):\n"
+        "        i += 1\n"
+        "    return string + string[:i][::-1]\n"
+    )
+    multi_he_test = (
+        "def check(candidate):\n"
+        "    assert candidate('') == ''\n"
+        "    assert candidate('cata') == 'catac'\n"
+    )
+    prog_multi = assemble_humaneval_program(multi_he_prompt, multi_he_gen, "make_palindrome")
+    assert run_humaneval_check(prog_multi, multi_he_test, "make_palindrome")
+
+
+def test_gemma_tied_widening_joint_width_depth_and_32l_eval_head_resampling(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+    from transformers import Gemma3TextConfig, LlamaConfig, Olmo2Config
+
+    from mvm.autoconfig_planner import build_anchor_hf_config, solve_family_topology
+    from mvm.eval_harness import CAPABILITY_AXES, EvalRubric, evaluate_vended_directory_splits, parse_optimize_for
+    from mvm.flow_generator import FlowGeneratorConfig, LapeFlowTransformer
+    from mvm.outpaint import outpaint_causal_lm
+    from mvm.tangent_manifold import partition_expanded_depth_layers
+    from mvm.theseus import warm_start_target_from_guide
+
+    # 1. Scaling `--params` upward never drops pretrained layers or width across all 4 CausalLM families
+    for fam in ("llama", "gemma", "qwen", "olmo"):
+        anc = build_anchor_hf_config(fam)
+        for budget in (2_000_000_000, 3_000_000_000, 4_000_000_000):
+            scaled_cfg = solve_family_topology(fam, target_params=budget)
+            assert int(scaled_cfg.num_hidden_layers) >= int(anc.num_hidden_layers), (
+                f"{fam} @ {budget} dropped layers {anc.num_hidden_layers} -> {scaled_cfg.num_hidden_layers}"
+            )
+            assert int(scaled_cfg.hidden_size) >= int(anc.hidden_size), (
+                f"{fam} @ {budget} dropped width {anc.hidden_size} -> {scaled_cfg.hidden_size}"
+            )
+
+    # 2. ModernBERT expanded depth preserves period-3 (`idx % 3 == 0`) global/local attention alignment
+    mb_anc, _ = partition_expanded_depth_layers(22, 31, family="modernbert")
+    assert len(mb_anc) == 22
+    for slot_t, src_g in mb_anc.items():
+        assert (slot_t % 3 == 0) == (src_g % 3 == 0)
+
+    # 3. Widened Gemma-3 (`tie_word_embeddings=True`, non-integer 2.5x width `64 -> 160` + `6L -> 12L`)
+    # preserves exact step-0 output logits without double `sqrt(d_g / d_t)` attenuation!
+    torch.manual_seed(404)
+    g_gemma_cfg = Gemma3TextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=6,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        query_pre_attn_scalar=16,
+        max_position_embeddings=512,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
+        tie_word_embeddings=True,
+        rms_norm_eps=1e-12,
+    )
+    t_gemma_cfg = Gemma3TextConfig(
+        vocab_size=256,
+        hidden_size=160,
+        intermediate_size=320,
+        num_hidden_layers=12,
+        num_attention_heads=10,
+        num_key_value_heads=5,
+        head_dim=16,
+        query_pre_attn_scalar=16,
+        max_position_embeddings=512,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
+        tie_word_embeddings=True,
+        rms_norm_eps=1e-12,
+    )
+    g_gemma = instantiate_hf_model(g_gemma_cfg).float().eval()
+    t_gemma = instantiate_hf_model(t_gemma_cfg).float().eval()
+    warm_start_target_from_guide(g_gemma, t_gemma, "gemma", "gemma", seed=404)
+    x_ids = torch.tensor([[2, 19, 41, 88, 123]], dtype=torch.long)
+    with torch.no_grad():
+        lg_g = g_gemma(x_ids).logits
+        lg_t = t_gemma(x_ids).logits
+    assert float((lg_g - lg_t).abs().max().item()) < 2e-5
+
+    # 4. Simultaneous width + depth expansion (`64 -> 96`, `4L -> 6L`) unlocks interstitial layers on BOTH pre-norm & post-norm
+    class _MiniTok:
+        pad_token_id = 0
+        eos_token_id = 2
+        unk_token_id = 3
+        eos_token = "<eos>"
+        pad_token = "<pad>"
+        unk_token = "<unk>"
+        padding_side = "right"
+        chat_template = None
+
+        def convert_tokens_to_ids(self, _s: str) -> int:
+            return 3
+
+        def __call__(self, texts: str | list[str], *, padding: bool = False, truncation: bool = True, max_length: int = 256, add_special_tokens: bool = True, return_tensors: str = "pt") -> dict[str, torch.Tensor]:
+            del truncation, return_tensors
+            batch = [texts] if isinstance(texts, str) else list(texts)
+            rows = [[1] + [4 + (b % 220) for b in t.encode("utf-8")[: max(1, max_length - 2)]] if add_special_tokens else [4 + (b % 220) for b in t.encode("utf-8")[: max(1, max_length - 1)]] for t in batch]
+            rows = [r or [4] for r in rows]
+            max_l = len(rows[0]) if (not padding or len(rows) == 1) else max(len(r) for r in rows)
+            id_mat = [([0] * (max_l - len(r)) + r) if self.padding_side == "left" else (r + [0] * (max_l - len(r))) for r in rows]
+            mask_mat = [([0] * (max_l - len(r)) + [1] * len(r)) if self.padding_side == "left" else ([1] * len(r) + [0] * (max_l - len(r))) for r in rows]
+            return {"input_ids": torch.tensor(id_mat, dtype=torch.long), "attention_mask": torch.tensor(mask_mat, dtype=torch.long)}
+
+        def decode(self, ids: Any, skip_special_tokens: bool = True) -> str:
+            del skip_special_tokens
+            seq = ids.tolist() if hasattr(ids, "tolist") else list(ids)
+            return "".join(chr(97 + (int(i) % 26)) for i in seq if int(i) > 3) or "ok"
+
+    spec_joint = "Concise Python assistant.\n\n### User\n Compute 3 + 4.\n### Assistant\n7\n---\n"
+    g_ll = instantiate_hf_model(
+        LlamaConfig(vocab_size=256, hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2, head_dim=16, max_position_embeddings=512, pad_token_id=0, bos_token_id=1, eos_token_id=2)
+    ).float().eval()
+    t_ll = instantiate_hf_model(
+        LlamaConfig(vocab_size=256, hidden_size=96, intermediate_size=192, num_hidden_layers=6, num_attention_heads=6, num_key_value_heads=3, head_dim=16, max_position_embeddings=512, pad_token_id=0, bos_token_id=1, eos_token_id=2)
+    ).float().eval()
+    rep_joint_ll = outpaint_causal_lm(
+        guide_lm=g_ll,
+        target_lm=t_ll,
+        family="llama",
+        tokenizer=_MiniTok(),
+        spec_text=spec_joint,
+        rank=4,
+        compile_steps=1,
+        num_probes=1,
+        recursive_rounds=2,
+        use_consensus_verification=False,
+        seed=51,
+        device="cpu",
+    )
+    assert rep_joint_ll.recursive_rounds == 3  # 2 width slices + 1 interstitial depth round
+    _, inter_ll = partition_expanded_depth_layers(4, 6, family="llama")
+    assert any(
+        float(t_ll.model.layers[li].mlp.down_proj.weight.abs().max().item()) > 1e-6
+        for li in inter_ll
+    )
+
+    g_ol = instantiate_hf_model(
+        Olmo2Config(vocab_size=256, hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=4, max_position_embeddings=512, pad_token_id=0, bos_token_id=1, eos_token_id=2)
+    ).float().eval()
+    t_ol = instantiate_hf_model(
+        Olmo2Config(vocab_size=256, hidden_size=96, intermediate_size=192, num_hidden_layers=6, num_attention_heads=6, num_key_value_heads=6, max_position_embeddings=512, pad_token_id=0, bos_token_id=1, eos_token_id=2)
+    ).float().eval()
+    rep_joint_ol = outpaint_causal_lm(
+        guide_lm=g_ol,
+        target_lm=t_ol,
+        family="olmo",
+        tokenizer=_MiniTok(),
+        spec_text=spec_joint,
+        rank=4,
+        compile_steps=1,
+        num_probes=1,
+        recursive_rounds=2,
+        use_consensus_verification=False,
+        seed=52,
+        device="cpu",
+    )
+    assert rep_joint_ol.recursive_rounds == 3
+    # Non-interstitial post-norms must stay constant within each residue class mod 64
+    pnorm0 = t_ol.model.layers[0].post_feedforward_layernorm.weight.detach()
+    for r_c in range(32):
+        assert abs(float(pnorm0[r_c] - pnorm0[r_c + 64])) < 1e-6
+
+    # Gemma-3 joint width+depth outpainting applies scalar post-norm variance compensation while preserving exact residue-class symmetry!
+    rep_joint_gm = outpaint_causal_lm(
+        guide_lm=g_gemma,
+        target_lm=t_gemma,
+        family="gemma",
+        tokenizer=_MiniTok(),
+        spec_text=spec_joint,
+        skip_warm_start=True,
+        rank=4,
+        compile_steps=1,
+        num_probes=1,
+        recursive_rounds=2,
+        use_consensus_verification=False,
+        seed=53,
+        device="cpu",
+    )
+    assert rep_joint_gm.recursive_rounds == 3
+    gpnorm0 = t_gemma.model.layers[0].post_feedforward_layernorm.weight.detach()
+    for idx_j in range(160):
+        assert abs(float(gpnorm0[idx_j] - gpnorm0[idx_j % 64])) < 1e-6
+
+    # 5. `LatentEvalHead` 32L (`1 + 32 = 33 > 29`) block resampling + `9 <-> 7` semantic axis mapping
+    gen7 = LapeFlowTransformer(
+        FlowGeneratorConfig(
+            latent_dim=16,
+            lape_dim=16,
+            prompt_dim=32,
+            d_model=32,
+            num_layers=1,
+            num_heads=2,
+            subspace_rank=8,
+            subspace_layers=1,
+            sliding_block_rank=8,
+            sliding_block_layers=1,
+            max_blueprints=4,
+            eval_cond_dim=7,
+        )
+    ).eval()
+    assert gen7.latent_eval_head is not None
+    with torch.no_grad():
+        nn.init.normal_(gen7.latent_eval_head.net[-1].weight, std=0.1)
+    gen7.prior_bank["hf_llama_1b"] = {
+        "sliding_blocks": {
+            "bp_id": 0,
+            "anchor_num_layers": 16,
+            "depth_means": torch.zeros(16, 8),
+        }
+    }
+    gen7.prior_bank["hf_qwen_1b"] = {
+        "sliding_blocks": {
+            "bp_id": 1,
+            "anchor_num_layers": 28,
+            "depth_means": torch.zeros(28, 8),
+        }
+    }
+    v9 = parse_optimize_for("tool_active=1,ifeval=1")
+    assert v9.shape == (9,) and len(CAPABILITY_AXES) == 9
+    v7_aligned = gen7._align_eval_vec(v9, device=torch.device("cpu"), dtype=torch.float32)
+    assert v7_aligned.shape == (7,)
+    # `tool_active` (v0.7 idx 3) and `ifeval` (v0.7 idx 5) each preserve 0.5 weight!
+    assert abs(float(v7_aligned[3].item()) - 0.5) < 1e-6
+    assert abs(float(v7_aligned[5].item()) - 0.5) < 1e-6
+
+    # Area-pooled 32L trajectory evaluates identically on `LatentEvalHead` to its 16L anchor & backprops to all 32 blocks!
+    glob_1 = torch.randn(1, 1, 8)
+    blks_16 = torch.linspace(-1.0, 1.0, 16).view(1, 16, 1).expand(1, 16, 8).clone()
+    blks_32 = blks_16.repeat_interleave(2, dim=1).clone().requires_grad_(True)
+    seq_16 = torch.cat([glob_1, blks_16], dim=1)
+    seq_32 = torch.cat([glob_1, blks_32], dim=1)
+    pred_16 = gen7.predict_latent_eval_delta(
+        seq_16, torch.ones(1), torch.zeros(1, dtype=torch.long), window_valid_mask=torch.ones(1, 17, dtype=torch.bool)
+    )
+    pred_32 = gen7.predict_latent_eval_delta(
+        seq_32, torch.ones(1), torch.zeros(1, dtype=torch.long)
+    )
+    assert torch.allclose(pred_16, pred_32, atol=1e-5)
+    pred_32.sum().backward()
+    assert blks_32.grad is not None and bool((blks_32.grad.abs().sum(dim=-1) > 0).all().item())
+
+    # 6. Moved checkpoint directory with bare basename `docs_files` never crashes `evaluate_vended_directory_splits`
+    doc_md_local = "## Cluster TLS\n- **Quorum Endpoint**: Bind port `8443` with `--tls-strict` (halts with `ERR_QUORUM_42` on split brain).\n"
+
+    class _LocalDocTok:
+        pad_token_id = 0
+        eos_token_id = 2
+        unk_token_id = 3
+        eos_token = "<eos>"
+        pad_token = "<pad>"
+        unk_token = "<unk>"
+        padding_side = "left"
+        chat_template = None
+
+        def convert_tokens_to_ids(self, _s: str) -> int:
+            return 3
+
+        def __call__(self, texts: str | list[str], *, padding: bool = False, truncation: bool = True, max_length: int = 256, add_special_tokens: bool = True, return_tensors: str = "pt") -> dict[str, torch.Tensor]:
+            del padding, truncation, max_length, add_special_tokens, return_tensors
+            batch = [texts] if isinstance(texts, str) else list(texts)
+            return {
+                "input_ids": torch.tensor([[1, 5, 6] for _ in batch], dtype=torch.long),
+                "attention_mask": torch.ones((len(batch), 3), dtype=torch.long),
+            }
+
+        def decode(self, _ids: Any, skip_special_tokens: bool = True) -> str:
+            del skip_special_tokens
+            return "Use port `8443` with flag `--tls-strict` and error code `ERR_QUORUM_42`."
+
+    moved_dir = tmp_path / "moved_vended_llm"
+    moved_dir.mkdir()
+    tiny_cfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=64,
+    )
+    tiny_cfg.save_pretrained(moved_dir)
+    tiny_v_m = instantiate_hf_model(tiny_cfg).float().eval()
+    save_file(tiny_v_m.state_dict(), moved_dir / "model.safetensors")
+    (moved_dir / "mvm_docs_context.md").write_text(doc_md_local, encoding="utf-8")
+    (moved_dir / "mvm_metadata.json").write_text(
+        json.dumps(
+            {
+                "hf_family": "llama",
+                "topology": {"hidden_size": 32, "layers": 2},
+                "outpaint": {"docs_files": ["nonexistent_subdir/endpoints.md"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    import mvm.eval_harness as eh_mod
+
+    orig_loader = eh_mod._load_model_dir_for_eval
+    eh_mod._load_model_dir_for_eval = lambda *_a, **_kw: (tiny_v_m, _LocalDocTok(), "llm", [])
+    try:
+        rep_moved = evaluate_vended_directory_splits(
+            moved_dir,
+            rubric=EvalRubric(gates={"docs_recall": 90.0}),
+            splits=("val",),
+            device="cpu",
+        )
+    finally:
+        eh_mod._load_model_dir_for_eval = orig_loader
+    assert rep_moved["val"]["passed"] is True
+    assert rep_moved["val"]["metrics"]["docs_recall"] == 100.0
+
+    # 7. Gemma-3 6-layer hybrid RoPE epoch snapping (`26 + 6k`) & phase-matched interstitial Q/K + post-norm mapping
+    from mvm.autoconfig_planner import build_anchor_hf_config, solve_family_topology
+    from mvm.outpaint import _select_phase_matched_anchor_depth
+    from mvm.tangent_manifold import interpolate_expanded_depth_coordinate, partition_expanded_depth_layers
+
+    anc_g = build_anchor_hf_config("gemma")
+    for p_budget in (2_000_000_000, 3_000_000_000, 4_000_000_000):
+        cfg_g_scaled = solve_family_topology("gemma", target_params=p_budget)
+        assert cfg_g_scaled.num_hidden_layers >= 26
+        assert (cfg_g_scaled.num_hidden_layers - 26) % 6 == 0
+        assert cfg_g_scaled.num_attention_heads * cfg_g_scaled.head_dim <= cfg_g_scaled.hidden_size
+    cfg_g_1792 = solve_family_topology("gemma", target_layers=38, target_hidden_size=1792)
+    assert cfg_g_1792.num_attention_heads == 4 and cfg_g_1792.num_key_value_heads == 1
+    for l_exp in (32, 38, 44):
+        cfg_exp = solve_family_topology("gemma", target_layers=l_exp)
+        anc_map_g, inter_g = partition_expanded_depth_layers(26, l_exp, family="gemma")
+        anchored_set = set(anc_map_g.keys())
+        for lt_i in inter_g:
+            alpha_g = interpolate_expanded_depth_coordinate(
+                lt_i, 26, l_exp, family="gemma3_text", anchor_slot_to_src=anc_map_g
+            )
+            lg_i = int(round(alpha_g))
+            assert cfg_exp.layer_types[lt_i] == anc_g.layer_types[lg_i], (
+                f"RoPE type mismatch at L={l_exp} slot {lt_i} ({cfg_exp.layer_types[lt_i]}) -> src {lg_i} ({anc_g.layer_types[lg_i]})"
+            )
+            matched_anc = _select_phase_matched_anchor_depth(lt_i, anchored_set, "gemma3_text")
+            assert cfg_exp.layer_types[lt_i] == cfg_exp.layer_types[matched_anc]
+
+
+
+
+
+
 
 

@@ -251,12 +251,16 @@ class ThetaVerifier:
         is_peft_lora = any(k.endswith(".lora_A.weight") for k in eval_sd)
         force_native = total_float_params > 15_000_000 or is_peft_lora
 
-        z_reencoded, prep = self.bridge.encode_single_window(
-            eval_sd, pad_to_window=pad_to_window, force_native_windows=force_native
-        )
-        sd_roundtrip = self.bridge.decode_single_window(
-            z_reencoded, prep, force_native_windows=force_native
-        )
+        try:
+            z_reencoded, prep = self.bridge.encode_single_window(
+                eval_sd, pad_to_window=pad_to_window, force_native_windows=force_native
+            )
+            sd_roundtrip = self.bridge.decode_single_window(
+                z_reencoded, prep, force_native_windows=force_native
+            )
+        finally:
+            if hasattr(self.bridge, "offload_to_cpu"):
+                self.bridge.offload_to_cpu()
 
         z_valid = z_reencoded[: prep.n_valid_tokens].float()
         pooled_128 = z_valid.mean(dim=0)

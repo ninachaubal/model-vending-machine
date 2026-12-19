@@ -1,7 +1,7 @@
-"""Built-in validation/test-isolated evaluation harness for Model Vending Machine (mvm v0.7).
+"""Built-in validation/test-isolated evaluation harness for Model Vending Machine (mvm v0.8).
 
 Provides:
-  1. 7-axis capability profiling (`CAPABILITY_AXES`) on deterministic `val` slices for eval-steered
+  1. 9-axis capability profiling (`CAPABILITY_AXES`) on deterministic `val` slices for eval-steered
      latent flow routing (`--optimize-for`, `--arch auto`).
   2. Strict `val` (even-indexed items) vs. locked `test` (odd-indexed items) isolation across:
      - Causal LM benchmarks: `ARC-Easy`, `ARC-Challenge`, `PIQA`, `HellaSwag`, `MBPP-Sanitized` (`pass@1`),
@@ -54,7 +54,9 @@ from .large_loaders import maybe_load_large_causal_lm, mem_available_gb, unload_
 CAPABILITY_AXES: tuple[str, ...] = (
     "mc_reasoning",
     "coding",
+    "humaneval",
     "math",
+    "bbh",
     "tool_active",
     "tool_abstain",
     "ifeval",
@@ -64,20 +66,27 @@ CAPABILITY_AXES: tuple[str, ...] = (
 _AXIS_ALIASES: dict[str, list[str]] = {
     "mc": ["mc_reasoning"],
     "mc_reasoning": ["mc_reasoning"],
-    "reasoning": ["mc_reasoning", "math"],
+    "reasoning": ["mc_reasoning", "math", "bbh"],
     "arc": ["mc_reasoning"],
     "arc_easy": ["mc_reasoning"],
     "arc_challenge": ["mc_reasoning"],
     "piqa": ["mc_reasoning"],
     "hellaswag": ["mc_reasoning"],
     "science": ["mc_reasoning"],
-    "code": ["coding"],
-    "coding": ["coding"],
-    "python": ["coding"],
+    "code": ["coding", "humaneval"],
+    "coding": ["coding", "humaneval"],
+    "python": ["coding", "humaneval"],
     "mbpp": ["coding"],
+    "humaneval": ["humaneval"],
+    "human_eval": ["humaneval"],
     "math": ["math"],
     "gsm8k": ["math"],
     "gsm8k_strict": ["math"],
+    "bbh": ["bbh"],
+    "bigbench": ["bbh"],
+    "logic": ["bbh"],
+    "deduction": ["bbh"],
+    "algorithmic": ["bbh", "coding"],
     "tool": ["tool_active", "tool_abstain"],
     "tools": ["tool_active", "tool_abstain"],
     "tool_json": ["tool_active", "tool_abstain"],
@@ -114,7 +123,7 @@ _DATASET_CACHE: dict[tuple[str, ...], Any] = {}
 
 
 def parse_optimize_for(raw: str | list[str] | dict[str, float] | None) -> torch.Tensor:
-    """Convert `--optimize-for` string/dict into a `[7]` float32 emphasis vector aligned with `CAPABILITY_AXES`."""
+    """Convert `--optimize-for` string/dict into a `[9]` float32 emphasis vector aligned with `CAPABILITY_AXES`."""
     vec = torch.zeros(len(CAPABILITY_AXES), dtype=torch.float32)
     if raw is None:
         return vec
@@ -150,7 +159,7 @@ def parse_optimize_for(raw: str | list[str] | dict[str, float] | None) -> torch.
 
 
 def infer_optimize_for_from_text(spec_text: str, rubric: "EvalRubric | None" = None) -> torch.Tensor:
-    """Infer a `[7]` capability emphasis vector from an `EvalRubric` (if given) or specification text."""
+    """Infer a `[9]` capability emphasis vector from an `EvalRubric` (if given) or specification text."""
     if rubric is not None and rubric.gates:
         v = parse_optimize_for({k: 1.0 for k in rubric.gates})
         if float(v.abs().sum().item()) > 1e-6:
@@ -162,9 +171,12 @@ def infer_optimize_for_from_text(spec_text: str, rubric: "EvalRubric | None" = N
     if any(w in low for w in ("abstain", "missing required", "do not guess", "never hallucinate", "clarify")):
         scores["tool_abstain"] = 0.85
     if any(w in low for w in ("python", "def ", "algorithm", "time complexity", "pytest", "rust", "sql")):
-        scores["coding"] = 1.0
+        scores["coding"] = 0.65
+        scores["humaneval"] = 0.65
     if any(w in low for w in ("math", "arithmetic", "equation", "theorem", "proof", "####")):
         scores["math"] = 0.9
+    if any(w in low for w in ("deductive", "boolean", "logic", "state tracking", "step by step", "algorithm")):
+        scores["bbh"] = 0.75
     if any(w in low for w in ("strict format", "bullet", "no comma", "constraint", "json only", "rfc-8259")):
         scores["ifeval"] = 0.8
     if any(w in low for w in ("concise", "brief", "no filler", "one sentence", "terse", "compact")):
@@ -674,6 +686,339 @@ def evaluate_mbpp(
         "prefix_16_pass_at_1_pct": round(100.0 * passed_16 / float(max(1, min(16, len(rows)))), 2),
         "avg_generated_tokens": avg_toks,
         "sample_failures": failures,
+    }
+
+
+HUMANEVAL_ONESHOT_PREFIX = '''Complete the Python function body so it passes all unit tests.
+
+```python
+from typing import List
+
+
+def clamp_unit(value: float) -> float:
+    """Clamp a floating-point value into the closed unit interval [0.0, 1.0].
+    >>> clamp_unit(-0.25)
+    0.0
+    >>> clamp_unit(0.65)
+    0.65
+    >>> clamp_unit(2.4)
+    1.0
+    """
+    return min(1.0, max(0.0, value))
+```
+
+'''
+
+
+def assemble_humaneval_program(prompt_prefix: str, gen_text: str, entry_point: str) -> str:
+    """Combine `HumanEval` function header + docstring with either an indented body completion or a re-emitted `def`."""
+    raw = gen_text.split("```")[0]
+    for marker in ("\n# Example", "\nif __name__", "\nassert ", "\ndef check("):
+        if marker in raw:
+            raw = raw.split(marker, 1)[0]
+
+    # If the model wrapped its answer in a fenced ```python block, recover that block
+    if not raw.strip() and "```" in gen_text:
+        m_f = re.search(r"```(?:python)?\s*\n(.*?)```", gen_text, flags=re.DOTALL)
+        if m_f:
+            raw = m_f.group(1)
+
+    ep_pat = rf"(?m)^\s*def\s+{re.escape(entry_point)}\s*\("
+    if re.search(ep_pat, raw):
+        m_ep = re.search(ep_pat, prompt_prefix)
+        if m_ep is not None:
+            preamble = prompt_prefix[: m_ep.start()].rstrip()
+            if preamble:
+                return preamble + "\n\n" + raw.strip() + "\n"
+            return raw.strip() + "\n"
+        import_lines = [
+            ln
+            for ln in prompt_prefix.splitlines()
+            if ln.strip().startswith(("import ", "from "))
+        ]
+        return ("\n".join(import_lines) + "\n\n" + raw.strip() + "\n").lstrip()
+
+    # Trim any trailing top-level definitions/prose at column 0 after at least one indented body line
+    body_lines: list[str] = []
+    saw_body = False
+    for ln in raw.splitlines():
+        if not ln.strip():
+            body_lines.append("")
+            continue
+        is_indented = ln.startswith((" ", "\t"))
+        if not saw_body:
+            if not is_indented:
+                ln = "    " + ln
+            saw_body = True
+            body_lines.append(ln)
+        else:
+            if is_indented:
+                body_lines.append(ln)
+            else:
+                break
+    body = "\n".join(body_lines).rstrip()
+    if not body:
+        body = "    return None"
+    prefix = prompt_prefix if prompt_prefix.endswith("\n") else (prompt_prefix + "\n")
+    return prefix + body + "\n"
+
+
+def run_humaneval_check(
+    program_str: str,
+    test_code: str,
+    entry_point: str,
+    *,
+    timeout_s: float = 2.5,
+) -> bool:
+    if not program_str or f"def {entry_point}" not in program_str:
+        return False
+    script = f"{program_str}\n{test_code}\ncheck({entry_point})\n"
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+        tf.write(script)
+        tf_path = tf.name
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", tf_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s,
+            check=False,
+        )
+        return proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+    finally:
+        Path(tf_path).unlink(missing_ok=True)
+
+
+def evaluate_humaneval(
+    model: nn.Module,
+    tok: Any,
+    *,
+    split: str = "val",
+    limit: int | None = 82,
+    batch_size: int = 12,
+    max_new_tokens: int = 176,
+    device: torch.device | str | None = None,
+) -> dict[str, Any]:
+    """Evaluate zero/1-shot Python synthesis on `openai/openai_humaneval` (`82` `val`, `82` locked `test`)."""
+    all_rows = _load_parquet_cached(
+        "openai/openai_humaneval", "openai_humaneval/test-00000-of-00001.parquet", "main"
+    )
+    rows = _split_slice(all_rows, split=split, limit=limit)
+    prompts = [f"{HUMANEVAL_ONESHOT_PREFIX}```python\n{r['prompt']}" for r in rows]
+    gens, avg_toks = batched_greedy_generate(
+        model,
+        tok,
+        prompts,
+        max_new_tokens=max_new_tokens,
+        batch_size=batch_size,
+        stop_markers=("```\n", "```", "\nif __name__", "<|eot_id|>", "<|im_end|>", "<end_of_turn>"),
+        device=device,
+    )
+    passed = 0
+    passed_16 = 0
+    failures: list[dict[str, Any]] = []
+    for idx_r, (r, g) in enumerate(zip(rows, gens)):
+        prog = assemble_humaneval_program(str(r["prompt"]), g, str(r["entry_point"]))
+        ok = run_humaneval_check(prog, str(r["test"]), str(r["entry_point"]))
+        if ok:
+            passed += 1
+            if idx_r < 16:
+                passed_16 += 1
+        elif len(failures) < 5:
+            failures.append({"task_id": r["task_id"], "entry_point": r["entry_point"], "generated": g[:200]})
+    return {
+        "split": split,
+        "n": len(rows),
+        "pass_at_1_pct": round(100.0 * passed / float(max(1, len(rows))), 2),
+        "prefix_16_pass_at_1_pct": round(100.0 * passed_16 / float(max(1, min(16, len(rows)))), 2),
+        "avg_generated_tokens": avg_toks,
+        "sample_failures": failures,
+    }
+
+
+BBH_DEFAULT_SUBSETS: tuple[str, ...] = (
+    "boolean_expressions",
+    "logical_deduction_three_objects",
+    "tracking_shuffled_objects_three_objects",
+    "web_of_lies",
+)
+
+_BBH_FEWSHOT_BY_SUBSET: dict[str, str] = {
+    "boolean_expressions": (
+        "Evaluate the boolean expression step by step and end with `Answer: True` or `Answer: False`.\n\n"
+        "Q: not ( True and ( not True ) ) is\n"
+        "A: not True is False, so ( True and False ) is False; not ( False ) is True. Answer: True\n\n"
+        "Q: ( False or not False ) and ( not True ) is\n"
+        "A: not False is True, so ( False or True ) is True; not True is False; True and False is False. Answer: False\n\n"
+    ),
+    "logical_deduction_three_objects": (
+        "Solve the ordering puzzle step by step and end with `Answer: (A)`, `Answer: (B)`, or `Answer: (C)`.\n\n"
+        "Q: On a shelf, there are three books: a red book, a green book, and a blue book. "
+        "The blue book is to the right of the red book. The red book is to the right of the green book.\n"
+        "Options:\n(A) The red book is the leftmost\n(B) The green book is the leftmost\n(C) The blue book is the leftmost\n"
+        "A: From left to right the order is green, red, blue. So the leftmost is green. Answer: (B)\n\n"
+    ),
+    "tracking_shuffled_objects_three_objects": (
+        "Track each swap step by step and end with `Answer: (A)`, `Answer: (B)`, or `Answer: (C)`.\n\n"
+        "Q: Alice, Bob, and Claire start with: Alice has red, Bob has blue, Claire has green. "
+        "First, Alice and Bob swap. Then, Bob and Claire swap. At the end, Bob has\n"
+        "Options:\n(A) red\n(B) blue\n(C) green\n"
+        "A: After Alice and Bob swap: Alice=blue, Bob=red, Claire=green. After Bob and Claire swap: Bob=green, Claire=red. Answer: (C)\n\n"
+    ),
+    "web_of_lies": (
+        "Trace truth values step by step and end with `Answer: Yes` or `Answer: No`.\n\n"
+        "Q: Question: Ryan tells the truth. Maya says Ryan lies. Liam says Maya lies. Does Liam tell the truth?\n"
+        "A: Ryan=True. Maya says Ryan lies -> Maya=False. Liam says Maya lies -> Liam=True. Answer: Yes\n\n"
+    ),
+}
+
+
+def extract_bbh_answer(reply: str, subset: str) -> str | None:
+    s = reply.strip()
+    if subset == "boolean_expressions":
+        m = re.search(r"(?i)Answer\s*:\s*(True|False)\b", s)
+        if m:
+            return m.group(1).capitalize()
+        tokens = re.findall(r"\b(True|False)\b", s, flags=re.IGNORECASE)
+        return tokens[-1].capitalize() if tokens else None
+    if subset == "web_of_lies":
+        m = re.search(r"(?i)Answer\s*:\s*(Yes|No)\b", s)
+        if m:
+            return m.group(1).capitalize()
+        tokens = re.findall(r"\b(Yes|No)\b", s, flags=re.IGNORECASE)
+        return tokens[-1].capitalize() if tokens else None
+    m_opt = re.search(r"(?i)Answer\s*:\s*\(?([A-E])\)?", s)
+    if m_opt:
+        return f"({m_opt.group(1).upper()})"
+    opts = re.findall(r"\(([A-E])\)", s)
+    return f"({opts[-1].upper()})" if opts else None
+
+
+def evaluate_bbh(
+    model: nn.Module,
+    tok: Any,
+    *,
+    split: str = "val",
+    subsets: tuple[str, ...] = BBH_DEFAULT_SUBSETS,
+    per_task_limit: int | None = 25,
+    batch_size: int = 16,
+    max_new_tokens: int = 96,
+    device: torch.device | str | None = None,
+) -> dict[str, Any]:
+    """Evaluate multi-step algorithmic & state-tracking deduction across `lukaemon/bbh` (`val`/`test` isolated)."""
+    per_task: dict[str, dict[str, Any]] = {}
+    accs: list[float] = []
+    prefix_10_accs: list[float] = []
+
+    for sub in subsets:
+        all_rows = _load_parquet_cached("lukaemon/bbh", f"{sub}/test-00000-of-00001.parquet", "main")
+        rows = _split_slice(all_rows, split=split, limit=per_task_limit)
+        fewshot = _BBH_FEWSHOT_BY_SUBSET.get(sub, "")
+        prompts = [f"{fewshot}Q: {str(r['input']).strip()}\nA:" for r in rows]
+        gens, _ = batched_greedy_generate(
+            model,
+            tok,
+            prompts,
+            max_new_tokens=max_new_tokens,
+            batch_size=batch_size,
+            stop_markers=("\n\nQ:", "\nQ:", "<|eot_id|>", "<|im_end|>", "<end_of_turn>"),
+            device=device,
+        )
+        hits = 0
+        hits_10 = 0
+        for idx_r, (r, g) in enumerate(zip(rows, gens)):
+            pred = extract_bbh_answer(g, sub)
+            gold = str(r["target"]).strip()
+            if pred is not None and pred.lower() == gold.lower():
+                hits += 1
+                if idx_r < 10:
+                    hits_10 += 1
+        acc_pct = round(100.0 * hits / float(max(1, len(rows))), 2)
+        p10_pct = round(100.0 * hits_10 / float(max(1, min(10, len(rows)))), 2)
+        per_task[sub] = {"n": len(rows), "exact_match_pct": acc_pct, "prefix_10_exact_match_pct": p10_pct}
+        accs.append(acc_pct)
+        prefix_10_accs.append(p10_pct)
+
+    return {
+        "split": split,
+        "tasks": per_task,
+        "bbh_avg_acc_pct": round(sum(accs) / float(max(1, len(accs))), 2),
+        "profile_matched_acc_pct": round(sum(prefix_10_accs) / float(max(1, len(prefix_10_accs))), 2),
+    }
+
+
+def evaluate_docs_recall(
+    model: nn.Module,
+    tok: Any,
+    docs_text: str,
+    *,
+    split: str = "val",
+    max_entries: int = 40,
+    batch_size: int = 12,
+    max_new_tokens: int = 96,
+    device: torch.device | str | None = None,
+) -> dict[str, Any]:
+    """Closed-book zero-context evaluation of `--docs` facts absorbed into model weights (`system_spec=None`)."""
+    from .outpaint import parse_atomic_doc_entries
+
+    entries = parse_atomic_doc_entries(docs_text, max_entries=max_entries)
+    if not entries:
+        return {"split": split, "n_entries": 0, "token_recall_pct": 100.0, "entry_exact_pct": 100.0}
+
+    prompts: list[str] = []
+    for ent in entries:
+        if split == "test":
+            q_str = (
+                f"Without consulting external documents, provide the exact technical values, "
+                f"identifiers, thresholds, and command syntax for {ent['topic']} ({ent['context_title']})."
+            )
+        else:
+            q_str = (
+                f"Summarize the exact configuration values, error codes, and CLI syntax "
+                f"specified for {ent['topic']} in {ent['context_title']}."
+            )
+        prompts.append(_format_chat_or_plain(tok, q_str, system_spec=None))
+
+    replies, avg_toks = batched_greedy_generate(
+        model,
+        tok,
+        prompts,
+        max_new_tokens=max_new_tokens,
+        batch_size=batch_size,
+        device=device,
+    )
+    tok_hits = 0
+    tok_tot = 0
+    exact_entries = 0
+    per_entry: list[dict[str, Any]] = []
+    for ent, rep in zip(entries, replies):
+        chks = list(ent["check_tokens"])
+        low_rep = rep.lower()
+        matched = [ct for ct in chks if ct.lower() in low_rep]
+        tok_hits += len(matched)
+        tok_tot += len(chks)
+        all_ok = len(matched) == len(chks)
+        if all_ok:
+            exact_entries += 1
+        per_entry.append(
+            {
+                "topic": ent["topic"],
+                "check_tokens": chks,
+                "matched_tokens": matched,
+                "exact": all_ok,
+            }
+        )
+
+    return {
+        "split": split,
+        "n_entries": len(entries),
+        "total_check_tokens": tok_tot,
+        "token_recall_pct": round(100.0 * tok_hits / float(max(1, tok_tot)), 2),
+        "entry_exact_pct": round(100.0 * exact_entries / float(max(1, len(entries))), 2),
+        "avg_generated_tokens": avg_toks,
+        "entries": per_entry[:12],
     }
 
 
@@ -1623,13 +1968,18 @@ def evaluate_ifeval(
     prompt_hits = 0
     inst_hits = 0
     inst_total = 0
+    inst_hits_16 = 0
+    inst_total_16 = 0
     failures: list[dict[str, Any]] = []
-    for it, rep in zip(items, replies):
+    for idx_i, (it, rep) in enumerate(zip(items, replies)):
         iids = list(it["instruction_id_list"])
         kws = list(it["kwargs"])
         outcomes = [verify_ifeval_instruction(rep, iid, kw) for iid, kw in zip(iids, kws)]
         inst_hits += sum(int(x) for x in outcomes)
         inst_total += len(outcomes)
+        if idx_i < 16:
+            inst_hits_16 += sum(int(x) for x in outcomes)
+            inst_total_16 += len(outcomes)
         all_ok = all(outcomes)
         prompt_hits += int(all_ok)
         if not all_ok and len(failures) < 5:
@@ -1640,6 +1990,7 @@ def evaluate_ifeval(
         "n_prompts": len(items),
         "n_instructions": inst_total,
         "prompt_strict_acc_pct": round(100.0 * prompt_hits / float(max(1, len(items))), 2),
+        "prefix_16_inst_strict_acc_pct": round(100.0 * inst_hits_16 / float(max(1, inst_total_16)), 2),
         "inst_strict_acc_pct": round(100.0 * inst_hits / float(max(1, inst_total)), 2),
         "avg_generated_tokens": avg_toks,
         "sample_failures": failures,
@@ -1971,7 +2322,7 @@ def evaluate_whisper_esc50_wav(
 
 
 # =============================================================================
-# 7. Fast 7-Axis Capability Profiler (`val` Slice Only, ~12-16s per 1B Model)
+# 7. Fast 9-Axis Capability Profiler (`val` Slice Only, ~18-24s per 1B Model)
 # =============================================================================
 
 
@@ -1982,12 +2333,14 @@ def profile_causal_lm_fast(
     *,
     mc_limit: int = 48,
     mbpp_limit: int = 16,
+    humaneval_limit: int = 16,
     gsm8k_limit: int = 16,
+    bbh_per_task_limit: int = 10,
     ifeval_limit: int = 16,
     batch_size: int = 20,
     device: torch.device | str | None = None,
 ) -> dict[str, Any]:
-    """Measure the 7-axis capability vector on `val` calibration slices for Stage 2 eval-steered flow."""
+    """Measure the 9-axis capability vector on `val` calibration slices for Stage 2 eval-steered flow."""
     t0 = time.time()
     mc = evaluate_mc_reasoning(
         model,
@@ -2001,8 +2354,14 @@ def profile_causal_lm_fast(
     mbpp = evaluate_mbpp(
         model, tok, split="val", limit=mbpp_limit, batch_size=batch_size, max_new_tokens=128, device=device
     )
+    heval = evaluate_humaneval(
+        model, tok, split="val", limit=humaneval_limit, batch_size=batch_size, max_new_tokens=144, device=device
+    )
     gsm = evaluate_gsm8k(
         model, tok, split="val", limit=gsm8k_limit, batch_size=batch_size, max_new_tokens=136, device=device
+    )
+    bbh = evaluate_bbh(
+        model, tok, split="val", per_task_limit=bbh_per_task_limit, batch_size=batch_size, max_new_tokens=88, device=device
     )
     tool = evaluate_tool_json(
         model, tok, split="val", use_native_template=False, batch_size=batch_size, max_new_tokens=96, device=device
@@ -2013,7 +2372,9 @@ def profile_causal_lm_fast(
     scores: dict[str, float] = {
         "mc_reasoning": float(mc["mc_avg_acc_norm"]),
         "coding": float(mbpp["pass_at_1_pct"]),
+        "humaneval": float(heval["pass_at_1_pct"]),
         "math": float(gsm["exact_match_pct"]),
+        "bbh": float(bbh["bbh_avg_acc_pct"]),
         "tool_active": float(tool["active_call_lenient_acc_pct"]),
         "tool_abstain": float(tool["abstain_lenient_acc_pct"]),
         "ifeval": float(ifev["inst_strict_acc_pct"]),
@@ -2046,8 +2407,11 @@ KNOWN_GATE_KEYS: frozenset[str] = frozenset(
     {
         *CAPABILITY_AXES,
         "mbpp",
+        "human_eval",
         "gsm8k",
         "gsm8k_strict",
+        "docs_recall",
+        "docs_exact",
         "tool_json",
         "tool_strict",
         "ifeval_prompt",
@@ -2515,6 +2879,13 @@ def evaluate_vended_directory_splits(
                     matched_profile_metrics["coding"] = mb["prefix_16_pass_at_1_pct"]
                     details["mbpp"] = mb
 
+                if needed & {"humaneval", "human_eval"} or (trunk_baseline is not None and "humaneval" in trunk_baseline):
+                    he = evaluate_humaneval(model, tok, split=split, limit=40, device=dev)
+                    metrics["humaneval"] = he["pass_at_1_pct"]
+                    metrics["human_eval"] = he["pass_at_1_pct"]
+                    matched_profile_metrics["humaneval"] = he["prefix_16_pass_at_1_pct"]
+                    details["humaneval"] = he
+
                 if needed & {"math", "gsm8k", "gsm8k_strict", "conciseness"} or trunk_baseline is not None:
                     gm = evaluate_gsm8k(model, tok, split=split, limit=40, device=dev)
                     metrics["math"] = gm["exact_match_pct"]
@@ -2522,7 +2893,37 @@ def evaluate_vended_directory_splits(
                     metrics["gsm8k_strict"] = gm["strict_hash_em_pct"]
                     metrics["conciseness"] = gm["conciseness_score"]
                     matched_profile_metrics["math"] = gm["prefix_16_exact_match_pct"]
+                    matched_profile_metrics["conciseness"] = gm["conciseness_score"]
                     details["gsm8k"] = gm
+
+                if needed & {"bbh"} or (trunk_baseline is not None and "bbh" in trunk_baseline):
+                    bbh_res = evaluate_bbh(model, tok, split=split, per_task_limit=20, device=dev)
+                    metrics["bbh"] = bbh_res["bbh_avg_acc_pct"]
+                    matched_profile_metrics["bbh"] = bbh_res["profile_matched_acc_pct"]
+                    details["bbh"] = bbh_res
+
+                outp_meta = saved_meta.get("outpaint") if isinstance(saved_meta.get("outpaint"), dict) else {}
+                saved_doc_files = list(outp_meta.get("docs_files") or [])
+                docs_snap_path = d_path / "mvm_docs_context.md"
+                if needed & {"docs_recall", "docs_exact"} or docs_snap_path.is_file() or saved_doc_files:
+                    docs_txt = ""
+                    if docs_snap_path.is_file():
+                        docs_txt = docs_snap_path.read_text(encoding="utf-8", errors="ignore")
+                    elif saved_doc_files:
+                        from .outpaint import load_docs_context
+
+                        try:
+                            docs_txt, _ = load_docs_context(saved_doc_files)
+                        except FileNotFoundError:
+                            docs_txt = ""
+                    if docs_txt.strip() and (needed & {"docs_recall", "docs_exact"} or not needed):
+                        dr = evaluate_docs_recall(model, tok, docs_txt, split=split, device=dev)
+                        metrics["docs_recall"] = dr["token_recall_pct"]
+                        metrics["docs_exact"] = dr["entry_exact_pct"]
+                        details["docs_recall"] = dr
+                    elif needed & {"docs_recall", "docs_exact"}:
+                        metrics["docs_recall"] = 0.0
+                        metrics["docs_exact"] = 0.0
 
                 if needed & {"tool_json", "tool_active", "tool_abstain", "tool_strict"} or not needed or trunk_baseline is not None:
                     tj = evaluate_tool_json(model, tok, split=split, device=dev)
@@ -2531,12 +2932,14 @@ def evaluate_vended_directory_splits(
                     metrics["tool_active"] = tj["active_call_lenient_acc_pct"]
                     metrics["tool_abstain"] = tj["abstain_lenient_acc_pct"]
                     matched_profile_metrics["tool_active"] = tj["active_call_lenient_acc_pct"]
+                    matched_profile_metrics["tool_abstain"] = tj["abstain_lenient_acc_pct"]
                     details["tool_json"] = tj
 
-                if needed & {"ifeval", "ifeval_prompt"} or not needed:
+                if needed & {"ifeval", "ifeval_prompt"} or not needed or trunk_baseline is not None:
                     ifev = evaluate_ifeval(model, tok, split=split, limit=30, device=dev)
                     metrics["ifeval"] = ifev["inst_strict_acc_pct"]
                     metrics["ifeval_prompt"] = ifev["prompt_strict_acc_pct"]
+                    matched_profile_metrics["ifeval"] = ifev["prefix_16_inst_strict_acc_pct"]
                     details["ifeval"] = ifev
 
                 if eff_rubric.probes:
@@ -2573,8 +2976,8 @@ def evaluate_vended_directory_splits(
             recommendations: list[str] = []
             topo_meta = saved_meta.get("topology") if isinstance(saved_meta.get("topology"), dict) else {}
             cur_d = int(topo_meta.get("hidden_size") or 0)
-            cur_l = int(topo_meta.get("num_hidden_layers") or 0)
-            cur_fam = str(saved_meta.get("family") or "").lower()
+            cur_l = int(topo_meta.get("layers") or topo_meta.get("num_hidden_layers") or 0)
+            cur_fam = str(saved_meta.get("hf_family") or saved_meta.get("family") or "").lower()
 
             if custom_label_mismatch_note and "accuracy" in eff_rubric.gates:
                 recommendations.append(
@@ -2629,14 +3032,18 @@ def evaluate_vended_directory_splits(
                     recommendations.append(
                         "Add a missing-parameter abstention example (`### Assistant\\n{\"tool_calls\": []}`) to `spec.md` (or route via `--arch olmo` / `--arch qwen`) with `tool_abstain` in `--optimize-for`."
                     )
-                elif mk in ("coding", "mbpp"):
+                elif mk in ("coding", "mbpp", "humaneval", "human_eval"):
                     recommendations.append(
-                        "Route to a strong coding trunk (`--arch auto`, `--arch llama`, or `--arch qwen`) with `coding` in `--optimize-for`."
+                        "Route to a strong coding trunk (`--arch auto`, `--arch llama`, or `--arch qwen`) with `coding,humaneval` in `--optimize-for`, or widen capacity via `--hidden-size 2560`."
                     )
-                elif mk in ("math", "gsm8k", "gsm8k_strict"):
+                elif mk in ("math", "gsm8k", "gsm8k_strict", "bbh"):
                     depth_hint = "" if cur_l >= 20 else " or add depth via `--layers 20`"
                     recommendations.append(
-                        f"Specify `#### <final_number>` output formatting in `spec.md` with `math` in `--optimize-for`{depth_hint}."
+                        f"Specify step-by-step reasoning and `#### <final_number>` / `Answer: <choice>` formatting in `spec.md` with `math,bbh` in `--optimize-for`{depth_hint}."
+                    )
+                elif mk in ("docs_recall", "docs_exact"):
+                    recommendations.append(
+                        "Widen orthogonal capacity (`--hidden-size 2560` or `--hidden-size 3072`) so `--docs` entries pack into dedicated orthogonal slices without saturating trunk weights."
                     )
                 elif mk in ("ifeval", "ifeval_prompt"):
                     recommendations.append(
@@ -2651,7 +3058,17 @@ def evaluate_vended_directory_splits(
             if not scored_keys:
                 scored_keys = [
                     k
-                    for k in ("mc_reasoning", "coding", "tool_active", "tool_abstain", "ifeval", "accuracy", "smoke_score")
+                    for k in (
+                        "mc_reasoning",
+                        "coding",
+                        "humaneval",
+                        "bbh",
+                        "tool_active",
+                        "tool_abstain",
+                        "ifeval",
+                        "accuracy",
+                        "smoke_score",
+                    )
                     if k in metrics
                 ]
             composite = round(
