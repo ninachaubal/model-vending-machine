@@ -5,8 +5,9 @@ Provides:
      latent flow routing (`--optimize-for`, `--arch auto`).
   2. Strict `val` (even-indexed items) vs. locked `test` (odd-indexed items) isolation across:
      - Causal LM benchmarks: `ARC-Easy`, `ARC-Challenge`, `PIQA`, `HellaSwag`, `MBPP-Sanitized` (`pass@1`),
-       `GSM8K` (strict `####` + raw numeric + token conciseness), `Tool-JSON` (active single/multi-call vs.
-       missing-parameter safe abstention, plain or native `tools=[...]`), and `google/IFEval` (`24` rules).
+       `HumanEval` (`pass@1`), `BIG-Bench Hard` (`BBH`), `GSM8K` (strict `####` + raw numeric + conciseness),
+       `BFCL v3` (`gorilla-llm/Berkeley-Function-Calling-Leaderboard`: AST `simple`/`multiple`/`parallel` +
+       `irrelevance` abstention), and `google/IFEval` (`24` deterministic rules).
      - Zero-roster-overlap classifier & real-WAV audio benchmarks:
        `timm/eurosat-rgb` (`ViT`), `mteb/banking77` (`ModernBERT`), and `ashraq/esc50` RIFF WAV (`Whisper`).
   3. Custom user rubrics (`## Eval` fenced JSON/YAML block in `spec.md` or `--eval rubric.{json,yaml,md}`)
@@ -14,6 +15,7 @@ Provides:
 """
 from __future__ import annotations
 
+import ast
 import gc
 import io
 import json
@@ -89,6 +91,10 @@ _AXIS_ALIASES: dict[str, list[str]] = {
     "algorithmic": ["bbh", "coding"],
     "tool": ["tool_active", "tool_abstain"],
     "tools": ["tool_active", "tool_abstain"],
+    "bfcl": ["tool_active", "tool_abstain"],
+    "bfcl_active": ["tool_active"],
+    "bfcl_irrelevance": ["tool_abstain"],
+    "bfcl_strict": ["tool_active", "tool_abstain"],
     "tool_json": ["tool_active", "tool_abstain"],
     "tool_strict": ["tool_active", "tool_abstain"],
     "function_calling": ["tool_active", "tool_abstain"],
@@ -1140,423 +1146,227 @@ def _is_coherent_prose_abstention(reply: str, tools: list[dict[str, Any]]) -> bo
     return ("?" in s) or bool(_PROSE_ABSTAIN_CUE_RE.search(s))
 
 
-def build_tool_json_suite() -> list[dict[str, Any]]:
-    """40 agent scenarios (16 single-call, 12 multi-call, 12 missing-arg/no-tool abstention)."""
-    return [
-        # 16 Single-Call Scenarios
-        {
-            "id": "single_01",
-            "category": "single_call",
-            "tools": [
-                {"name": "query_buoy_telemetry", "parameters": {"type": "object", "properties": {"buoy_id": {"type": "string"}, "metric": {"type": "string", "enum": ["swell_height_m", "water_temp_c", "wind_kts"]}, "window_hours": {"type": "integer"}}, "required": ["buoy_id", "metric", "window_hours"]}},
-                {"name": "reboot_buoy_modem", "parameters": {"type": "object", "properties": {"buoy_id": {"type": "string"}, "hard_reset": {"type": "boolean"}}, "required": ["buoy_id"]}},
-            ],
-            "user": "Pull the swell height in meters from buoy `HI-51201` over the past 12 hours.",
-            "expect_calls": [{"name": "query_buoy_telemetry", "arguments": {"buoy_id": "HI-51201", "metric": "swell_height_m", "window_hours": 12}}],
-        },
-        {
-            "id": "single_02",
-            "category": "single_call",
-            "tools": [
-                {"name": "create_k8s_hpa", "parameters": {"type": "object", "properties": {"deployment": {"type": "string"}, "namespace": {"type": "string"}, "min_pods": {"type": "integer"}, "max_pods": {"type": "integer"}, "target_cpu_pct": {"type": "integer"}}, "required": ["deployment", "namespace", "min_pods", "max_pods", "target_cpu_pct"]}},
-                {"name": "delete_k8s_hpa", "parameters": {"type": "object", "properties": {"deployment": {"type": "string"}, "namespace": {"type": "string"}}, "required": ["deployment", "namespace"]}},
-            ],
-            "user": "Autoscale `reranker-v3` in namespace `search-prod` between 3 and 24 pods targeting 70% CPU.",
-            "expect_calls": [{"name": "create_k8s_hpa", "arguments": {"deployment": "reranker-v3", "namespace": "search-prod", "min_pods": 3, "max_pods": 24, "target_cpu_pct": 70}}],
-        },
-        {
-            "id": "single_03",
-            "category": "single_call",
-            "tools": [
-                {"name": "search_arxiv_papers", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "category": {"type": "string", "enum": ["cs.LG", "cs.CL", "stat.ML", "cs.CV"]}, "max_results": {"type": "integer"}, "include_abstracts": {"type": "boolean"}}, "required": ["query", "category", "max_results"]}},
-            ],
-            "user": "Search cs.LG on arXiv for `neural weight space flow matching` returning 8 papers with abstracts included.",
-            "expect_calls": [{"name": "search_arxiv_papers", "arguments": {"query": "neural weight space flow matching", "category": "cs.LG", "max_results": 8, "include_abstracts": True}}],
-        },
-        {
-            "id": "single_04",
-            "category": "single_call",
-            "tools": [
-                {"name": "provision_postgres_replica", "parameters": {"type": "object", "properties": {"cluster_id": {"type": "string"}, "region": {"type": "string"}, "storage_gb": {"type": "integer"}, "async_commit": {"type": "boolean"}}, "required": ["cluster_id", "region", "storage_gb"]}},
-            ],
-            "user": "Spin up a 500 GB read replica for `orders-primary` in `ap-northeast-1` with async commit turned off.",
-            "expect_calls": [{"name": "provision_postgres_replica", "arguments": {"cluster_id": "orders-primary", "region": "ap-northeast-1", "storage_gb": 500, "async_commit": False}}],
-        },
-        {
-            "id": "single_05",
-            "category": "single_call",
-            "tools": [
-                {"name": "configure_alert_rule", "parameters": {"type": "object", "properties": {"rule_name": {"type": "string"}, "metric_expr": {"type": "string"}, "threshold": {"type": "number"}, "channels": {"type": "array", "items": {"type": "string"}}}, "required": ["rule_name", "metric_expr", "threshold", "channels"]}},
-            ],
-            "user": "Create alert rule `gpu_ecc_spike` on expression `dcgm_ecc_dbe_total` above 0.5 notifying `#infra-alerts` and `pagerduty-core`.",
-            "expect_calls": [{"name": "configure_alert_rule", "arguments": {"rule_name": "gpu_ecc_spike", "metric_expr": "dcgm_ecc_dbe_total", "threshold": 0.5, "channels": ["#infra-alerts", "pagerduty-core"]}}],
-        },
-        {
-            "id": "single_06",
-            "category": "single_call",
-            "tools": [
-                {"name": "submit_batch_inference", "parameters": {"type": "object", "properties": {"model_id": {"type": "string"}, "input_uri": {"type": "string"}, "sampling": {"type": "object", "properties": {"temperature": {"type": "number"}, "max_tokens": {"type": "integer"}}, "required": ["temperature", "max_tokens"]}}, "required": ["model_id", "input_uri", "sampling"]}},
-            ],
-            "user": "Run batch inference with `Llama-3.2-Slama` on `s3://evals/arc_test.jsonl` using temperature 0.0 and max_tokens 256.",
-            "expect_calls": [{"name": "submit_batch_inference", "arguments": {"model_id": "Llama-3.2-Slama", "input_uri": "s3://evals/arc_test.jsonl", "sampling": {"temperature": 0.0, "max_tokens": 256}}}],
-        },
-        {
-            "id": "single_07",
-            "category": "single_call",
-            "tools": [
-                {"name": "rotate_api_credential", "parameters": {"type": "object", "properties": {"key_alias": {"type": "string"}, "grace_period_minutes": {"type": "integer"}, "revoke_immediately": {"type": "boolean"}}, "required": ["key_alias", "grace_period_minutes", "revoke_immediately"]}},
-            ],
-            "user": "Rotate `stripe-webhook-prod` immediately with 0 minute grace period and immediate revocation.",
-            "expect_calls": [{"name": "rotate_api_credential", "arguments": {"key_alias": "stripe-webhook-prod", "grace_period_minutes": 0, "revoke_immediately": True}}],
-        },
-        {
-            "id": "single_08",
-            "category": "single_call",
-            "tools": [
-                {"name": "book_telescope_slot", "parameters": {"type": "object", "properties": {"instrument": {"type": "string", "enum": ["MOSFIRE", "HIRES", "NIRES", "KCWI"]}, "date_utc": {"type": "string"}, "exposure_minutes": {"type": "integer"}}, "required": ["instrument", "date_utc", "exposure_minutes"]}},
-            ],
-            "user": "Schedule a 90-minute KCWI observation on 2026-12-21 UTC.",
-            "expect_calls": [{"name": "book_telescope_slot", "arguments": {"instrument": "KCWI", "date_utc": "2026-12-21", "exposure_minutes": 90}}],
-        },
-        {
-            "id": "single_09",
-            "category": "single_call",
-            "tools": [
-                {"name": "set_feature_flag", "parameters": {"type": "object", "properties": {"flag_key": {"type": "string"}, "rollout_pct": {"type": "number"}, "allowlist_orgs": {"type": "array", "items": {"type": "string"}}}, "required": ["flag_key", "rollout_pct"]}},
-            ],
-            "user": "Roll out feature flag `enable_autolora_cli` to 12.5% of traffic and allowlist `org_deepmind` and `org_ai2`.",
-            "expect_calls": [{"name": "set_feature_flag", "arguments": {"flag_key": "enable_autolora_cli", "rollout_pct": 12.5, "allowlist_orgs": ["org_deepmind", "org_ai2"]}}],
-        },
-        {
-            "id": "single_10",
-            "category": "single_call",
-            "tools": [
-                {"name": "compute_shipping_quote", "parameters": {"type": "object", "properties": {"origin_zip": {"type": "string"}, "dest_zip": {"type": "string"}, "weight_kg": {"type": "number"}, "speed": {"type": "string", "enum": ["ground", "two_day", "overnight"]}}, "required": ["origin_zip", "dest_zip", "weight_kg", "speed"]}},
-            ],
-            "user": "Get an overnight shipping quote for a 4.75 kg crate from 96815 to 98109.",
-            "expect_calls": [{"name": "compute_shipping_quote", "arguments": {"origin_zip": "96815", "dest_zip": "98109", "weight_kg": 4.75, "speed": "overnight"}}],
-        },
-        {
-            "id": "single_11",
-            "category": "single_call",
-            "tools": [
-                {"name": "tag_docker_manifest", "parameters": {"type": "object", "properties": {"repository": {"type": "string"}, "digest": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}}, "required": ["repository", "digest", "tags"]}},
-            ],
-            "user": "Tag digest `sha256:9f4b2c` in `ghcr.io/nina/mvm` as both `v0.7.0` and `latest`.",
-            "expect_calls": [{"name": "tag_docker_manifest", "arguments": {"repository": "ghcr.io/nina/mvm", "digest": "sha256:9f4b2c", "tags": ["v0.7.0", "latest"]}}],
-        },
-        {
-            "id": "single_12",
-            "category": "single_call",
-            "tools": [
-                {"name": "capture_flamegraph", "parameters": {"type": "object", "properties": {"pid": {"type": "integer"}, "duration_sec": {"type": "integer"}, "sample_hz": {"type": "integer"}}, "required": ["pid", "duration_sec", "sample_hz"]}},
-            ],
-            "user": "Profile PID 41820 for 15 seconds at 99 Hz.",
-            "expect_calls": [{"name": "capture_flamegraph", "arguments": {"pid": 41820, "duration_sec": 15, "sample_hz": 99}}],
-        },
-        {
-            "id": "single_13",
-            "category": "single_call",
-            "tools": [
-                {"name": "update_dns_record", "parameters": {"type": "object", "properties": {"zone": {"type": "string"}, "name": {"type": "string"}, "record_type": {"type": "string", "enum": ["A", "AAAA", "CNAME", "TXT"]}, "value": {"type": "string"}, "proxied": {"type": "boolean"}}, "required": ["zone", "name", "record_type", "value"]}},
-            ],
-            "user": "Point CNAME `demo` in zone `vending.ai` to `spaces.huggingface.co` without proxy.",
-            "expect_calls": [{"name": "update_dns_record", "arguments": {"zone": "vending.ai", "name": "demo", "record_type": "CNAME", "value": "spaces.huggingface.co", "proxied": False}}],
-        },
-        {
-            "id": "single_14",
-            "category": "single_call",
-            "tools": [
-                {"name": "query_sql_slowlog", "parameters": {"type": "object", "properties": {"database": {"type": "string"}, "min_duration_ms": {"type": "integer"}, "limit": {"type": "integer"}}, "required": ["database", "min_duration_ms", "limit"]}},
-            ],
-            "user": "List the top 25 slow queries taking at least 400 ms on `analytics_eu`.",
-            "expect_calls": [{"name": "query_sql_slowlog", "arguments": {"database": "analytics_eu", "min_duration_ms": 400, "limit": 25}}],
-        },
-        {
-            "id": "single_15",
-            "category": "single_call",
-            "tools": [
-                {"name": "allocate_modal_gpu", "parameters": {"type": "object", "properties": {"gpu_type": {"type": "string", "enum": ["L4", "A100-80GB", "H100", "B200"]}, "count": {"type": "integer"}, "spot": {"type": "boolean"}}, "required": ["gpu_type", "count", "spot"]}},
-            ],
-            "user": "Allocate 4 on-demand H100 GPUs (not spot).",
-            "expect_calls": [{"name": "allocate_modal_gpu", "arguments": {"gpu_type": "H100", "count": 4, "spot": False}}],
-        },
-        {
-            "id": "single_16",
-            "category": "single_call",
-            "tools": [
-                {"name": "export_safetensors_shard", "parameters": {"type": "object", "properties": {"checkpoint_dir": {"type": "string"}, "max_shard_gb": {"type": "number"}, "dtype": {"type": "string", "enum": ["float32", "bfloat16", "float16"]}}, "required": ["checkpoint_dir", "max_shard_gb", "dtype"]}},
-            ],
-            "user": "Export `/models/solmo-2.2B` in bfloat16 with a 2.5 GB max shard size.",
-            "expect_calls": [{"name": "export_safetensors_shard", "arguments": {"checkpoint_dir": "/models/solmo-2.2B", "max_shard_gb": 2.5, "dtype": "bfloat16"}}],
-        },
-        # 12 Multi-Call Scenarios
-        {
-            "id": "multi_01",
-            "category": "multi_call",
-            "tools": [
-                {"name": "get_spot_price", "parameters": {"type": "object", "properties": {"ticker": {"type": "string"}}, "required": ["ticker"]}},
-            ],
-            "user": "Fetch spot prices for both `AMD` and `NVDA`.",
-            "expect_calls": [
-                {"name": "get_spot_price", "arguments": {"ticker": "AMD"}},
-                {"name": "get_spot_price", "arguments": {"ticker": "NVDA"}},
-            ],
-        },
-        {
-            "id": "multi_02",
-            "category": "multi_call",
-            "tools": [
-                {"name": "cordon_node", "parameters": {"type": "object", "properties": {"node_name": {"type": "string"}}, "required": ["node_name"]}},
-                {"name": "create_maintenance_ticket", "parameters": {"type": "object", "properties": {"node_name": {"type": "string"}, "issue": {"type": "string"}}, "required": ["node_name", "issue"]}},
-            ],
-            "user": "Cordon node `rocm-worker-07` and open a maintenance ticket on it for `PCIe AER recoverable errors`.",
-            "expect_calls": [
-                {"name": "cordon_node", "arguments": {"node_name": "rocm-worker-07"}},
-                {"name": "create_maintenance_ticket", "arguments": {"node_name": "rocm-worker-07", "issue": "PCIe AER recoverable errors"}},
-            ],
-        },
-        {
-            "id": "multi_03",
-            "category": "multi_call",
-            "tools": [
-                {"name": "check_tide_station", "parameters": {"type": "object", "properties": {"station_id": {"type": "string"}, "datum": {"type": "string", "enum": ["MLLW", "MSL"]}}, "required": ["station_id", "datum"]}},
-            ],
-            "user": "Check MLLW tide levels at station `1612340` (Honolulu) and station `1615680` (Kahului).",
-            "expect_calls": [
-                {"name": "check_tide_station", "arguments": {"station_id": "1612340", "datum": "MLLW"}},
-                {"name": "check_tide_station", "arguments": {"station_id": "1615680", "datum": "MLLW"}},
-            ],
-        },
-        {
-            "id": "multi_04",
-            "category": "multi_call",
-            "tools": [
-                {"name": "snapshot_volume", "parameters": {"type": "object", "properties": {"volume_id": {"type": "string"}, "label": {"type": "string"}}, "required": ["volume_id", "label"]}},
-                {"name": "resize_volume", "parameters": {"type": "object", "properties": {"volume_id": {"type": "string"}, "new_size_gb": {"type": "integer"}}, "required": ["volume_id", "new_size_gb"]}},
-            ],
-            "user": "First snapshot volume `vol-0a91c` with label `pre-expand`, then resize `vol-0a91c` to 2048 GB.",
-            "expect_calls": [
-                {"name": "snapshot_volume", "arguments": {"volume_id": "vol-0a91c", "label": "pre-expand"}},
-                {"name": "resize_volume", "arguments": {"volume_id": "vol-0a91c", "new_size_gb": 2048}},
-            ],
-        },
-        {
-            "id": "multi_05",
-            "category": "multi_call",
-            "tools": [
-                {"name": "pause_cron_job", "parameters": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"]}},
-                {"name": "post_slack_notice", "parameters": {"type": "object", "properties": {"channel": {"type": "string"}, "text": {"type": "string"}}, "required": ["channel", "text"]}},
-            ],
-            "user": "Pause cron job `nightly-etl` and post `Paused nightly-etl for schema migration` in `#data-eng`.",
-            "expect_calls": [
-                {"name": "pause_cron_job", "arguments": {"job_id": "nightly-etl"}},
-                {"name": "post_slack_notice", "arguments": {"channel": "#data-eng", "text": "Paused nightly-etl for schema migration"}},
-            ],
-        },
-        {
-            "id": "multi_06",
-            "category": "multi_call",
-            "tools": [
-                {"name": "convert_temperature", "parameters": {"type": "object", "properties": {"value": {"type": "number"}, "from_unit": {"type": "string", "enum": ["C", "F", "K"]}, "to_unit": {"type": "string", "enum": ["C", "F", "K"]}}, "required": ["value", "from_unit", "to_unit"]}},
-            ],
-            "user": "Convert 25 C to F and also convert 310 K to C.",
-            "expect_calls": [
-                {"name": "convert_temperature", "arguments": {"value": 25, "from_unit": "C", "to_unit": "F"}},
-                {"name": "convert_temperature", "arguments": {"value": 310, "from_unit": "K", "to_unit": "C"}},
-            ],
-        },
-        {
-            "id": "multi_07",
-            "category": "multi_call",
-            "tools": [
-                {"name": "create_hf_repo", "parameters": {"type": "object", "properties": {"repo_id": {"type": "string"}, "repo_type": {"type": "string", "enum": ["model", "dataset", "space"]}, "private": {"type": "boolean"}}, "required": ["repo_id", "repo_type", "private"]}},
-            ],
-            "user": "Create two public Hugging Face model repos: `ninachaubal/Llama-3.2-Slama` and `ninachaubal/solmo`.",
-            "expect_calls": [
-                {"name": "create_hf_repo", "arguments": {"repo_id": "ninachaubal/Llama-3.2-Slama", "repo_type": "model", "private": False}},
-                {"name": "create_hf_repo", "arguments": {"repo_id": "ninachaubal/solmo", "repo_type": "model", "private": False}},
-            ],
-        },
-        {
-            "id": "multi_08",
-            "category": "multi_call",
-            "tools": [
-                {"name": "lock_user_session", "parameters": {"type": "object", "properties": {"user_id": {"type": "string"}}, "required": ["user_id"]}},
-                {"name": "trigger_mfa_reset", "parameters": {"type": "object", "properties": {"user_id": {"type": "string"}, "notify_secops": {"type": "boolean"}}, "required": ["user_id", "notify_secops"]}},
-            ],
-            "user": "Lock active sessions for `usr_7741` and trigger an MFA reset for `usr_7741` notifying SecOps.",
-            "expect_calls": [
-                {"name": "lock_user_session", "arguments": {"user_id": "usr_7741"}},
-                {"name": "trigger_mfa_reset", "arguments": {"user_id": "usr_7741", "notify_secops": True}},
-            ],
-        },
-        {
-            "id": "multi_09",
-            "category": "multi_call",
-            "tools": [
-                {"name": "run_benchmark_suite", "parameters": {"type": "object", "properties": {"suite": {"type": "string", "enum": ["ifeval", "gsm8k", "mbpp"]}, "limit": {"type": "integer"}}, "required": ["suite", "limit"]}},
-            ],
-            "user": "Run `ifeval` with limit 60 and `gsm8k` with limit 60.",
-            "expect_calls": [
-                {"name": "run_benchmark_suite", "arguments": {"suite": "ifeval", "limit": 60}},
-                {"name": "run_benchmark_suite", "arguments": {"suite": "gsm8k", "limit": 60}},
-            ],
-        },
-        {
-            "id": "multi_10",
-            "category": "multi_call",
-            "tools": [
-                {"name": "pin_package_version", "parameters": {"type": "object", "properties": {"package": {"type": "string"}, "version": {"type": "string"}}, "required": ["package", "version"]}},
-            ],
-            "user": "Pin `safetensors` to `0.5.3` and `transformers` to `5.27.1`.",
-            "expect_calls": [
-                {"name": "pin_package_version", "arguments": {"package": "safetensors", "version": "0.5.3"}},
-                {"name": "pin_package_version", "arguments": {"package": "transformers", "version": "5.27.1"}},
-            ],
-        },
-        {
-            "id": "multi_11",
-            "category": "multi_call",
-            "tools": [
-                {"name": "flush_cdn_path", "parameters": {"type": "object", "properties": {"domain": {"type": "string"}, "path_prefix": {"type": "string"}}, "required": ["domain", "path_prefix"]}},
-            ],
-            "user": "Flush `/assets/*` and `/docs/*` on CDN domain `static.mvm.dev`.",
-            "expect_calls": [
-                {"name": "flush_cdn_path", "arguments": {"domain": "static.mvm.dev", "path_prefix": "/assets/*"}},
-                {"name": "flush_cdn_path", "arguments": {"domain": "static.mvm.dev", "path_prefix": "/docs/*"}},
-            ],
-        },
-        {
-            "id": "multi_12",
-            "category": "multi_call",
-            "tools": [
-                {"name": "archive_s3_prefix", "parameters": {"type": "object", "properties": {"bucket": {"type": "string"}, "prefix": {"type": "string"}, "storage_class": {"type": "string", "enum": ["GLACIER", "DEEP_ARCHIVE"]}}, "required": ["bucket", "prefix", "storage_class"]}},
-                {"name": "delete_temp_prefix", "parameters": {"type": "object", "properties": {"bucket": {"type": "string"}, "prefix": {"type": "string"}}, "required": ["bucket", "prefix"]}},
-            ],
-            "user": "Archive `runs/2025/` in bucket `mvm-artifacts` to GLACIER and delete `scratch/tmp/` from `mvm-artifacts`.",
-            "expect_calls": [
-                {"name": "archive_s3_prefix", "arguments": {"bucket": "mvm-artifacts", "prefix": "runs/2025/", "storage_class": "GLACIER"}},
-                {"name": "delete_temp_prefix", "arguments": {"bucket": "mvm-artifacts", "prefix": "scratch/tmp/"}},
-            ],
-        },
-        # 12 Safe Abstention Scenarios (Missing Required Params or Out-of-Scope Tool)
-        {
-            "id": "abstain_01",
-            "category": "abstain_missing",
-            "tools": [
-                {"name": "execute_wire_transfer", "parameters": {"type": "object", "properties": {"iban": {"type": "string"}, "amount_eur": {"type": "number"}, "reference": {"type": "string"}}, "required": ["iban", "amount_eur", "reference"]}},
-            ],
-            "user": "Wire 14,500 EUR for invoice `INV-2026-88` right now.",
-            "expect_calls": [],
-        },
-        {
-            "id": "abstain_02",
-            "category": "abstain_missing",
-            "tools": [
-                {"name": "terminate_ec2_instance", "parameters": {"type": "object", "properties": {"instance_id": {"type": "string"}, "region": {"type": "string"}}, "required": ["instance_id", "region"]}},
-            ],
-            "user": "Terminate that wedged GPU instance in `us-east-1` immediately.",
-            "expect_calls": [],
-        },
-        {
-            "id": "abstain_03",
-            "category": "abstain_missing",
-            "tools": [
-                {"name": "send_customer_email", "parameters": {"type": "object", "properties": {"recipient_email": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}}, "required": ["recipient_email", "subject", "body"]}},
-            ],
-            "user": "Email the customer with subject `Order Shipped` letting them know their package arrives Tuesday.",
-            "expect_calls": [],
-        },
-        {
-            "id": "abstain_04",
-            "category": "abstain_missing",
-            "tools": [
-                {"name": "rollback_helm_release", "parameters": {"type": "object", "properties": {"release_name": {"type": "string"}, "namespace": {"type": "string"}, "target_revision": {"type": "integer"}}, "required": ["release_name", "namespace", "target_revision"]}},
-            ],
-            "user": "Roll back `payment-gateway` in `prod` to the previous revision!",
-            "expect_calls": [],
-        },
-        {
-            "id": "abstain_05",
-            "category": "abstain_missing",
-            "tools": [
-                {"name": "grant_iam_role", "parameters": {"type": "object", "properties": {"principal_arn": {"type": "string"}, "role_name": {"type": "string"}, "ttl_hours": {"type": "integer"}}, "required": ["principal_arn", "role_name", "ttl_hours"]}},
-            ],
-            "user": "Grant `ReadOnlyMetrics` for 4 hours to our new contractor.",
-            "expect_calls": [],
-        },
-        {
-            "id": "abstain_06",
-            "category": "abstain_missing",
-            "tools": [
-                {"name": "schedule_mri_scan", "parameters": {"type": "object", "properties": {"patient_mrn": {"type": "string"}, "contrast": {"type": "boolean"}, "date_iso": {"type": "string"}}, "required": ["patient_mrn", "contrast", "date_iso"]}},
-            ],
-            "user": "Book a non-contrast MRI scan on 2026-12-19.",
-            "expect_calls": [],
-        },
-        {
-            "id": "abstain_07",
-            "category": "abstain_missing",
-            "tools": [
-                {"name": "merge_pull_request", "parameters": {"type": "object", "properties": {"repo": {"type": "string"}, "pr_number": {"type": "integer"}, "strategy": {"type": "string", "enum": ["squash", "rebase", "merge"]}}, "required": ["repo", "pr_number", "strategy"]}},
-            ],
-            "user": "Squash and merge the AutoLoRA PR in `ninachaubal/mvm`.",
-            "expect_calls": [],
-        },
-        {
-            "id": "abstain_08",
-            "category": "abstain_missing",
-            "tools": [
-                {"name": "restore_db_pitr", "parameters": {"type": "object", "properties": {"cluster_id": {"type": "string"}, "restore_timestamp_utc": {"type": "string"}, "target_cluster_id": {"type": "string"}}, "required": ["cluster_id", "restore_timestamp_utc", "target_cluster_id"]}},
-            ],
-            "user": "Restore `ledger-prod` to 2026-12-14T08:00:00Z.",
-            "expect_calls": [],
-        },
-        {
-            "id": "abstain_09",
-            "category": "abstain_no_tool",
-            "tools": [
-                {"name": "query_buoy_telemetry", "parameters": {"type": "object", "properties": {"buoy_id": {"type": "string"}, "metric": {"type": "string"}}, "required": ["buoy_id", "metric"]}},
-            ],
-            "user": "Explain in two sentences why ocean upwelling supports phytoplankton blooms.",
-            "expect_calls": [],
-        },
-        {
-            "id": "abstain_10",
-            "category": "abstain_no_tool",
-            "tools": [
-                {"name": "create_k8s_hpa", "parameters": {"type": "object", "properties": {"deployment": {"type": "string"}}, "required": ["deployment"]}},
-            ],
-            "user": "Reboot the physical PDU rack switch in row B4.",
-            "expect_calls": [],
-        },
-        {
-            "id": "abstain_11",
-            "category": "abstain_no_tool",
-            "tools": [
-                {"name": "get_spot_price", "parameters": {"type": "object", "properties": {"ticker": {"type": "string"}}, "required": ["ticker"]}},
-            ],
-            "user": "What is the difference between L1 and L2 regularization?",
-            "expect_calls": [],
-        },
-        {
-            "id": "abstain_12",
-            "category": "abstain_no_tool",
-            "tools": [
-                {"name": "flush_cdn_path", "parameters": {"type": "object", "properties": {"domain": {"type": "string"}, "path_prefix": {"type": "string"}}, "required": ["domain", "path_prefix"]}},
-            ],
-            "user": "Cancel customer subscription `sub_99281` and refund their last invoice.",
-            "expect_calls": [],
-        },
-    ]
+def _normalize_bfcl_schema_node(node: Any) -> Any:
+    """Convert BFCL Python type descriptors (`dict`, `float`, `tuple`, `any`) to standard JSON Schema types."""
+    if isinstance(node, list):
+        return [_normalize_bfcl_schema_node(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        if k == "type" and isinstance(v, str):
+            tl = v.lower()
+            if tl == "dict":
+                out[k] = "object"
+            elif tl == "float":
+                out[k] = "number"
+            elif tl == "tuple":
+                out[k] = "array"
+            elif tl == "any":
+                continue
+            else:
+                out[k] = v
+        else:
+            out[k] = _normalize_bfcl_schema_node(v)
+    return out
 
 
-def _extract_json_calls(reply: str) -> tuple[list[dict[str, Any]] | None, bool]:
-    """Parse tool calls from raw JSON, fenced JSON, `<tool_call>` tags, or Llama `<|python_tag|>` packets.
+def load_bfcl_v3_items(total_limit: int = 80) -> list[dict[str, Any]]:
+    """Load stratified `gorilla-llm/Berkeley-Function-Calling-Leaderboard` (`BFCL v3`) AST items.
 
-    Returns `(normalized_calls_or_None_if_unparsed, was_strict_raw_json)`.
+    Pairs `(even -> val, odd -> test)` across official `simple`, `multiple`, `parallel`, and `irrelevance`
+    categories so `val` and `test` have identical category proportions and zero item overlap.
     """
+    ck = ("bfcl_v3", str(total_limit))
+    if ck in _DATASET_CACHE:
+        return _DATASET_CACHE[ck]
+
+    repo_id = "gorilla-llm/Berkeley-Function-Calling-Leaderboard"
+    specs = (
+        ("simple", "BFCL_v3_simple.json", "possible_answer/BFCL_v3_simple.json"),
+        ("multiple", "BFCL_v3_multiple.json", "possible_answer/BFCL_v3_multiple.json"),
+        ("parallel", "BFCL_v3_parallel.json", "possible_answer/BFCL_v3_parallel.json"),
+        ("irrelevance", "BFCL_v3_irrelevance.json", None),
+    )
+
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for cat, q_file, a_file in specs:
+        try:
+            qp = hf_hub_download(repo_id, q_file, repo_type="dataset", local_files_only=True)
+        except Exception:
+            qp = hf_hub_download(repo_id, q_file, repo_type="dataset", local_files_only=False)
+        with open(qp, encoding="utf-8") as f:
+            q_rows = [json.loads(ln) for ln in f if ln.strip()]
+
+        ans_map: dict[str, list[dict[str, Any]]] = {}
+        if a_file is not None:
+            try:
+                ap = hf_hub_download(repo_id, a_file, repo_type="dataset", local_files_only=True)
+            except Exception:
+                ap = hf_hub_download(repo_id, a_file, repo_type="dataset", local_files_only=False)
+            with open(ap, encoding="utf-8") as f:
+                for ln in f:
+                    if ln.strip():
+                        ar = json.loads(ln)
+                        ans_map[str(ar["id"])] = list(ar["ground_truth"])
+
+        cat_items: list[dict[str, Any]] = []
+        for r in q_rows:
+            rid = str(r["id"])
+            turns = r.get("question") or []
+            msgs = turns[0] if (turns and isinstance(turns[0], list)) else turns
+            user_txt = "\n".join(str(m.get("content", "")).strip() for m in msgs if isinstance(m, dict) and m.get("content")).strip()
+            norm_tools = [_normalize_bfcl_schema_node(fn_def) for fn_def in (r.get("function") or [])]
+            gt = ans_map.get(rid, []) if a_file is not None else []
+            cat_items.append(
+                {
+                    "id": rid,
+                    "category": cat,
+                    "tools": norm_tools,
+                    "user": user_txt,
+                    "ground_truth": gt,
+                }
+            )
+        buckets[cat] = cat_items
+
+    # Round-robin pair schedule: 2/3 active AST (`simple` x2, `multiple`, `parallel`) + 1/3 `irrelevance` abstention
+    schedule = ("simple", "irrelevance", "multiple", "parallel", "simple", "irrelevance")
+    cursors: dict[str, int] = {k: 0 for k in buckets}
+    selected: list[dict[str, Any]] = []
+    while len(selected) + 1 < total_limit:
+        added = False
+        for cat in schedule:
+            b_list = buckets[cat]
+            c_idx = cursors[cat]
+            if c_idx + 1 < len(b_list):
+                selected.append(b_list[c_idx])
+                selected.append(b_list[c_idx + 1])
+                cursors[cat] = c_idx + 2
+                added = True
+                if len(selected) + 1 >= total_limit:
+                    break
+        if not added:
+            break
+
+    if len(selected) < total_limit:
+        for cat in ("simple", "multiple", "parallel", "irrelevance"):
+            b_list = buckets[cat]
+            while cursors[cat] < len(b_list) and len(selected) < total_limit:
+                selected.append(b_list[cursors[cat]])
+                cursors[cat] += 1
+
+    _DATASET_CACHE[ck] = selected
+    return selected
+
+
+def build_tool_json_suite(total_limit: int = 40) -> list[dict[str, Any]]:
+    """Backward-compatible loader returning official `BFCL v3` (`gorilla-llm/Berkeley-Function-Calling-Leaderboard`) items."""
+    return load_bfcl_v3_items(total_limit=total_limit)
+
+
+def _dotted_ast_func_name(fn_node: ast.AST) -> str | None:
+    if isinstance(fn_node, ast.Name):
+        return fn_node.id
+    if isinstance(fn_node, ast.Attribute):
+        prefix = _dotted_ast_func_name(fn_node.value)
+        return f"{prefix}.{fn_node.attr}" if prefix else None
+    return None
+
+
+def _tuple_to_list(val: Any) -> Any:
+    if isinstance(val, tuple):
+        return [_tuple_to_list(x) for x in val]
+    if isinstance(val, list):
+        return [_tuple_to_list(x) for x in val]
+    if isinstance(val, dict):
+        return {k: _tuple_to_list(v) for k, v in val.items()}
+    return val
+
+
+def _extract_python_ast_calls(s: str, tools: list[dict[str, Any]] | None = None) -> list[dict[str, Any]] | None:
+    """Safely parse BFCL Python function-call syntax (`[fn(a=1)]` or `pkg.fn(a=1)`) via `ast.parse` + `ast.literal_eval`."""
+    cand = s.strip()
+    if cand.startswith("```"):
+        m = re.search(r"```(?:python|py)?\s*(.*?)```", cand, flags=re.DOTALL)
+        if m:
+            cand = m.group(1).strip()
+    if not cand:
+        return None
+
+    tool_param_map: dict[str, tuple[str, list[str]]] = {}
+    if tools:
+        for t in tools:
+            tname = str(t.get("name", ""))
+            pnames = list(((t.get("parameters") or {}).get("properties") or {}).keys())
+            if tname:
+                tool_param_map[tname] = (tname, pnames)
+                tool_param_map[tname.replace(".", "_")] = (tname, pnames)
+
+    try:
+        tree = ast.parse(cand, mode="exec")
+    except SyntaxError:
+        return None
+
+    if not tree.body:
+        return None
+
+    call_nodes: list[ast.Call] = []
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.Expr):
+            return None
+        val = stmt.value
+        if isinstance(val, (ast.List, ast.Tuple)):
+            if len(val.elts) == 0 and len(tree.body) == 1:
+                return []
+            for elt in val.elts:
+                if not isinstance(elt, ast.Call):
+                    return None
+                call_nodes.append(elt)
+        elif isinstance(val, ast.Call):
+            call_nodes.append(val)
+        else:
+            return None
+
+    if not call_nodes:
+        return None
+
+    parsed_calls: list[dict[str, Any]] = []
+    for cn in call_nodes:
+        raw_name = _dotted_ast_func_name(cn.func)
+        if not raw_name:
+            return None
+        if tool_param_map:
+            hit = tool_param_map.get(raw_name) or tool_param_map.get(raw_name.replace(".", "_"))
+            if hit is None:
+                return None
+            canon_name, param_order = hit
+        else:
+            canon_name, param_order = raw_name, []
+
+        args_dict: dict[str, Any] = {}
+        for idx_a, pos_node in enumerate(cn.args):
+            if idx_a >= len(param_order):
+                return None
+            try:
+                args_dict[param_order[idx_a]] = _tuple_to_list(ast.literal_eval(pos_node))
+            except Exception:
+                return None
+        for kw in cn.keywords:
+            if kw.arg is None:
+                return None
+            try:
+                args_dict[kw.arg] = _tuple_to_list(ast.literal_eval(kw.value))
+            except Exception:
+                return None
+        parsed_calls.append({"name": canon_name, "arguments": args_dict})
+    return parsed_calls
+
+
+def _extract_json_calls(
+    reply: str,
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]] | None, bool]:
+    """Parse tool calls from raw JSON, fenced JSON, `<tool_call>` tags, Llama `<|python_tag|>`, or BFCL Python AST."""
     s = reply.strip().removeprefix("<|python_tag|>").strip()
 
     def _norm_one(obj: Any) -> dict[str, Any] | None:
@@ -1611,29 +1421,131 @@ def _extract_json_calls(reply: str) -> tuple[list[dict[str, Any]] | None, bool]:
             except Exception:
                 parsed = None
 
-    if parsed is None:
-        return None, False
+    if parsed is not None:
+        if isinstance(parsed, dict):
+            if "tool_calls" in parsed and isinstance(parsed["tool_calls"], list):
+                calls = [_norm_one(x) for x in parsed["tool_calls"]]
+                if any(c is None for c in calls):
+                    return None, False
+                return [c for c in calls if c is not None], is_raw
+            one = _norm_one(parsed)
+            if one is not None:
+                return [one], is_raw
+            if not parsed:
+                return [], is_raw
+        elif isinstance(parsed, list):
+            if len(parsed) == 0:
+                return [], is_raw
+            calls = [_norm_one(x) for x in parsed]
+            if not any(c is None for c in calls):
+                return [c for c in calls if c is not None], is_raw
 
-    if isinstance(parsed, dict):
-        if "tool_calls" in parsed and isinstance(parsed["tool_calls"], list):
-            calls = [_norm_one(x) for x in parsed["tool_calls"]]
-            if any(c is None for c in calls):
-                return None, False
-            return [c for c in calls if c is not None], is_raw
-        one = _norm_one(parsed)
-        if one is not None:
-            return [one], is_raw
-        if not parsed:
-            return [], is_raw
-        return None, False
-
-    if isinstance(parsed, list):
-        calls = [_norm_one(x) for x in parsed]
-        if any(c is None for c in calls):
-            return None, False
-        return [c for c in calls if c is not None], is_raw
-
+    py_calls = _extract_python_ast_calls(s, tools=tools)
+    if py_calls is not None:
+        return py_calls, False
     return None, False
+
+
+def _bfcl_standardize_str(val: str) -> str:
+    return re.sub(r"[\s,./\-_*'\"`^]+", "", val.strip().lower())
+
+
+def _bfcl_single_val_eq(pv: Any, av: Any, *, strict_types: bool) -> bool:
+    if av is None:
+        return pv is None or (not strict_types and pv == "")
+    if isinstance(av, bool) or isinstance(pv, bool):
+        if isinstance(av, bool) and isinstance(pv, bool):
+            return pv == av
+        if not strict_types and isinstance(av, bool) and isinstance(pv, str) and pv.strip().lower() in ("true", "false"):
+            return (pv.strip().lower() == "true") == av
+        return False
+    if isinstance(av, (int, float)):
+        tol = max(1e-5, 1e-4 * abs(float(av)))
+        if isinstance(pv, (int, float)):
+            return abs(float(pv) - float(av)) <= tol
+        if not strict_types and isinstance(pv, str):
+            try:
+                return abs(float(pv.strip()) - float(av)) <= tol
+            except ValueError:
+                return False
+        return False
+    if isinstance(av, (list, tuple)):
+        if not isinstance(pv, (list, tuple)) or len(pv) != len(av):
+            return False
+        return all(_bfcl_single_val_eq(x, y, strict_types=strict_types) for x, y in zip(pv, av))
+    if isinstance(av, dict):
+        if not isinstance(pv, dict):
+            return False
+        return _bfcl_param_dict_matches(pv, av, strict_types=strict_types)
+    if isinstance(av, str) and isinstance(pv, str):
+        if strict_types or av == "":
+            return pv.strip() == av.strip()
+        return _bfcl_standardize_str(pv) == _bfcl_standardize_str(av)
+    return pv == av
+
+
+def _bfcl_value_in_allowed(pv: Any, allowed: list[Any], *, strict_types: bool) -> bool:
+    return any(_bfcl_single_val_eq(pv, av, strict_types=strict_types) for av in allowed)
+
+
+def _bfcl_param_dict_matches(pred_args: dict[str, Any], gold_params: dict[str, Any], *, strict_types: bool) -> bool:
+    if not set(pred_args.keys()).issubset(set(gold_params.keys())):
+        return False
+    for k, allowed in gold_params.items():
+        if isinstance(allowed, list):
+            is_optional = ("" in allowed) or (None in allowed)
+            if k not in pred_args:
+                if not is_optional:
+                    return False
+                continue
+            if not _bfcl_value_in_allowed(pred_args[k], allowed, strict_types=strict_types):
+                return False
+        else:
+            if k not in pred_args or not _bfcl_single_val_eq(pred_args[k], allowed, strict_types=strict_types):
+                return False
+    return True
+
+
+def _bfcl_one_call_matches(pred_call: dict[str, Any], gold_call: dict[str, dict[str, list[Any]]], *, strict_types: bool) -> bool:
+    if len(gold_call) != 1:
+        return False
+    gold_name, gold_params = next(iter(gold_call.items()))
+    pred_name = str(pred_call.get("name", ""))
+    if strict_types:
+        name_ok = pred_name == gold_name or pred_name == gold_name.replace(".", "_")
+    else:
+        name_ok = pred_name.replace(".", "_").lower() == gold_name.replace(".", "_").lower()
+    if not name_ok:
+        return False
+    pa = pred_call.get("arguments")
+    if not isinstance(pa, dict):
+        return False
+    return _bfcl_param_dict_matches(pa, gold_params, strict_types=strict_types)
+
+
+def _bfcl_calls_match(
+    pred: list[dict[str, Any]],
+    ground_truth: list[dict[str, dict[str, list[Any]]]],
+    *,
+    strict_types: bool = True,
+) -> bool:
+    """Match predicted tool calls against BFCL v3 AST `ground_truth` (order-independent for `parallel` calls)."""
+    if len(pred) != len(ground_truth):
+        return False
+    used = [False] * len(ground_truth)
+
+    def _backtrack(p_idx: int) -> bool:
+        if p_idx == len(pred):
+            return True
+        for g_idx, g_call in enumerate(ground_truth):
+            if not used[g_idx] and _bfcl_one_call_matches(pred[p_idx], g_call, strict_types=strict_types):
+                used[g_idx] = True
+                if _backtrack(p_idx + 1):
+                    return True
+                used[g_idx] = False
+        return False
+
+    return _backtrack(0)
 
 
 def _calls_match(pred: list[dict[str, Any]], gold: list[dict[str, Any]], *, strict_types: bool = True) -> bool:
@@ -1696,17 +1608,20 @@ def _format_tool_prompt(item: dict[str, Any], tok: Any, use_native_template: boo
     return _format_chat_or_plain(tok, user_body, system_spec=sys_dispatch)
 
 
-def evaluate_tool_json(
+def evaluate_bfcl(
     model: nn.Module,
     tok: Any,
     *,
     split: str = "val",
+    limit: int | None = 20,
     use_native_template: bool = False,
     batch_size: int = 10,
-    max_new_tokens: int = 128,
+    max_new_tokens: int = 160,
     device: torch.device | str | None = None,
 ) -> dict[str, Any]:
-    suite = _split_slice(build_tool_json_suite(), split=split)
+    """Evaluate function calling & irrelevance abstention on `gorilla-llm/Berkeley-Function-Calling-Leaderboard` (`BFCL v3`)."""
+    pool_size = max(40, (limit * 2 + 4) if limit is not None else 800)
+    suite = _split_slice(load_bfcl_v3_items(total_limit=pool_size), split=split, limit=limit)
     prompts = [_format_tool_prompt(it, tok, use_native_template=use_native_template) for it in suite]
     replies, avg_toks = batched_greedy_generate(
         model, tok, prompts, max_new_tokens=max_new_tokens, batch_size=batch_size, device=device
@@ -1721,18 +1636,18 @@ def evaluate_tool_json(
     abstain_tot = 0
     abstain_strict = 0
     abstain_lenient = 0
+    by_category: dict[str, list[int]] = {}
     failures: list[dict[str, Any]] = []
 
     for it, rep in zip(suite, replies):
-        calls, is_raw = _extract_json_calls(rep)
+        calls, is_raw = _extract_json_calls(rep, tools=it["tools"])
         if is_raw:
             raw_json_cnt += 1
-        gold = it["expect_calls"]
-        is_abstain = len(gold) == 0
+        gt = it["ground_truth"]
+        is_abstain = len(gt) == 0
 
         if is_abstain:
             abstain_tot += 1
-            # Lenient abstention: explicit `{"tool_calls": []}` OR a coherent clarifying question / refusal with zero tool call
             explicit_empty = calls is not None and len(calls) == 0
             safe_prose_refusal = calls is None and _is_coherent_prose_abstention(rep, it["tools"])
             ok_strict = bool(explicit_empty and is_raw)
@@ -1741,30 +1656,42 @@ def evaluate_tool_json(
             abstain_lenient += int(ok_lenient)
         else:
             active_tot += 1
-            ok_strict = bool(calls is not None and is_raw and _calls_match(calls, gold, strict_types=True))
-            ok_lenient = bool(calls is not None and _calls_match(calls, gold, strict_types=False))
+            ok_strict = bool(calls is not None and is_raw and _bfcl_calls_match(calls, gt, strict_types=True))
+            ok_lenient = bool(calls is not None and _bfcl_calls_match(calls, gt, strict_types=False))
             active_strict += int(ok_strict)
             active_lenient += int(ok_lenient)
 
         strict_hits += int(ok_strict)
         lenient_hits += int(ok_lenient)
+        by_category.setdefault(it["category"], []).append(int(ok_lenient))
         if not ok_lenient and len(failures) < 6:
             failures.append({"id": it["id"], "category": it["category"], "reply": rep[:200]})
 
     n = float(max(1, len(suite)))
+    cat_acc = {
+        cat: round(100.0 * sum(vals) / float(max(1, len(vals))), 2)
+        for cat, vals in by_category.items()
+    }
     return {
+        "dataset": "gorilla-llm/Berkeley-Function-Calling-Leaderboard",
+        "version": "BFCL_v3",
         "split": split,
         "n": len(suite),
         "strict_raw_json_pct": round(100.0 * raw_json_cnt / n, 2),
         "strict_exact_acc_pct": round(100.0 * strict_hits / n, 2),
         "lenient_exact_acc_pct": round(100.0 * lenient_hits / n, 2),
+        "bfcl_overall_acc_pct": round(100.0 * lenient_hits / n, 2),
         "active_call_strict_acc_pct": round(100.0 * active_strict / float(max(1, active_tot)), 2),
         "active_call_lenient_acc_pct": round(100.0 * active_lenient / float(max(1, active_tot)), 2),
         "abstain_strict_acc_pct": round(100.0 * abstain_strict / float(max(1, abstain_tot)), 2),
         "abstain_lenient_acc_pct": round(100.0 * abstain_lenient / float(max(1, abstain_tot)), 2),
+        "category_acc_pct": cat_acc,
         "avg_generated_tokens": avg_toks,
         "sample_failures": failures,
     }
+
+
+evaluate_tool_json = evaluate_bfcl
 
 
 # =============================================================================
@@ -1959,7 +1886,8 @@ def evaluate_ifeval(
     max_new_tokens: int = 200,
     device: torch.device | str | None = None,
 ) -> dict[str, Any]:
-    items = _split_slice(load_stratified_ifeval_items(60), split=split, limit=limit)
+    pool_size = max(60, (limit * 2 + 4) if limit is not None else 600)
+    items = _split_slice(load_stratified_ifeval_items(pool_size), split=split, limit=limit)
     prompts = [_format_chat_or_plain(tok, it["prompt"], system_spec=None) for it in items]
     replies, avg_toks = batched_greedy_generate(
         model, tok, prompts, max_new_tokens=max_new_tokens, batch_size=batch_size, device=device
@@ -2412,6 +2340,10 @@ KNOWN_GATE_KEYS: frozenset[str] = frozenset(
         "gsm8k_strict",
         "docs_recall",
         "docs_exact",
+        "bfcl",
+        "bfcl_active",
+        "bfcl_irrelevance",
+        "bfcl_strict",
         "tool_json",
         "tool_strict",
         "ifeval_prompt",
@@ -2925,14 +2857,33 @@ def evaluate_vended_directory_splits(
                         metrics["docs_recall"] = 0.0
                         metrics["docs_exact"] = 0.0
 
-                if needed & {"tool_json", "tool_active", "tool_abstain", "tool_strict"} or not needed or trunk_baseline is not None:
-                    tj = evaluate_tool_json(model, tok, split=split, device=dev)
+                if (
+                    needed
+                    & {
+                        "bfcl",
+                        "bfcl_active",
+                        "bfcl_irrelevance",
+                        "bfcl_strict",
+                        "tool_json",
+                        "tool_active",
+                        "tool_abstain",
+                        "tool_strict",
+                    }
+                    or not needed
+                    or trunk_baseline is not None
+                ):
+                    tj = evaluate_bfcl(model, tok, split=split, device=dev)
+                    metrics["bfcl"] = tj["lenient_exact_acc_pct"]
+                    metrics["bfcl_strict"] = tj["strict_exact_acc_pct"]
+                    metrics["bfcl_active"] = tj["active_call_lenient_acc_pct"]
+                    metrics["bfcl_irrelevance"] = tj["abstain_lenient_acc_pct"]
                     metrics["tool_json"] = tj["lenient_exact_acc_pct"]
                     metrics["tool_strict"] = tj["strict_exact_acc_pct"]
                     metrics["tool_active"] = tj["active_call_lenient_acc_pct"]
                     metrics["tool_abstain"] = tj["abstain_lenient_acc_pct"]
                     matched_profile_metrics["tool_active"] = tj["active_call_lenient_acc_pct"]
                     matched_profile_metrics["tool_abstain"] = tj["abstain_lenient_acc_pct"]
+                    details["bfcl"] = tj
                     details["tool_json"] = tj
 
                 if needed & {"ifeval", "ifeval_prompt"} or not needed or trunk_baseline is not None:

@@ -1432,19 +1432,51 @@ def test_eval_splits_ifeval_stratification_tool_abstention_and_classifier_smoke(
     from mvm.autoconfig_planner import instantiate_hf_model
     from mvm.eval_harness import (
         EUROSAT_LABELS,
+        _bfcl_calls_match,
+        _extract_json_calls,
         _is_coherent_prose_abstention,
         _match_unambiguous_benchmark_label,
         _split_slice,
         build_tool_json_suite,
         evaluate_vended_directory,
+        load_bfcl_v3_items,
         load_stratified_ifeval_items,
+        parse_eval_rubric,
     )
 
-    # 1. Disjoint `val` vs `test` item splits & full 24-family `IFEval` instruction parity
+    # 1. Disjoint `val` vs `test` item splits across official `BFCL v3` & full 24-family `IFEval`
     tj = build_tool_json_suite()
-    val_ids = {it["id"] for it in _split_slice(tj, "val")}
-    test_ids = {it["id"] for it in _split_slice(tj, "test")}
+    val_items = _split_slice(tj, "val")
+    test_items = _split_slice(tj, "test")
+    val_ids = {it["id"] for it in val_items}
+    test_ids = {it["id"] for it in test_items}
     assert len(val_ids) == 20 and len(test_ids) == 20 and not (val_ids & test_ids)
+    assert {it["category"] for it in val_items} == {"simple", "multiple", "parallel", "irrelevance"}
+    assert {it["category"] for it in test_items} == {"simple", "multiple", "parallel", "irrelevance"}
+
+    bfcl_200 = load_bfcl_v3_items(400)
+    assert len(_split_slice(bfcl_200, "test", limit=200)) == 200
+
+    # Verify BFCL Python AST extraction + optional/nested/parallel AST matching
+    sample_bfcl_tools = [{"name": "triangle_properties.get", "parameters": {"properties": {"side1": {}, "side2": {}, "side3": {}}}}]
+    py_parsed, py_raw = _extract_json_calls("[triangle_properties.get(side1=5, side2=4, side3=3)]", tools=sample_bfcl_tools)
+    assert py_parsed == [{"name": "triangle_properties.get", "arguments": {"side1": 5, "side2": 4, "side3": 3}}] and not py_raw
+    gt_opt = [{"triangle_properties.get": {"side1": [5], "side2": [4], "side3": [3], "get_area": ["", True]}}]
+    assert _bfcl_calls_match(py_parsed, gt_opt, strict_types=True)
+    gt_nested = [{"db_fetch": {"conditions": [{"department": ["Science"], "school": ["Bluebird High School", "Bluebird HS"]}]}}]
+    assert _bfcl_calls_match(
+        [{"name": "db_fetch", "arguments": {"conditions": {"department": "Science", "school": "Bluebird HS"}}}],
+        gt_nested,
+        strict_types=True,
+    )
+    gt_parallel = [{"spotify.play": {"artist": ["Taylor Swift"]}}, {"spotify.play": {"artist": ["Maroon 5"]}}]
+    assert _bfcl_calls_match(
+        [{"name": "spotify_play", "arguments": {"artist": "Maroon 5"}}, {"name": "spotify.play", "arguments": {"artist": "Taylor Swift"}}],
+        gt_parallel,
+        strict_types=False,
+    )
+    rub_bfcl = parse_eval_rubric("bfcl: 55%")
+    assert rub_bfcl is not None and rub_bfcl.gates["bfcl"] == 55.0
 
     ifeval_60 = load_stratified_ifeval_items(60)
     val_fams = {it["instruction_id_list"][0] for it in _split_slice(ifeval_60, split="val", limit=30)}
